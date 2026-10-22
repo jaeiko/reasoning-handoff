@@ -1,0 +1,569 @@
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import fcntl
+import importlib.metadata
+import platform
+import random
+import subprocess
+import time
+from pathlib import Path
+
+from .backend import create_backend
+from .core import (
+    MODELS,
+    atomic_json,
+    cut_trace,
+    digest,
+    exposure_flag,
+    make_prompt,
+    output_audit,
+    parse_trace,
+    question_prompt,
+    read_json,
+    score,
+)
+from .data import load_items
+
+
+def validate_config(config):
+    required = {
+        "models",
+        "seeds",
+        "ratios",
+        "self_ratios",
+        "boundary",
+        "provider_max_new_tokens",
+        "receiver_max_new_tokens",
+        "online_provider_budgets",
+        "dtype",
+        "sampling",
+        "devices",
+    }
+    if set(config) != required:
+        raise ValueError(
+            f"설정 키 불일치: 누락 {required - set(config)}, 추가 {set(config) - required}"
+        )
+    if not config["models"] or len(set(config["models"])) != len(config["models"]):
+        raise ValueError("중복 없는 모델 목록이 필요합니다")
+    for key in config["models"]:
+        spec = MODELS[key]
+        if spec.parameters > 8_000_000_000:
+            raise ValueError("총 매개변수 8B 제한 초과")
+        if not config["devices"][key].startswith("cuda:"):
+            raise ValueError("명시적인 CUDA 장치를 지정하세요")
+    if not config["seeds"] or len(set(config["seeds"])) != len(config["seeds"]):
+        raise ValueError("중복 없는 seed가 필요합니다")
+    if any(type(s) is not int or not 0 <= s < 2**32 for s in config["seeds"]):
+        raise ValueError("seed는 0 이상 2**32 미만 정수")
+    for key in ("provider_max_new_tokens", "receiver_max_new_tokens"):
+        if type(config[key]) is not int or config[key] < 1:
+            raise ValueError("토큰 예산은 양의 정수")
+    for key in ("ratios", "self_ratios"):
+        if (
+            not config[key]
+            or len(set(config[key])) != len(config[key])
+            or any(not 0 < x <= 1 for x in config[key])
+        ):
+            raise ValueError("절단 비율은 중복 없이 0 < ratio <= 1")
+    if any(type(n) is not int or n < 1 for n in config["online_provider_budgets"]):
+        raise ValueError("온라인 생성 예산은 양의 정수")
+    if config["boundary"] not in ("sentence", "token"):
+        raise ValueError("boundary는 sentence 또는 token")
+    for mode in ("on", "off"):
+        params = config["sampling"][mode]
+        if set(params) != {"temperature", "top_p", "top_k", "presence_penalty"}:
+            raise ValueError("sampling 키 불일치")
+        if params["temperature"] <= 0 or not 0 < params["top_p"] <= 1 or params["top_k"] < 0:
+            raise ValueError("sampling 값 오류")
+    return config
+
+
+def runtime_info():
+    versions = {}
+    for package in ("torch", "transformers", "accelerate", "datasets"):
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            versions[package] = None
+    try:
+        gpu_result = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=uuid,name,memory.total,driver_version",
+                "--format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        gpu_inventory = gpu_result.stdout.strip() if gpu_result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        gpu_inventory = None
+    return {
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "packages": versions,
+        "gpu_inventory": gpu_inventory,
+        "all_packages": dict(
+            sorted(
+                (d.metadata["Name"], d.version)
+                for d in importlib.metadata.distributions()
+                if d.metadata["Name"]
+            )
+        ),
+    }
+
+
+def code_hash():
+    return digest({p.name: p.read_text() for p in sorted(Path(__file__).parent.glob("*.py"))})
+
+
+def case_seed(seed, item_id, model):
+    return int(digest([seed, item_id, model])[:8], 16)
+
+
+class Store:
+    def __init__(self, directory, config, items, backend, data_metadata=None):
+        self.path = Path(directory)
+        self.path.mkdir(parents=True, exist_ok=True)
+        self.config, self.items, self.backend = config, items, backend
+        self.identity = {
+            "config": config,
+            "data_digest": digest(items),
+            "data_metadata": data_metadata,
+            "dataset_counts": {
+                name: sum(r["dataset"] == name for r in items)
+                for name in {r["dataset"] for r in items}
+            },
+            "backend": backend,
+            "code_digest": code_hash(),
+            "runtime": runtime_info(),
+            "models": {k: dataclasses.asdict(MODELS[k]) for k in config["models"]},
+        }
+        self.fingerprint = digest(self.identity)
+        manifest = self.path / "manifest.json"
+        if manifest.exists():
+            if read_json(manifest)["fingerprint"] != self.fingerprint:
+                raise ValueError(
+                    "설정·자료·코드·실행 환경이 기존 실행과 다릅니다. 새 출력 폴더를 지정하세요"
+                )
+        else:
+            atomic_json(
+                manifest,
+                {
+                    "fingerprint": self.fingerprint,
+                    **self.identity,
+                    "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "synthetic": backend == "mock",
+                    "item_ids": [r["id"] for r in items],
+                },
+            )
+
+    def case_path(self, key):
+        return self.path / "records" / (digest(key) + ".json")
+
+    def get(self, key):
+        path = self.case_path(key)
+        if not path.exists():
+            return None
+        row = read_json(path)
+        if row.get("fingerprint") != self.fingerprint or row.get("key") != key:
+            raise ValueError("기존 문항 기록의 실행 해시 또는 키가 일치하지 않습니다")
+        return row
+
+    def save(self, key, value):
+        atomic_json(
+            self.case_path(key),
+            {
+                "key": key,
+                "fingerprint": self.fingerprint,
+                "synthetic": self.backend == "mock",
+                **value,
+            },
+        )
+
+
+@contextlib.contextmanager
+def locked(directory):
+    path = Path(directory)
+    path.mkdir(parents=True, exist_ok=True)
+    with (path / ".lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("같은 실행 폴더를 다른 프로세스가 사용 중입니다") from error
+        yield
+
+
+def initialize_model(store, key):
+    model = create_backend(
+        store.backend, MODELS[key], store.config["devices"][key], store.config["dtype"]
+    )
+    # 측정 전 1회 워밍업. 별도 저장하여 평가 문항과 구분한다.
+    prompt = make_prompt(model.tokenizer, MODELS[key], "Reply with <answer>A</answer>.", False)
+    model.generate(prompt, 16, 0, store.config["sampling"]["off"])
+    atomic_json(store.path / "environment" / (key + ".json"), model.metadata)
+    return model
+
+
+def evaluation(output, item, thinking_off=True):
+    audit = output_audit(output["text"])
+    # special token을 제거한 디코딩이 재추론 태그를 숨기지 않도록 원문도 검사한다.
+    raw = output["raw_text"]
+    if thinking_off and any(
+        tag in raw for tag in ("<think>", "</think>", "<|channel>", "<channel|>")
+    ):
+        audit["reasoning_marker_generated"] = True
+        audit["strict_answer_only"] = False
+    return {
+        **audit,
+        "correct": score(audit["answer"], item["answer"], item["kind"]),
+        "requires_official_grading": item["kind"] == "olympiad",
+    }
+
+
+def solo_key(item, key, seed, thinking):
+    return ["solo_on" if thinking else "solo_off", item["id"], key, seed]
+
+
+def offline_solos(store, selected=None):
+    for key in selected or store.config["models"]:
+        model = initialize_model(store, key)
+        try:
+            for item in store.items:
+                for seed in store.config["seeds"]:
+                    for thinking in (True, False):
+                        identity = solo_key(item, key, seed, thinking)
+                        if store.get(identity):
+                            continue
+                        prompt = make_prompt(
+                            model.tokenizer, MODELS[key], question_prompt(item), thinking
+                        )
+                        output = model.generate(
+                            prompt,
+                            store.config["provider_max_new_tokens"]
+                            if thinking
+                            else store.config["receiver_max_new_tokens"],
+                            case_seed(seed, item["id"], key),
+                            store.config["sampling"]["on" if thinking else "off"],
+                        )
+                        trace = (
+                            parse_trace(output["ids"], model.tokenizer, MODELS[key], prompt)
+                            if thinking
+                            else None
+                        )
+                        scored_output = dict(output)
+                        if thinking:
+                            scored_output["text"] = trace["answer_text"]
+                        cuts = {}
+                        if trace and trace["status"] == "complete":
+                            for ratio in sorted(
+                                set(store.config["ratios"] + store.config["self_ratios"])
+                            ):
+                                try:
+                                    cuts[str(ratio)] = cut_trace(
+                                        trace["ids"],
+                                        model.tokenizer,
+                                        ratio,
+                                        store.config["boundary"],
+                                    )
+                                except ValueError as error:
+                                    cuts[str(ratio)] = {"error": str(error)}
+                        store.save(
+                            identity,
+                            {
+                                "status": "completed",
+                                "item_id": item["id"],
+                                "dataset": item["dataset"],
+                                "condition": identity[0],
+                                "receiver": key,
+                                "provider": None,
+                                "seed": seed,
+                                "receiver_thinking": thinking,
+                                "prompt": prompt,
+                                "generation": output,
+                                "trace": trace,
+                                "cuts": cuts,
+                                "evaluation": evaluation(scored_output, item, not thinking),
+                            },
+                        )
+        finally:
+            model.close()
+
+
+def offline_handoffs(store, selected=None):
+    # 제공 모델의 가중치는 필요 없다. 저장된 원래 토큰 경계와 prefix를 재사용한다.
+    for receiver in selected or store.config["models"]:
+        model = initialize_model(store, receiver)
+        try:
+            for provider in store.config["models"]:
+                ratios = (
+                    store.config["self_ratios"] if provider == receiver else store.config["ratios"]
+                )
+                for item in store.items:
+                    for seed in store.config["seeds"]:
+                        source = store.get(solo_key(item, provider, seed, True))
+                        if source is None:
+                            raise ValueError(
+                                f"제공 trace가 없습니다. 먼저 solo 단계를 실행하세요: {provider}, {item['id']}"
+                            )
+                        for ratio in ratios:
+                            condition = "self" if provider == receiver else "handoff"
+                            identity = [condition, item["id"], provider, receiver, seed, ratio]
+                            if store.get(identity):
+                                continue
+                            common = {
+                                "item_id": item["id"],
+                                "dataset": item["dataset"],
+                                "condition": condition,
+                                "provider": provider,
+                                "receiver": receiver,
+                                "seed": seed,
+                                "ratio": ratio,
+                                "receiver_thinking": False,
+                                "timing_regime": "offline_cached_prefix",
+                            }
+                            cut = source["cuts"].get(str(ratio))
+                            if not cut or "error" in cut:
+                                store.save(
+                                    identity,
+                                    {
+                                        **common,
+                                        "status": "invalid_source",
+                                        "evaluation": {
+                                            "correct": None if item["kind"] == "olympiad" else False
+                                        },
+                                        "reason": source["trace"]["status"]
+                                        if not cut
+                                        else cut["error"],
+                                    },
+                                )
+                                continue
+                            prefix = cut["text"]
+                            prompt = make_prompt(
+                                model.tokenizer,
+                                MODELS[receiver],
+                                question_prompt(item),
+                                False,
+                                prefix,
+                            )
+                            output = model.generate(
+                                prompt,
+                                store.config["receiver_max_new_tokens"],
+                                case_seed(seed, item["id"], receiver),
+                                store.config["sampling"]["off"],
+                            )
+                            store.save(
+                                identity,
+                                {
+                                    **common,
+                                    "status": "completed",
+                                    "prompt": prompt,
+                                    "prefix": cut,
+                                    "receiver_prefix_tokens": len(
+                                        model.tokenizer.encode(prefix, add_special_tokens=False)
+                                    ),
+                                    "source_full_generation_seconds": source["generation"][
+                                        "generation_seconds"
+                                    ],
+                                    "generation": output,
+                                    "evaluation": evaluation(output, item),
+                                    "gold_surface_match": exposure_flag(
+                                        prefix, item["answer"], item["kind"]
+                                    ),
+                                    "human_trace_error": None,
+                                    "human_answer_exposure": None,
+                                    "online_end_to_end_seconds": None,
+                                },
+                            )
+        finally:
+            model.close()
+
+
+def online_pair(store, provider, receiver):
+    if provider == receiver:
+        raise ValueError("온라인은 서로 다른 모델 쌍을 지정하세요. SELF는 오프라인에서 실행합니다")
+    # 실제 단일 요청의 전체 경과 시간. 두 모델 상주 조건이며 CPU offload는 사용하지 않는다.
+    source = initialize_model(store, provider)
+    target = None
+    try:
+        target = initialize_model(store, receiver)
+        for item in store.items:
+            for seed in store.config["seeds"]:
+                jobs = [("solo_on", None), ("solo_off", None)] + [
+                    ("handoff", n) for n in store.config["online_provider_budgets"]
+                ]
+                random.Random(case_seed(seed, item["id"], provider + receiver)).shuffle(jobs)
+                for condition, budget in jobs:
+                    identity = ["online", condition, item["id"], provider, receiver, seed, budget]
+                    if store.get(identity):
+                        continue
+                    started = time.perf_counter()
+                    common = {
+                        "item_id": item["id"],
+                        "dataset": item["dataset"],
+                        "condition": "online_" + condition,
+                        "provider": provider,
+                        "receiver": receiver,
+                        "seed": seed,
+                        "budget": budget,
+                        "timing_regime": "two_models_resident_warm",
+                        "initial_load_included": False,
+                    }
+                    donor = None
+                    prompt_source = None
+                    if condition == "handoff":
+                        prompt_source = make_prompt(
+                            source.tokenizer, MODELS[provider], question_prompt(item), True
+                        )
+                        donor = source.generate(
+                            prompt_source,
+                            budget,
+                            case_seed(seed, item["id"], provider),
+                            store.config["sampling"]["on"],
+                            stop_think=True,
+                        )
+                        trace = parse_trace(
+                            donor["ids"],
+                            source.tokenizer,
+                            MODELS[provider],
+                            prompt_source,
+                            allow_partial=True,
+                        )
+                        try:
+                            prefix = cut_trace(trace["ids"], source.tokenizer, 1.0, "token")
+                        except ValueError as error:
+                            store.save(
+                                identity,
+                                {
+                                    **common,
+                                    "status": "invalid_source",
+                                    "donor_generation": donor,
+                                    "evaluation": {
+                                        "correct": None if item["kind"] == "olympiad" else False
+                                    },
+                                    "donor_prompt": prompt_source,
+                                    "reason": str(error),
+                                    "online_end_to_end_seconds": None
+                                    if store.backend == "mock"
+                                    else time.perf_counter() - started,
+                                },
+                            )
+                            continue
+                        prompt = make_prompt(
+                            target.tokenizer,
+                            MODELS[receiver],
+                            question_prompt(item),
+                            False,
+                            prefix["text"],
+                        )
+                        thinking = False
+                    else:
+                        thinking = condition == "solo_on"
+                        prefix = None
+                        prompt = make_prompt(
+                            target.tokenizer, MODELS[receiver], question_prompt(item), thinking
+                        )
+                    output = target.generate(
+                        prompt,
+                        store.config["provider_max_new_tokens"]
+                        if thinking
+                        else store.config["receiver_max_new_tokens"],
+                        case_seed(seed, item["id"], receiver),
+                        store.config["sampling"]["on" if thinking else "off"],
+                    )
+                    elapsed = time.perf_counter() - started
+                    scored_output = dict(output)
+                    if thinking:
+                        parsed = parse_trace(
+                            output["ids"], target.tokenizer, MODELS[receiver], prompt
+                        )
+                        scored_output["text"] = parsed["answer_text"]
+                    store.save(
+                        identity,
+                        {
+                            **common,
+                            "status": "completed",
+                            "receiver_thinking": thinking,
+                            "prompt": prompt,
+                            "prefix": prefix,
+                            "donor_generation": donor,
+                            "donor_prompt": prompt_source,
+                            "generation": output,
+                            "evaluation": evaluation(scored_output, item, not thinking),
+                            "online_end_to_end_seconds": None
+                            if store.backend == "mock"
+                            else elapsed,
+                            "gold_surface_match": exposure_flag(
+                                prefix["text"], item["answer"], item["kind"]
+                            )
+                            if prefix
+                            else None,
+                            "human_trace_error": None,
+                            "human_answer_exposure": None,
+                        },
+                    )
+    finally:
+        if target is not None:
+            target.close()
+        source.close()
+
+
+def run(config_path, data_path, output, backend, stage, model=None, provider=None, receiver=None):
+    config = validate_config(read_json(config_path))
+    items = load_items(data_path)
+    if backend == "mock" and any(r["dataset"] != "synthetic" for r in items):
+        raise ValueError(
+            "모의 실행에는 합성 fixture만 사용합니다. 실제 평가 자료와 혼합하지 않습니다"
+        )
+    for key in [x for x in (model, provider, receiver) if x]:
+        if key not in config["models"]:
+            raise ValueError(f"설정에 없는 모델: {key}")
+    with locked(output):
+        metadata_path = Path(str(data_path) + ".meta.json")
+        metadata = (
+            read_json(metadata_path)
+            if metadata_path.exists()
+            else {"source": "local_file_without_manifest"}
+        )
+        if metadata.get("content_sha256") and metadata["content_sha256"] != digest(items):
+            raise ValueError("자료 파일과 자료 manifest의 해시가 다릅니다")
+        store = Store(output, config, items, backend, metadata)
+        if stage in ("solo", "all"):
+            offline_solos(store, [model] if model else None)
+        if stage in ("handoff", "all"):
+            offline_handoffs(store, [model] if model else None)
+        if stage == "online":
+            if not provider or not receiver:
+                raise ValueError("온라인에는 --provider와 --receiver가 필요합니다")
+            online_pair(store, provider, receiver)
+    return {
+        "output": str(output),
+        "fingerprint": store.fingerprint,
+        "backend": backend,
+        "stage": stage,
+    }
+
+
+def doctor():
+    info = runtime_info()
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        info["gpus"] = result.stdout.strip() if result.returncode == 0 else result.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        info["gpus"] = "nvidia-smi 사용 불가"
+    try:
+        import torch
+
+        info["cuda_available"] = torch.cuda.is_available()
+        info["torch_cuda_version"] = torch.version.cuda
+    except ImportError:
+        info["cuda_available"] = False
+    return info

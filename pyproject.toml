@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "reasoning-handoff"
+version = "0.1.0"
+description = "Qwen·Gemma 추론 전달의 정확도 및 실제 실행 비용 실험"
+requires-python = ">=3.11"
+dependencies = ["jinja2==3.1.6"]
+
+[project.optional-dependencies]
+gpu = ["torch==2.14.1", "transformers==5.20.2", "accelerate==1.15.0", "datasets==5.1.0"]
+data = ["datasets==5.1.0"]
+tokenizers = ["transformers==5.20.2"]
+dev = ["pytest==9.1.1", "ruff==0.14.2"]
+
+[project.scripts]
+handoff = "handoff.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+

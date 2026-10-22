@@ -1,0 +1,230 @@
+from __future__ import annotations
+
+import gc
+import time
+
+from .core import make_prompt
+
+
+class MockTokenizer:
+    """가중치 없는 배관 검사 전용. 실제 모델의 성능을 모사하지 않는다."""
+
+    chat_template = "synthetic-test-only-v1"
+
+    def encode(self, text, add_special_tokens=False):
+        return list(text.encode("utf-8"))
+
+    def decode(self, ids, skip_special_tokens=False):
+        return bytes(ids).decode("utf-8", errors="replace")
+
+    def apply_chat_template(
+        self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=True
+    ):
+        text = messages[0]["content"]
+        if getattr(self, "family", "qwen3").startswith("qwen"):
+            end = "<think>\n" if enable_thinking else "<think>\n\n</think>\n\n"
+            return "<|im_start|>user\n" + text + "<|im_end|>\n<|im_start|>assistant\n" + end
+        head = "<|turn>system\n<|think|><turn|>\n" if enable_thinking else ""
+        return head + "<|turn>user\n" + text + "<turn|>\n<|turn>model\n"
+
+
+class MockBackend:
+    def __init__(self, spec, device="cpu", dtype="bfloat16"):
+        self.spec = spec
+        self.tokenizer = MockTokenizer()
+        self.tokenizer.family = spec.family
+        self.metadata = {
+            "backend": "mock",
+            "model": spec.key,
+            "device": "cpu",
+            "synthetic": True,
+            "load_seconds": None,
+        }
+
+    def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False):
+        thinking = prompt.rstrip().endswith("<think>") or "<|think|>" in prompt
+        if thinking:
+            trace = "First compare the stated facts.\n\nThen check the alternatives.\n\nConclude."
+            opening = (
+                "" if prompt.rstrip().endswith(self.spec.opening.rstrip()) else self.spec.opening
+            )
+            text = opening + trace + self.spec.closing
+            if not stop_think:
+                text += "<answer>A</answer>"
+        else:
+            text = "<answer>A</answer>"
+        ids = self.tokenizer.encode(text)[:max_new_tokens]
+        raw = self.tokenizer.decode(ids)
+        return {
+            "ids": ids,
+            "raw_text": raw,
+            "text": raw,
+            "input_tokens": len(self.tokenizer.encode(prompt)),
+            "output_tokens": len(ids),
+            "finish_reason": "length" if len(ids) >= max_new_tokens else "stop",
+            "generation_seconds": None,
+            "tokenization_seconds": None,
+            "first_forward_seconds": None,
+            "peak_allocated_bytes": None,
+        }
+
+    def close(self):
+        pass
+
+
+class TransformersBackend:
+    def __init__(self, spec, device="cuda:0", dtype="bfloat16"):
+        import torch
+        import transformers
+        from transformers import AutoTokenizer
+
+        if not device.startswith("cuda:") or not torch.cuda.is_available():
+            raise RuntimeError(
+                "실제 시간 실험은 명시적인 CUDA 장치가 필요합니다. 모의 실행은 --backend mock"
+            )
+        if dtype not in ("bfloat16", "float16"):
+            raise ValueError("dtype은 bfloat16 또는 float16")
+        if dtype == "bfloat16":
+            with torch.cuda.device(device):
+                if not torch.cuda.is_bf16_supported():
+                    raise RuntimeError(
+                        "이 GPU는 BF16을 지원하지 않습니다. 별도 설정에서 float16을 명시하세요"
+                    )
+        self.torch, self.spec, self.device = torch, spec, device
+        started = time.perf_counter()
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            spec.repo, revision=spec.revision, trust_remote_code=False
+        )
+        architecture = getattr(transformers, spec.architecture)
+        self.model = architecture.from_pretrained(
+            spec.repo,
+            revision=spec.revision,
+            torch_dtype=getattr(torch, dtype),
+            device_map={"": device},
+            trust_remote_code=False,
+        ).eval()
+        torch.cuda.synchronize(device)
+        self.metadata = {
+            "backend": "transformers",
+            "model": spec.key,
+            "repo": spec.repo,
+            "revision": spec.revision,
+            "device": device,
+            "dtype": dtype,
+            "torch": torch.__version__,
+            "transformers": transformers.__version__,
+            "gpu": torch.cuda.get_device_name(device),
+            "load_seconds": time.perf_counter() - started,
+            "stored_parameters": spec.parameters,
+            "loaded_parameters": sum(p.numel() for p in self.model.parameters()),
+            "generation_defaults": self.model.generation_config.to_dict(),
+        }
+        if self.metadata["loaded_parameters"] > 8_000_000_000:
+            raise RuntimeError("실제로 적재한 매개변수 수가 8B를 초과했습니다")
+        probe = "Return <answer>A</answer>."
+        on = make_prompt(self.tokenizer, spec, probe, True)
+        off = make_prompt(self.tokenizer, spec, probe, False)
+        if on == off:
+            raise RuntimeError("thinking ON/OFF가 동일한 템플릿을 생성했습니다")
+
+    def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False):
+        from transformers import (
+            LogitsProcessor,
+            LogitsProcessorList,
+            StoppingCriteria,
+            StoppingCriteriaList,
+            set_seed,
+        )
+
+        torch = self.torch
+        started = time.perf_counter()
+        inputs = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(
+            self.device
+        )
+        input_len = inputs["input_ids"].shape[-1]
+        model_config = getattr(self.model.config, "text_config", self.model.config)
+        limit = getattr(model_config, "max_position_embeddings", self.tokenizer.model_max_length)
+        if input_len + max_new_tokens > limit:
+            raise ValueError(f"입력+출력 예산 {input_len + max_new_tokens} > 컨텍스트 한도 {limit}")
+        tokenization_seconds = time.perf_counter() - started
+        closing_ids = self.tokenizer.encode(self.spec.closing, add_special_tokens=False)
+
+        class StopThink(StoppingCriteria):
+            def __call__(self, input_ids, scores, **kwargs):
+                return (
+                    input_ids.shape[-1] >= input_len + len(closing_ids)
+                    and input_ids[0, -len(closing_ids) :].tolist() == closing_ids
+                )
+
+        class PresencePenalty(LogitsProcessor):
+            def __call__(self, input_ids, scores):
+                seen = input_ids[0, input_len:].unique()
+                scores[0, seen] -= sampling.get("presence_penalty", 0.0)
+                return scores
+
+        first_forward = {"start": None, "seconds": None}
+
+        def pre_hook(module, args):
+            if first_forward["start"] is None:
+                torch.cuda.synchronize(self.device)
+                first_forward["start"] = time.perf_counter()
+
+        def post_hook(module, args, output):
+            if first_forward["seconds"] is None:
+                torch.cuda.synchronize(self.device)
+                first_forward["seconds"] = time.perf_counter() - first_forward["start"]
+
+        handles = [
+            self.model.register_forward_pre_hook(pre_hook),
+            self.model.register_forward_hook(post_hook),
+        ]
+        set_seed(seed)
+        torch.cuda.reset_peak_memory_stats(self.device)
+        torch.cuda.synchronize(self.device)
+        started = time.perf_counter()
+        try:
+            with torch.inference_mode():
+                output = self.model.generate(
+                    **inputs,
+                    do_sample=True,
+                    max_new_tokens=max_new_tokens,
+                    temperature=sampling["temperature"],
+                    top_p=sampling["top_p"],
+                    top_k=sampling["top_k"],
+                    repetition_penalty=1.0,
+                    logits_processor=LogitsProcessorList([PresencePenalty()]),
+                    stopping_criteria=StoppingCriteriaList([StopThink()]) if stop_think else None,
+                    pad_token_id=self.tokenizer.pad_token_id
+                    if self.tokenizer.pad_token_id is not None
+                    else self.tokenizer.eos_token_id,
+                )
+            torch.cuda.synchronize(self.device)
+            seconds = time.perf_counter() - started
+        finally:
+            for handle in handles:
+                handle.remove()
+        ids = output[0, input_len:].tolist()
+        closed = stop_think and ids[-len(closing_ids) :] == closing_ids
+        return {
+            "ids": ids,
+            "raw_text": self.tokenizer.decode(ids, skip_special_tokens=False),
+            "text": self.tokenizer.decode(ids, skip_special_tokens=True),
+            "input_tokens": input_len,
+            "output_tokens": len(ids),
+            "finish_reason": "think_closed"
+            if closed
+            else ("length" if len(ids) == max_new_tokens else "eos"),
+            "generation_seconds": seconds,
+            "tokenization_seconds": tokenization_seconds,
+            "first_forward_seconds": first_forward["seconds"],
+            "peak_allocated_bytes": torch.cuda.max_memory_allocated(self.device),
+        }
+
+    def close(self):
+        del self.model
+        gc.collect()
+        self.torch.cuda.empty_cache()
+
+
+def create_backend(name, spec, device, dtype):
+    return (MockBackend if name == "mock" else TransformersBackend)(spec, device, dtype)
