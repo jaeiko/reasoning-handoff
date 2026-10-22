@@ -1,8 +1,10 @@
 # 설계 검토와 정확한 교체 문장
 
-기준: [노션 원문](https://app.notion.com/p/196f4466469e8284adf70106a0f596fa), 마지막 수정 2026-10-19. 최신 교수 메일은 사용자가 제공한 내용을 기준으로 삼았습니다. 로컬 `sources/`는 비어 있어 `00_briefing`은 확인하지 못했습니다.
+기준: [노션 원문](https://app.notion.com/p/196f4466469e8284adf70106a0f596fa), 2026-10-19 원문을 검토한 뒤 사용자 요청에 따라 2026-10-22 노션 개정본에 아래 구분을 반영했습니다. 최신 교수 메일은 사용자가 제공한 내용을 기준으로 삼았습니다. 로컬 `sources/`는 비어 있어 `00_briefing`은 확인하지 못했습니다.
 
 원문의 양방향 비교, SELF, 오프라인·온라인 분리, 정답 노출 분석, 문제 단위 paired bootstrap 계획은 유지합니다. 현재 성능이 개선되었다는 결론은 없습니다.
+
+**해석 정정:** 초기 검토는 메일의 ‘OFF 또는 minimum’을 OFF만으로 좁혀 최종 조건처럼 표현했습니다. 두 선택지는 구분해야 합니다. 현재 구현은 OFF 파일럿이며, 본 실험의 수신 조건과 모델별 공식 최소 설정 지원은 아직 확정되지 않았습니다. 수신 추론 제한으로 바뀐 부분은 설계 변경 이력으로 남깁니다.
 
 ## 반드시 수정
 
@@ -10,19 +12,19 @@
 
 현재 문장 → “한 모델이 작성한 부분 추론을 다른 모델에 전달하고, 받는 모델이 이어서 추론하여 최종 답을 생성하도록 하는 Reasoning Handoff 방식을 사용한다.”
 
-교체 문장 → “한 모델이 생성한 부분 추론을 다른 추론 모델에 전달하고, 받는 모델의 명시적 thinking 모드를 끈 상태에서 최종 답을 생성하도록 하는 단일 Reasoning Handoff를 평가할 계획이다. 모델별 설정과 실제 생성 출력을 함께 검사하여 추가 추론 출력 여부를 기록할 것이다.”
+교체 문장 → “한 모델이 생성한 부분 추론을 다른 추론 모델에 전달하고, 수신 모델의 추가 추론을 OFF 또는 지원되는 최소 설정으로 제한했을 때 정확도와 전체 실행 비용이 어떻게 달라지는지 평가할 계획이다. 두 조건을 구분하고 모델별 설정과 실제 생성 출력을 함께 검사할 것이다.”
 
-근거: 최신 메일의 ‘추론을 받는 모델은 reasoning effort를 끄거나 가장 minimum’. Qwen·Gemma의 설정 이름은 공통 `reasoning_effort='minimal'`이 아니다. 구현은 검증한 모델의 공식 `enable_thinking=False` 템플릿을 사용한다. 내부 신경 계산 자체가 없어졌다는 의미로 쓰지 않는다. [Qwen3.5](https://huggingface.co/Qwen/Qwen3.5-4B), [Gemma thinking](https://ai.google.dev/gemma/docs/capabilities/thinking)
+근거: 최신 메일의 ‘추론을 받는 모델은 reasoning effort를 끄거나 가장 minimum’. Qwen·Gemma의 설정 이름은 공통 `reasoning_effort='minimal'`이 아니다. 현재 OFF 파일럿은 공식 `enable_thinking=False` 템플릿을 사용하며, 공식 최소 설정과 자체 예산 제한은 별도 검증 대상이다. 내부 신경 계산 자체가 없어졌다는 의미로 쓰지 않는다. [Qwen3.5](https://huggingface.co/Qwen/Qwen3.5-4B), [Gemma thinking](https://ai.google.dev/gemma/docs/capabilities/thinking)
 
 ### 2. 실험 구조와 시연 목표
 
 현재 문장 → “주 실험에서는 해당 추론을 이어서 생성하는 방식을 구현하고자 한다.”
 
-교체 문장 → “주 실험에서는 수신 모델의 공식 추론 종료 위치에 전달된 trace를 배치하고, thinking OFF 설정에서 답변을 생성하는 방식을 구현할 계획이다. 자유로운 추론 이어쓰기는 교수님의 최신 지시와 다른 조건이므로 주 실험에 섞지 않을 것이다.”
+교체 문장 → “OFF 파일럿에서는 수신 모델의 추론 종료 위치에 trace를 배치해 답변을 생성할 계획이다. 공식 최소 설정은 지원 여부를 확인한 뒤 별도 조건으로 검토하며, 자유 이어쓰기를 현 주 실험으로 자동 편입하지 않을 것이다.”
 
 현재 문장 → “Qwen3-1.7B와 Qwen3-4B에서 Thinking Trace를 정상적으로 추출·절단하고, L→S와 S→L 양방향 전달 후 받는 모델이 추론을 이어서 최종 답을 생성하는지 확인한다.”
 
-교체 문장 → “선정한 Qwen 소형·대형 추론 모델에서 trace를 추출·절단하고, 양방향 전달 후 수신 모델이 thinking OFF 설정에 맞게 답변을 생성하는지 확인할 계획이다. 사용한 모델 revision, 실제 prefix와 수신 출력을 저장할 것이다.”
+교체 문장 → “선정한 Qwen 소형·대형 추론 모델에서 trace를 추출·절단하고, 양방향 전달 후 수신 모델이 OFF 파일럿 설정에 맞게 답변을 생성하는지 확인할 계획이다. 사용한 모델 revision, 실제 prefix와 수신 출력을 저장할 것이다.”
 
 ### 3. 단독 기준선과 SELF 해석
 
@@ -60,7 +62,7 @@
 | 원문 | 확인한 겹침 | 우리 설계에 주는 제약 |
 |---|---|---|
 | [Reasoning Relay, v1](https://arxiv.org/html/2512.20647v1) | 부분 CoT와 모델 간 전환. 25/50/75%는 누적 로그확률 기준 | 토큰 길이 비율 재현이라고 쓰지 않는다. 수치는 근거로 인용하지 않는다. |
-| [Reasoning that Travels](https://arxiv.org/abs/2605.28913) | force-answer와 free-generation, 부분 trace, 정답 노출 분석 | 최신 교수 지시는 force-answer에 더 가깝다. 이 설정 자체의 신규성을 주장할 수 없다. |
+| [Reasoning that Travels](https://arxiv.org/abs/2605.28913) | force-answer와 free-generation, 부분 trace, 정답 노출 분석 | 현재 OFF 파일럿은 force-answer에 가깝다. 메일의 최소 설정 대안과 구분하며 이 조작 자체의 신규성을 주장하지 않는다. |
 | [Thought Manipulation](https://arxiv.org/abs/2504.13626) | 작은 모델의 외부 추론을 thinking 시작·종료 사이에 배치 | 닫힌 trace 주입 자체도 기존 접근이다. |
 | [Off-Trajectory Reasoning, ICLR 2026](https://proceedings.iclr.cc/paper_files/paper/2026/hash/93f3ac5bb6d24ed7cec95ae11209ca34-Abstract-Conference.html) | 외부 추론의 유도 효과와 오류 회복 | 제공 모델 최종 오답을 prefix 오류의 증거로 대체하지 않는다. |
 | [LLM Shepherding](https://arxiv.org/abs/2601.22132) | 큰 모델의 짧은 prefix를 작은 모델에 전달 | L→S 힌트 및 비용 절감이라는 발상만으로 차별화할 수 없다. |

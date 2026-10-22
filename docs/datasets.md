@@ -8,7 +8,7 @@
 | [LogiQA 2.0](https://github.com/csitfun/LogiQA2.0) | 지문·선택지를 이용한 논리적 독해 | 산술 밖에서 양방향 전달과 오류 전파 비교 | 독해 능력·번역 영향도 포함될 수 있다. | 공식 영문 dev/test 준비·채점 구현 |
 | [ARC-Challenge](https://huggingface.co/datasets/allenai/ai2_arc) | 초등·중등 수준 과학 질문의 객관식 선택 | 지식과 추론이 함께 필요한 조건으로 확장 | 지식 부족과 추론 전달 실패를 구분하기 어렵다. | validation/test 준비·채점 구현 |
 | [StrategyQA](https://github.com/eladsegal/strategyqa) | 여러 사실을 연결해야 하는 짧은 질문 | 상식·다단계 추론으로 추가 확인 | 외부 사실 지식과 검색 유무를 통제해야 한다. 공식 코드의 train/dev 분할은 원 train을 나눈 비공식 분할이다. | 조사 완료, 어댑터 미구현 |
-| [ReClor](https://github.com/yuweihao/reclor) | 논리적 독해가 필요한 객관식 문제 | LogiQA와 다른 독해 자료로 견고성 확인 | 공개 개발 자료와 평가 서버 사용 구분이 필요하다. 이번 작업에서는 데이터 라이선스를 확정하지 못했다. | 조사 완료, 어댑터 미구현 |
+| [ReClor](https://github.com/yuweihao/reclor) | 논리적 독해가 필요한 객관식 문제 | LogiQA와 다른 독해 자료로 견고성 확인 | 공개 개발 자료와 평가 서버 사용 구분이 필요하다. 공식 README는 비상업적 연구 용도를 표시한다. 별도 재배포 허용 범위는 확정하지 못했다. | 조사 완료, 어댑터 미구현 |
 | [BIG-Bench Extra Hard](https://github.com/google-deepmind/bbeh) | 더 어려운 다단계 추론 과제 | BBH에서 천장 효과가 관측될 경우 대체·확장 | 작은 모델에서는 바닥 효과 가능성이 있으므로 파일럿으로 판단한다. | 조사 완료, 어댑터 미구현 |
 
 GPQA처럼 전문 지식 비중이 큰 자료를 첫 일반 추론 자료로 고르기보다는, 제한된 연구 규모에서는 BBH·LogiQA를 먼저 쓰는 방안을 제안한다. 이것은 검증된 성능 순위가 아니라 연구 목적과 분석 가능성에 따른 선택이다.
@@ -43,11 +43,11 @@ GPQA처럼 전문 지식 비중이 큰 자료를 첫 일반 추론 자료로 고
 - ARC의 사용한 HF 데이터 카드는 CC BY-SA 4.0을 표시한다. 원자료를 저장소에 재배포하지 않는다.
 - BBH는 사용할 파일과 연결된 원자료의 조건까지 기록할 계획이다. 공식 저장소에 연결된 BIG-bench와 BBH 논문을 함께 인용한다.
 - StrategyQA의 코드 MIT 표기를 모든 데이터 파일의 조건으로 자동 확대하지 않는다. 사용 전에 실제 받을 배포본의 조건을 확인할 계획이다.
-- ReClor 라이선스는 이번 조사에서 확정하지 못했으므로 바로 본 실험에 편입하지 않는다.
+- ReClor 공식 README의 다운로드 안내는 비상업적 연구 용도를 표시한다. 별도 재배포 허용 범위·실제 개발 정답과 test 평가 경로를 확인한 뒤 채택한다.
 - BBEH 공식 저장소에는 Apache-2.0이 표시되어 있다.
 
 ## 수학 자료와 연결
 
-기존 설계의 AIME 2024/2025 개발 자료를 그대로 지원한다. [AIME 2026](https://huggingface.co/datasets/math-ai/aime26)은 30문항인 것을 확인했으며 최종 평가 후보로 분리한다. [OlympiadBench 공식 저장소](https://github.com/OpenBMB/OlympiadBench)와 [HF 배포본](https://huggingface.co/datasets/Hothan/OlympiadBench)은 구분하여 인용한다. OlympiadBench `OE_TO_maths_en_COMP`는 정규화 경로만 구현했으며, 실제 다운로드 cardinality·공식 수학 채점기 연동은 본 평가 전 검증 항목이다. 노션의 674문항 수는 이번 코드의 실측 문항 수로 보고하지 않는다.
+기존 설계의 AIME 2024/2025 개발 자료를 그대로 지원한다. [AIME 2026](https://huggingface.co/datasets/math-ai/aime26)은 30문항인 것을 확인했으며 최종 평가 후보로 분리한다. [OlympiadBench 공식 저장소](https://github.com/OpenBMB/OlympiadBench)와 [HF 배포본](https://huggingface.co/datasets/Hothan/OlympiadBench)은 구분하여 인용한다. OlympiadBench `OE_TO_maths_en_COMP`는 정규화 경로만 구현했으며, 실제 다운로드 cardinality·공식 수학 채점기 연동은 본 평가 전 검증 항목이다. 현재 HF 데이터 서버 메타데이터에서는 674문항을 확인했다. 고정 revision으로 실제 준비한 문항 수와 공식 채점 검증이 완료됐다는 뜻은 아니다.
 
 기존 공개 자료가 모델 학습에 없었다는 보장은 없다. 이번 연구는 절대 성능 순위보다 동일 문항에서 전달 조건이 만드는 변화에 초점을 둘 계획이다.
