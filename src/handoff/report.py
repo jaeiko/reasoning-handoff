@@ -6,7 +6,8 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
-from .core import atomic_json, read_json
+from .core import atomic_json, digest, read_json
+from .plan import planned_cases
 
 
 def paired_bootstrap(differences, repetitions=5000, seed=1729):
@@ -49,17 +50,58 @@ def summarize(directory, allow_synthetic=False):
         raise ValueError("기록이 없습니다")
     if any(r["fingerprint"] != manifest["fingerprint"] for r in rows):
         raise ValueError("다른 실행의 기록이 섞였습니다")
+    if len({digest(r["key"]) for r in rows}) != len(rows):
+        raise ValueError("중복 문항 기록이 있습니다")
+    plan_path = directory / "plan.json"
+    if plan_path.exists():
+        plan = read_json(plan_path)
+        if plan["fingerprint"] != manifest["fingerprint"]:
+            raise ValueError("실행 계획의 해시가 일치하지 않습니다")
+        cases = plan["cases"]
+    else:
+        # 이전 버전 기록도 전체 조건 누락을 숨기지 않는다.
+        items = {r["item_id"]: {"id": r["item_id"], "dataset": r["dataset"]} for r in rows}
+        if set(items) != set(manifest["item_ids"]):
+            raise ValueError(
+                "구버전 기록에서 문항 전체가 누락됐습니다. 원본 자료로 계획을 복원하세요"
+            )
+        cases = {}
+        if any(not r["condition"].startswith("online_") for r in rows):
+            cases.update(planned_cases(manifest["config"], items.values()))
+        for provider, receiver in {
+            (r["provider"], r["receiver"]) for r in rows if r["condition"].startswith("online_")
+        }:
+            cases.update(planned_cases(manifest["config"], items.values(), provider, receiver))
+    expected_groups = defaultdict(set)
+    for case_id, case in cases.items():
+        expected_groups[group_key(case)].add(case_id)
     groups = defaultdict(list)
     for row in rows:
+        case_id = digest(row["key"])
+        if case_id not in cases or any(
+            row.get(k) != cases[case_id].get(k)
+            for k in (
+                "item_id",
+                "seed",
+                "dataset",
+                "condition",
+                "provider",
+                "receiver",
+                "ratio",
+                "budget",
+            )
+        ):
+            raise ValueError("실행 계획과 문항 기록이 일치하지 않습니다")
         groups[group_key(row)].append(row)
     output = []
     seeds = set(manifest["config"]["seeds"])
-    for key, records in groups.items():
+    for key, expected_ids in expected_groups.items():
+        records = groups[key]
         dataset, condition, provider, receiver, ratio, budget = key
         # 미채점 자료는 오답/정답으로 임의 변환하지 않는다.
         ungraded = sum(r["evaluation"]["correct"] is None for r in records)
-        expected = manifest["dataset_counts"][dataset] * len(seeds)
-        complete_group = len(records) == expected
+        expected = len(expected_ids)
+        complete_group = {digest(r["key"]) for r in records} == expected_ids
         online = condition.startswith("online_")
         times = [
             r.get("online_end_to_end_seconds")
@@ -86,7 +128,9 @@ def summarize(directory, allow_synthetic=False):
             else statistics.mean(bool(r["evaluation"]["correct"]) for r in records),
             "strict_answer_only_rate": statistics.mean(
                 r["evaluation"].get("strict_answer_only", False) for r in records
-            ),
+            )
+            if records
+            else None,
             "reasoning_marker_generated_count": sum(
                 r["evaluation"].get("reasoning_marker_generated", False) for r in records
             ),
@@ -98,7 +142,43 @@ def summarize(directory, allow_synthetic=False):
             "paired_vs_solo_off": None,
             "paired_vs_solo_on": None,
             "synthetic": manifest["synthetic"],
+            "missing_records": expected - len(records),
+            "answer_format_failures": sum(
+                not r["evaluation"].get("answer_format_valid", False)
+                for r in records
+                if r["status"] == "completed"
+            ),
+            "generation_length_limit_count": sum(
+                r.get("generation", {}).get("finish_reason") == "length" for r in records
+            ),
+            "trace_complete_count": sum(
+                r.get("trace", {}).get("status") == "complete" for r in records if r.get("trace")
+            ),
         }
+        for field in ("input_tokens", "output_tokens", "first_forward_seconds"):
+            values = [
+                r["generation"][field]
+                for r in records
+                if r.get("generation", {}).get(field) is not None
+            ]
+            row["mean_receiver_" + field] = statistics.mean(values) if values else None
+        memory = [
+            r["generation"]["peak_allocated_bytes"]
+            for r in records
+            if r.get("generation", {}).get("peak_allocated_bytes") is not None
+        ]
+        row["max_receiver_device_peak_allocated_bytes"] = max(memory) if memory else None
+        donor_tokens = [
+            r["donor_generation"]["output_tokens"] for r in records if r.get("donor_generation")
+        ]
+        row["mean_online_provider_output_tokens"] = (
+            statistics.mean(donor_tokens) if donor_tokens else None
+        )
+        actual_ratios = [
+            r["prefix"]["actual_ratio"] for r in records if r.get("prefix") and not online
+        ]
+        row["actual_ratio_min"] = min(actual_ratios) if actual_ratios else None
+        row["actual_ratio_max"] = max(actual_ratios) if actual_ratios else None
         if condition in ("handoff", "self", "online_handoff") and not ungraded and complete_group:
             for mode in ("off", "on"):
                 baseline_key = (
@@ -110,6 +190,10 @@ def summarize(directory, allow_synthetic=False):
                     None,
                 )
                 baselines = {(r["item_id"], r["seed"]): r for r in groups.get(baseline_key, [])}
+                if {digest(r["key"]) for r in baselines.values()} != expected_groups.get(
+                    baseline_key, set()
+                ):
+                    continue
                 paired = defaultdict(list)
                 paired_seeds = defaultdict(set)
                 transitions = defaultdict(int)
@@ -130,7 +214,7 @@ def summarize(directory, allow_synthetic=False):
                 stats = paired_bootstrap(complete)
                 if stats:
                     stats["transitions_question_seed_pairs"] = dict(transitions)
-                    stats["excluded_incomplete_questions"] = len(paired) - len(complete)
+                    stats["excluded_incomplete_questions"] = row["n_questions"] - len(complete)
                 row["paired_vs_solo_" + mode] = stats
         output.append(row)
     result = {
@@ -140,6 +224,9 @@ def summarize(directory, allow_synthetic=False):
         if manifest["synthetic"]
         else "실행된 기록만 집계. 미실행 조건과 문항 수를 함께 확인할 것.",
         "groups": output,
+        "all_planned_records_present": all(r["complete_group"] for r in output),
+        "expected_records": len(cases),
+        "actual_records": len(rows),
     }
     atomic_json(directory / "summary.json", result)
     with (directory / "summary.csv").open("w", encoding="utf-8", newline="") as handle:
@@ -151,6 +238,9 @@ def summarize(directory, allow_synthetic=False):
         "summary": str(directory / "summary.json"),
         "groups": len(output),
         "synthetic": manifest["synthetic"],
+        "all_planned_records_present": result["all_planned_records_present"],
+        "expected_records": len(cases),
+        "actual_records": len(rows),
     }
 
 
@@ -163,6 +253,9 @@ def export_review(directory):
         raise FileExistsError("기존 수동 검토표를 덮어쓰지 않습니다")
     with path.open("w", encoding="utf-8", newline="") as handle:
         fields = [
+            "record_file",
+            "condition",
+            "question_prompt",
             "item_id",
             "provider",
             "receiver",
@@ -188,6 +281,8 @@ def export_review(directory):
                     **{k: row.get(k) for k in fields if k in row},
                     "prefix": row["prefix"]["text"],
                     "response": row["generation"]["raw_text"],
+                    "record_file": "records/" + digest(row["key"]) + ".json",
+                    "question_prompt": row["prompt"],
                 }
             )
     return {"path": str(path)}

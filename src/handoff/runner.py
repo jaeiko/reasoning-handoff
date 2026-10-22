@@ -4,9 +4,14 @@ import contextlib
 import dataclasses
 import fcntl
 import importlib.metadata
+import json
+import math
+import os
 import platform
 import random
+import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -25,6 +30,7 @@ from .core import (
     score,
 )
 from .data import load_items
+from .plan import planned_cases
 
 
 def validate_config(config):
@@ -45,13 +51,25 @@ def validate_config(config):
         raise ValueError(
             f"설정 키 불일치: 누락 {required - set(config)}, 추가 {set(config) - required}"
         )
-    if not config["models"] or len(set(config["models"])) != len(config["models"]):
+    if (
+        not isinstance(config["models"], list)
+        or not config["models"]
+        or len(set(config["models"])) != len(config["models"])
+    ):
         raise ValueError("중복 없는 모델 목록이 필요합니다")
+    if config["dtype"] not in ("bfloat16", "float16"):
+        raise ValueError("dtype은 bfloat16 또는 float16")
+    if set(config["devices"]) != set(config["models"]):
+        raise ValueError("devices에는 models와 동일한 모델 키가 필요합니다")
     for key in config["models"]:
+        if key not in MODELS:
+            raise ValueError(f"등록되지 않은 모델: {key}")
         spec = MODELS[key]
         if spec.parameters > 8_000_000_000:
             raise ValueError("총 매개변수 8B 제한 초과")
-        if not config["devices"][key].startswith("cuda:"):
+        if not isinstance(config["devices"][key], str) or not re.fullmatch(
+            r"cuda:\d+", config["devices"][key]
+        ):
             raise ValueError("명시적인 CUDA 장치를 지정하세요")
     if not config["seeds"] or len(set(config["seeds"])) != len(config["seeds"]):
         raise ValueError("중복 없는 seed가 필요합니다")
@@ -64,18 +82,32 @@ def validate_config(config):
         if (
             not config[key]
             or len(set(config[key])) != len(config[key])
-            or any(not 0 < x <= 1 for x in config[key])
+            or any(
+                type(x) not in (int, float) or not math.isfinite(x) or not 0 < x <= 1
+                for x in config[key]
+            )
         ):
             raise ValueError("절단 비율은 중복 없이 0 < ratio <= 1")
     if any(type(n) is not int or n < 1 for n in config["online_provider_budgets"]):
         raise ValueError("온라인 생성 예산은 양의 정수")
+    if len(set(config["online_provider_budgets"])) != len(config["online_provider_budgets"]):
+        raise ValueError("온라인 생성 예산은 중복될 수 없습니다")
     if config["boundary"] not in ("sentence", "token"):
         raise ValueError("boundary는 sentence 또는 token")
+    if set(config["sampling"]) != {"on", "off"}:
+        raise ValueError("sampling은 on/off 두 설정이 필요합니다")
     for mode in ("on", "off"):
         params = config["sampling"][mode]
         if set(params) != {"temperature", "top_p", "top_k", "presence_penalty"}:
             raise ValueError("sampling 키 불일치")
-        if params["temperature"] <= 0 or not 0 < params["top_p"] <= 1 or params["top_k"] < 0:
+        if any(type(v) not in (int, float) or not math.isfinite(v) for v in params.values()):
+            raise ValueError("sampling 값은 유한한 숫자여야 합니다")
+        if (
+            params["temperature"] <= 0
+            or not 0 < params["top_p"] <= 1
+            or type(params["top_k"]) is not int
+            or params["top_k"] < 0
+        ):
             raise ValueError("sampling 값 오류")
     return config
 
@@ -106,6 +138,7 @@ def runtime_info():
         "platform": platform.platform(),
         "packages": versions,
         "gpu_inventory": gpu_inventory,
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
         "all_packages": dict(
             sorted(
                 (d.metadata["Name"], d.version)
@@ -183,6 +216,23 @@ class Store:
                 **value,
             },
         )
+        print(
+            json.dumps(
+                {"event": "case_saved", "key": key, "status": value["status"]}, ensure_ascii=False
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def register_plan(self, provider=None, receiver=None):
+        path = self.path / "plan.json"
+        previous = (
+            read_json(path) if path.exists() else {"fingerprint": self.fingerprint, "cases": {}}
+        )
+        if previous["fingerprint"] != self.fingerprint:
+            raise ValueError("실행 계획의 해시가 일치하지 않습니다")
+        previous["cases"].update(planned_cases(self.config, self.items, provider, receiver))
+        atomic_json(path, previous)
 
 
 @contextlib.contextmanager
@@ -198,6 +248,7 @@ def locked(directory):
 
 
 def initialize_model(store, key):
+    print(json.dumps({"event": "model_loading", "model": key}), file=sys.stderr, flush=True)
     model = create_backend(
         store.backend, MODELS[key], store.config["devices"][key], store.config["dtype"]
     )
@@ -213,7 +264,7 @@ def evaluation(output, item, thinking_off=True):
     # special token을 제거한 디코딩이 재추론 태그를 숨기지 않도록 원문도 검사한다.
     raw = output["raw_text"]
     if thinking_off and any(
-        tag in raw for tag in ("<think>", "</think>", "<|channel>", "<channel|>")
+        tag in raw for tag in ("<think>", "</think>", "<|channel>", "<channel|>", "<|think|>")
     ):
         audit["reasoning_marker_generated"] = True
         audit["strict_answer_only"] = False
@@ -230,6 +281,13 @@ def solo_key(item, key, seed, thinking):
 
 def offline_solos(store, selected=None):
     for key in selected or store.config["models"]:
+        if all(
+            store.get(solo_key(item, key, seed, thinking))
+            for item in store.items
+            for seed in store.config["seeds"]
+            for thinking in (True, False)
+        ):
+            continue
         model = initialize_model(store, key)
         try:
             for item in store.items:
@@ -296,6 +354,21 @@ def offline_solos(store, selected=None):
 def offline_handoffs(store, selected=None):
     # 제공 모델의 가중치는 필요 없다. 저장된 원래 토큰 경계와 prefix를 재사용한다.
     for receiver in selected or store.config["models"]:
+        planned = planned_cases(store.config, store.items).values()
+        targets = [
+            r
+            for r in planned
+            if r["receiver"] == receiver and r["condition"] in ("handoff", "self")
+        ]
+        if all(store.get(r["key"]) for r in targets):
+            continue
+        for provider in store.config["models"]:
+            for item in store.items:
+                for seed in store.config["seeds"]:
+                    if store.get(solo_key(item, provider, seed, True)) is None:
+                        raise ValueError(
+                            f"제공 trace가 없습니다. 먼저 모든 모델의 solo 단계를 실행하세요: {provider}, {item['id']}"
+                        )
         model = initialize_model(store, receiver)
         try:
             for provider in store.config["models"]:
@@ -385,6 +458,11 @@ def offline_handoffs(store, selected=None):
 def online_pair(store, provider, receiver):
     if provider == receiver:
         raise ValueError("온라인은 서로 다른 모델 쌍을 지정하세요. SELF는 오프라인에서 실행합니다")
+    if all(
+        store.get(r["key"])
+        for r in planned_cases(store.config, store.items, provider, receiver).values()
+    ):
+        return
     # 실제 단일 요청의 전체 경과 시간. 두 모델 상주 조건이며 CPU offload는 사용하지 않는다.
     source = initialize_model(store, provider)
     target = None
@@ -491,6 +569,7 @@ def online_pair(store, provider, receiver):
                             "prefix": prefix,
                             "donor_generation": donor,
                             "donor_prompt": prompt_source,
+                            "donor_trace_status": trace["status"] if donor else None,
                             "generation": output,
                             "evaluation": evaluation(scored_output, item, not thinking),
                             "online_end_to_end_seconds": None
@@ -513,6 +592,15 @@ def online_pair(store, provider, receiver):
 
 def run(config_path, data_path, output, backend, stage, model=None, provider=None, receiver=None):
     config = validate_config(read_json(config_path))
+    if backend not in ("mock", "transformers") or stage not in ("all", "solo", "handoff", "online"):
+        raise ValueError("지원하지 않는 backend 또는 stage")
+    if stage == "online":
+        if model or not provider or not receiver or provider == receiver:
+            raise ValueError("온라인에는 서로 다른 --provider/--receiver만 지정하세요")
+        if not config["online_provider_budgets"]:
+            raise ValueError("온라인 전달 예산이 비었습니다")
+    elif provider or receiver or (stage == "all" and model):
+        raise ValueError("--provider/--receiver는 online 전용, --model은 solo/handoff 전용입니다")
     items = load_items(data_path)
     if backend == "mock" and any(r["dataset"] != "synthetic" for r in items):
         raise ValueError(
@@ -531,6 +619,9 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
         if metadata.get("content_sha256") and metadata["content_sha256"] != digest(items):
             raise ValueError("자료 파일과 자료 manifest의 해시가 다릅니다")
         store = Store(output, config, items, backend, metadata)
+        store.register_plan(
+            provider if stage == "online" else None, receiver if stage == "online" else None
+        )
         if stage in ("solo", "all"):
             offline_solos(store, [model] if model else None)
         if stage in ("handoff", "all"):

@@ -1,0 +1,59 @@
+"""실행 전에 고정하는 문항·조건 목록. 결과가 없는 조건도 집계에 남긴다."""
+
+from .core import digest
+
+
+def planned_cases(config, items, provider=None, receiver=None):
+    cases = []
+    for item in items:
+        for seed in config["seeds"]:
+            base = {"item_id": item["id"], "dataset": item["dataset"], "seed": seed}
+            if provider is not None:
+                for condition, budget in [("solo_on", None), ("solo_off", None)] + [
+                    ("handoff", n) for n in config["online_provider_budgets"]
+                ]:
+                    cases.append(
+                        {
+                            **base,
+                            "condition": "online_" + condition,
+                            "provider": provider,
+                            "receiver": receiver,
+                            "budget": budget,
+                            "key": [
+                                "online",
+                                condition,
+                                item["id"],
+                                provider,
+                                receiver,
+                                seed,
+                                budget,
+                            ],
+                        }
+                    )
+                continue
+            for target in config["models"]:
+                for condition in ("solo_on", "solo_off"):
+                    cases.append(
+                        {
+                            **base,
+                            "condition": condition,
+                            "provider": None,
+                            "receiver": target,
+                            "key": [condition, item["id"], target, seed],
+                        }
+                    )
+                for source in config["models"]:
+                    condition = "self" if source == target else "handoff"
+                    ratios = config["self_ratios"] if source == target else config["ratios"]
+                    for ratio in ratios:
+                        cases.append(
+                            {
+                                **base,
+                                "condition": condition,
+                                "provider": source,
+                                "receiver": target,
+                                "ratio": ratio,
+                                "key": [condition, item["id"], source, target, seed, ratio],
+                            }
+                        )
+    return {digest(row["key"]): row for row in cases}

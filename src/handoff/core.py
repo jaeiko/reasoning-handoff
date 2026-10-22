@@ -177,10 +177,15 @@ def parse_trace(ids, tokenizer, spec, prompt, allow_partial=False):
     end = find_sequence(ids, closing, start)
     if end < 0:
         trace_ids = ids[start:] if allow_partial else []
+        partial_text = tokenizer.decode(trace_ids, skip_special_tokens=False)
+        if allow_partial and (
+            not partial_text.strip() or any(x in partial_text for x in CONTROL_MARKERS)
+        ):
+            return {"status": "invalid_trace", "ids": [], "text": partial_text, "answer_text": ""}
         return {
             "status": "partial" if allow_partial else "unclosed",
             "ids": trace_ids,
-            "text": tokenizer.decode(trace_ids, skip_special_tokens=False),
+            "text": partial_text,
             "answer_text": "",
         }
     trace_ids = ids[start:end]
@@ -285,7 +290,6 @@ def exposure_flag(prefix, gold, kind):
     if kind in ("integer", "number"):
         return bool(re.search(r"(?<![\w.])" + re.escape(str(gold)) + r"(?![\w.])", prefix))
     if kind == "choice":
-        return bool(
-            re.search(r"(?:answer\s*(?:is|:)\s*|\()" + re.escape(str(gold)) + r"\b", prefix, re.I)
-        )
+        label = re.escape(str(gold).strip().strip("()"))
+        return bool(re.search(r"(?:answer\s*(?:is|:)\s*\(?|\()" + label + r"\b", prefix, re.I))
     return str(gold).casefold() in prefix.casefold()

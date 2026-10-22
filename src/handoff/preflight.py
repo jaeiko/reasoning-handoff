@@ -1,0 +1,127 @@
+"""가중치 적재 전 서버·공식 템플릿 점검. GPU 생성 성공을 보장하지 않는다."""
+
+import importlib.metadata
+import os
+import shutil
+
+from .core import MODELS, make_prompt, parse_trace, read_json
+from .runner import runtime_info, validate_config
+
+
+def check_template(spec, tokenizer):
+    on = make_prompt(tokenizer, spec, "Compute 1 + 1.", True)
+    off = make_prompt(tokenizer, spec, "Compute 1 + 1.", False)
+    injected = make_prompt(tokenizer, spec, "Compute 1 + 1.", False, "The sum is two.")
+    if on == off or not injected.rstrip().endswith(spec.closing):
+        raise ValueError("ON/OFF 또는 닫힌 prefix 형식 검사 실패")
+    opening = "" if on.rstrip().endswith(spec.opening.rstrip()) else spec.opening
+    synthetic = opening + "A test trace.\n" + spec.closing + "<answer>2</answer>"
+    parsed = parse_trace(tokenizer.encode(synthetic, add_special_tokens=False), tokenizer, spec, on)
+    if parsed["status"] != "complete" or parsed["answer_text"] != "<answer>2</answer>":
+        raise ValueError("추론·답변 분리 검사 실패")
+    return {
+        "model": spec.key,
+        "repo": spec.repo,
+        "revision": spec.revision,
+        "on_suffix": on[-100:],
+        "off_suffix": off[-100:],
+        "injected_suffix": injected[-120:],
+        "passed": True,
+        "scope": "tokenizer_and_template_only_no_generation",
+    }
+
+
+def preflight(config_path, provider=None, receiver=None):
+    config = validate_config(read_json(config_path))
+    if bool(provider) != bool(receiver) or (provider and provider == receiver):
+        raise ValueError("온라인 점검에는 서로 다른 provider/receiver 쌍이 필요합니다")
+    selected = [provider, receiver] if provider else config["models"]
+    if any(k not in config["models"] for k in selected):
+        raise ValueError("설정에 없는 모델")
+    result = {
+        "ready": False,
+        "scope": "preflight_no_weights_no_generation",
+        "mode": "online_two_models_resident" if provider else "offline_one_model_at_a_time",
+        "runtime": runtime_info(),
+        "errors": [],
+        "warnings": [],
+        "models": [],
+        "devices": [],
+        "working_directory_free_bytes": shutil.disk_usage(os.getcwd()).free,
+    }
+    errors = result["errors"]
+    try:
+        from packaging.requirements import Requirement
+    except ImportError:
+        errors.append("GPU 의존성 미설치: python -m pip install -e '.[gpu,dev]' 실행 필요")
+        return result
+    for req in importlib.metadata.requires("reasoning-handoff") or []:
+        requirement = Requirement(req)
+        if requirement.marker and not requirement.marker.evaluate({"extra": "gpu"}):
+            continue
+        try:
+            version = importlib.metadata.version(requirement.name)
+            if version not in requirement.specifier:
+                errors.append(
+                    f"패키지 버전 불일치: {requirement.name} {version}, 필요 {requirement.specifier}"
+                )
+        except importlib.metadata.PackageNotFoundError:
+            errors.append(f"패키지 미설치: {requirement.name}")
+    try:
+        import torch
+        import transformers
+        from transformers import AutoTokenizer
+    except ImportError as error:
+        errors.append(str(error))
+        return result
+    if not torch.cuda.is_available():
+        errors.append("CUDA 사용 불가. 드라이버와 CUDA용 PyTorch 설치를 확인하세요")
+    else:
+        for device in sorted({config["devices"][k] for k in selected}):
+            try:
+                with torch.cuda.device(device):
+                    probe = torch.ones(1, device=device) + 1
+                    torch.cuda.synchronize(device)
+                    del probe
+                    free, total = torch.cuda.mem_get_info(device)
+                    keys = [k for k in selected if config["devices"][k] == device]
+                    weights = [MODELS[k].parameters * 2 for k in keys]
+                    estimate = sum(weights) if provider else max(weights)
+                    bf16 = torch.cuda.is_bf16_supported()
+                    result["devices"].append(
+                        {
+                            "device": device,
+                            "name": torch.cuda.get_device_name(device),
+                            "free_bytes": free,
+                            "total_bytes": total,
+                            "bf16_supported": bf16,
+                            "compute_capability": list(torch.cuda.get_device_capability(device)),
+                            "pytorch_cuda_arch_list": torch.cuda.get_arch_list(),
+                            "weights_only_estimated_bytes": estimate,
+                        }
+                    )
+                    if config["dtype"] == "bfloat16" and not bf16:
+                        errors.append(
+                            f"{device}: BF16 미지원. 별도 float16 설정과 새 실행 폴더가 필요합니다"
+                        )
+                    if free <= estimate:
+                        result["warnings"].append(
+                            f"{device}: 여유 메모리가 FP16/BF16 가중치 추정치 이하입니다. 실제 적재는 OOM일 수 있습니다"
+                        )
+            except (RuntimeError, ValueError, AssertionError) as error:
+                errors.append(f"{device}: {error}")
+    for key in selected:
+        spec = MODELS[key]
+        try:
+            getattr(transformers, spec.architecture)
+            tokenizer = AutoTokenizer.from_pretrained(
+                spec.repo, revision=spec.revision, trust_remote_code=False
+            )
+            result["models"].append(check_template(spec, tokenizer))
+        except Exception as error:
+            errors.append(f"{key}: {type(error).__name__}: {error}")
+    result["warnings"].append(
+        "가중치 추정치는 KV 캐시·활성값·워크스페이스를 제외합니다. 실제 적재/생성/시간 검증은 GPU 파일럿에서 수행하세요"
+    )
+    result["ready"] = not errors
+    return result

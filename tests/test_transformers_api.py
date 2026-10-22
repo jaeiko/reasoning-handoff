@@ -1,0 +1,109 @@
+"""선택적 CPU 통합 검사: 작은 무작위 모델. 실제 모델 성능/CUDA 검사가 아니다."""
+
+import pytest
+
+torch = pytest.importorskip("torch")
+transformers = pytest.importorskip("transformers")
+
+from handoff.backend import MockTokenizer, TransformersBackend  # noqa: E402
+from handoff.core import MODELS  # noqa: E402
+
+
+def tiny_model(family):
+    base = dict(
+        vocab_size=256,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        max_position_embeddings=256,
+        bos_token_id=1,
+        eos_token_id=2,
+        pad_token_id=0,
+    )
+    if family == "qwen3":
+        return transformers.Qwen3ForCausalLM(transformers.Qwen3Config(**base))
+    if family == "qwen35":
+        text = dict(
+            **base,
+            layer_types=["linear_attention", "full_attention"],
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            partial_rotary_factor=1.0,
+            rope_parameters={"rope_type": "default", "mrope_section": [1, 1, 2]},
+        )
+        vision = dict(
+            depth=1,
+            hidden_size=16,
+            intermediate_size=32,
+            num_heads=2,
+            out_hidden_size=32,
+            num_position_embeddings=16,
+        )
+        return transformers.Qwen3_5ForConditionalGeneration(
+            transformers.Qwen3_5Config(text_config=text, vision_config=vision)
+        )
+    text = dict(
+        **base,
+        vocab_size_per_layer_input=256,
+        hidden_size_per_layer_input=8,
+        global_head_dim=8,
+        layer_types=["sliding_attention", "full_attention"],
+        sliding_window=16,
+    )
+    return transformers.Gemma4ForConditionalGeneration(transformers.Gemma4Config(text_config=text))
+
+
+@pytest.mark.parametrize("key", ["qwen3_1_7b", "qwen35_2b", "gemma4_e2b"])
+def test_actual_generate_api_and_stop_sequence(monkeypatch, key):
+    spec = MODELS[key]
+    model = tiny_model(spec.family).eval()
+
+    class Tokenizer(MockTokenizer):
+        model_max_length = 256
+        pad_token_id = 0
+        eos_token_id = 2
+
+        def __call__(self, prompt, **kwargs):
+            ids = torch.tensor([self.encode(prompt)])
+            return transformers.BatchEncoding(
+                {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+            )
+
+    backend = TransformersBackend.__new__(TransformersBackend)
+    backend.torch, backend.spec, backend.device = torch, spec, "cpu"
+    backend.tokenizer, backend.model = Tokenizer(), model
+    # 이 테스트에서만 CUDA 측정을 무효화한다. 제품 경로는 여전히 CUDA를 요구한다.
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda *args: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *args: 0)
+    wanted = backend.tokenizer.encode("trace" + spec.closing + "ignored")
+
+    class ForceTokens(transformers.LogitsProcessor):
+        def __call__(self, input_ids, scores):
+            scores.fill_(float("-inf"))
+            scores[0, wanted[input_ids.shape[-1] - 1]] = 0
+            return scores
+
+    generate = model.generate
+
+    def forced_generate(**kwargs):
+        kwargs["logits_processor"].append(ForceTokens())
+        return generate(**kwargs)
+
+    monkeypatch.setattr(model, "generate", forced_generate)
+    result = backend.generate(
+        "Q",
+        len(wanted),
+        17,
+        {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
+        stop_think=True,
+    )
+    assert result["raw_text"] == "trace" + spec.closing
+    assert result["finish_reason"] == "think_closed"
+    assert result["first_forward_seconds"] is not None
+    assert not model._forward_hooks and not model._forward_pre_hooks

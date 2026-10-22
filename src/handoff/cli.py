@@ -2,8 +2,9 @@ import argparse
 import dataclasses
 import json
 
-from .core import MODELS
+from .core import MODELS, atomic_json
 from .data import BBH_TASKS, HF_DATA, prepare
+from .preflight import preflight
 from .report import export_review, summarize
 from .runner import doctor, run
 
@@ -13,6 +14,11 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="서버·CUDA·라이브러리 확인")
     sub.add_parser("models", help="검증한 모델과 고정 revision 출력")
+    check = sub.add_parser("preflight", help="가중치 다운로드 전 CUDA·패키지·템플릿 점검")
+    check.add_argument("--config", required=True)
+    check.add_argument("--provider", choices=MODELS)
+    check.add_argument("--receiver", choices=MODELS)
+    check.add_argument("--output", default="runs/environment/preflight.json")
     data = sub.add_parser("prepare", help="자료 다운로드 및 문항 ID 고정")
     data.add_argument("--dataset", choices=["bbh", "logiqa", *HF_DATA], required=True)
     data.add_argument("--task", choices=BBH_TASKS)
@@ -37,6 +43,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "doctor":
         result = doctor()
+    elif args.command == "preflight":
+        result = preflight(args.config, args.provider, args.receiver)
+        atomic_json(args.output, result)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if not result["ready"]:
+            raise SystemExit(2)
+        return
     elif args.command == "models":
         result = [dataclasses.asdict(m) for m in MODELS.values()]
     elif args.command == "prepare":

@@ -4,7 +4,7 @@
 
 교수님의 메일은 수신 모델의 reasoning effort를 **OFF 또는 최소 설정**으로 제어하도록 요청했습니다. OFF만이 유일한 최종 지침이라는 뜻은 아닙니다. 공식 최소 설정은 모델별 지원과 의미를 확인한 뒤 별도 조건으로 검토하며, 현재 코드에는 구현되어 있지 않습니다. 작은 출력 상한을 공식 minimum 설정으로 취급하지 않습니다. 본 실험 조건은 아직 확정되지 않았습니다.
 
-**현재 상태: CPU 검증을 마친 파일럿용 구현. 실제 GPU 생성·속도·정확도는 아직 측정하지 않았습니다.**
+**현재 상태: 설치·CPU 회귀 검사·실제 토크나이저·작은 무작위 모델의 생성 API를 확인한 OFF 파일럿용 구현. 실제 가중치의 GPU 생성·속도·정확도는 아직 측정하지 않았습니다.**
 
 - [설계 검토 및 교체 문장](docs/design-review.md)
 - [실험 프로토콜](docs/protocol.md)
@@ -32,19 +32,16 @@ handoff summarize runs/mock --allow-synthetic
 
 ## 서버에서 첫 실험
 
+저장소 clone 후 **배정받은 GPU 한 대**를 선택한 환경에서 실행합니다. 스케줄러가 지정한 `CUDA_VISIBLE_DEVICES`는 유지합니다. 직접 지정하는 방법은 [서하님 실행 안내](docs/server-runbook.md)를 따릅니다.
+
 ```bash
-python -m pip install -e '.[gpu,dev]'
-handoff doctor
-python scripts/check_templates.py --models qwen35_2b qwen35_4b
-handoff prepare --dataset bbh --task logical_deduction_five_objects \
-  --partition pilot --limit 10 --output data/pilot_bbh.jsonl
-handoff run --config configs/pilot_qwen35.json \
-  --data data/pilot_bbh.jsonl --output runs/pilot_bbh --stage all
-handoff summarize runs/pilot_bbh
-handoff export-review runs/pilot_bbh
+bash scripts/server_setup.sh
+bash scripts/run_pilot.sh smoke
 ```
 
-GPU 사양에 맞는 dtype·장치와 파일럿 예산은 [실행 절차](docs/server-runbook.md)에서 확인합니다. 가중치는 실행할 때 다운로드합니다. GPU가 없을 때 자동으로 CPU 실험으로 바꾸지 않습니다.
+설치·CUDA·메모리·ON/OFF 템플릿을 자동 점검한 뒤 BBH 개발 2문항을 실행합니다. 기본 Qwen3.5 쌍의 결과는 `runs/qwen35_bbh_smoke/`에 28개 기록으로 저장합니다. 원문·종료·OFF 준수·채점을 검토한 다음 `bash scripts/run_pilot.sh solo`, `bash scripts/run_pilot.sh handoff` 순서로 개발 10문항(총 140개 기록)을 진행합니다. 온라인은 두 모델이 배정 GPU에 함께 적재될 때 `bash scripts/run_pilot.sh online`으로 별도 실행합니다(기본 총 100개 기록).
+
+가중치는 실행할 때 다운로드합니다. GPU가 없으면 CPU 실험으로 자동 전환하지 않습니다. 자동 점검 성공만으로 실제 모델 적재/생성이 성공했다고 기록하지 않습니다. 구체적인 실패 대응·재개·다른 데이터/모델 명령은 실행 안내에 있습니다.
 
 ## 구현한 비교
 
@@ -62,7 +59,9 @@ SELF는 재시작과 강제 추론 종료가 함께 포함된 대조군입니다
 
 ## 결과 저장
 
-`runs/<이름>/manifest.json`에 설정·모델 revision·코드 해시·문항 해시·환경을 저장합니다. `records/*.json`에는 문항별 프롬프트, 원래 생성 토큰, trace, 실제 전달 prefix, 설정, 출력, 채점, 시간이 저장됩니다. 문항 기록은 원자적으로 교체되어 중단 후 동일 명령으로 재개할 수 있습니다. 한 실행 폴더에는 동시에 한 프로세스만 접근합니다.
+`runs/<이름>/manifest.json`에 설정·모델 revision·코드 해시·문항 해시·환경과 GPU 노출 설정을 저장합니다. `plan.json`은 사전 계획한 문항·조건 목록입니다. `records/*.json`에는 프롬프트, 생성 토큰, trace, prefix, 출력, 채점, 시간이 저장됩니다. 기록은 원자적으로 교체되어 중단 후 동일 명령으로 재개할 수 있습니다. 완료 단계는 가중치도 다시 적재하지 않습니다. 한 실행 폴더에는 동시에 한 실행 프로세스만 접근합니다.
+
+요약표는 통째로 미실행된 조건도 0개/누락으로 표시합니다. 누락 조건과 누락 기준선의 정확도·대응 비교는 산출하지 않습니다. 도우미 스크립트는 실행 중 출력과 오류를 `logs/`에 남깁니다.
 
 자료·설정·코드·실행 환경이 바뀌면 새 폴더가 필요합니다. 실패한 제공 trace를 조용히 빼지 않고 기록합니다. 데이터셋, 가중치, 실제 연구 결과, 인증 정보는 Git에 올리지 않습니다.
 
