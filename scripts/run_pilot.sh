@@ -9,7 +9,11 @@ if [[ ! "$mode" =~ ^(smoke|solo|handoff|online)$ || ! "$label" =~ ^[a-zA-Z0-9_-]
   printf '%s\n' '사용법: bash scripts/run_pilot.sh smoke|solo|handoff|online [config.json] [새 실행 이름]'
   exit 2
 fi
-source .venv/bin/activate
+# Conda 환경 'urp' 활성화 확인 (이름 또는 경로)
+if [[ "${CONDA_DEFAULT_ENV:-}" != "urp" && "${CONDA_DEFAULT_ENV:-}" != */urp ]]; then
+  printf '%s\n' '오류: Conda 환경 urp가 활성화되어 있지 않습니다. 먼저 conda activate urp를 실행하세요.' >&2
+  exit 1
+fi
 export PYTHONUNBUFFERED=1
 limit=10
 suffix=offline

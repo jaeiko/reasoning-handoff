@@ -24,13 +24,13 @@ export CUDA_VISIBLE_DEVICES=0
 
 ## 2. 설치와 자동 점검
 
-Python 3.11 이상, 3.12 권장. `.venv`에 고정 패키지를 설치합니다. 시스템 드라이버는 변경하지 않습니다.
+Python 3.11 이상, 3.12 권장. Conda 환경 `urp`에 고정 패키지를 설치합니다. 시스템 드라이버는 변경하지 않습니다.
 
 ```bash
 bash scripts/server_setup.sh
 ```
 
-`python3`가 구버전이고 `python3.12`가 있다면 `HANDOFF_PYTHON=python3.12 bash scripts/server_setup.sh`로 실행합니다.
+Conda 환경 `urp`를 먼저 활성화합니다: `conda activate urp`. 환경이 활성화되지 않으면 스크립트가 오류를 표시하고 종료합니다.
 
 설치 충돌·테스트·CUDA 연산·BF16·모델 클래스·고정 토크나이저의 ON/OFF와 추론/답 분리를 검사합니다. GPU 이름·총/여유 VRAM·compute capability·PyTorch CUDA 아키텍처·패키지·코드 커밋을 `runs/environment/`에 저장합니다. 오류가 있으면 다음 단계로 진행하지 않습니다. 사전 점검 실패 종료 코드는 2입니다.
 
@@ -91,7 +91,7 @@ OOM이면 로그를 보존하고 미완료로 기록합니다. 자동 양자화�
 일반 추론과 수학의 출력·채점을 모두 점검합니다.
 
 ```bash
-source .venv/bin/activate
+conda activate urp
 handoff prepare --dataset logiqa --partition pilot --limit 10 --output data/pilot_logiqa.jsonl
 handoff prepare --dataset aime2025 --partition pilot --limit 10 --output data/pilot_aime2025.jsonl
 handoff run --config configs/pilot_qwen35.json --data data/pilot_logiqa.jsonl --output runs/qwen35_logiqa --stage all

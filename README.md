@@ -18,8 +18,7 @@
 Python 3.11 이상, 권장 3.12. 저장소 루트에서 실행합니다.
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+conda activate urp
 python -m pip install -e '.[dev]'
 python -m pytest -q
 handoff run --config configs/pilot_qwen35.json \

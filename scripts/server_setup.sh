@@ -3,12 +3,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 config="${1:-configs/pilot_qwen35.json}"
-python_bin="${HANDOFF_PYTHON:-python3}"
-"$python_bin" -c 'import sys; assert sys.version_info >= (3, 11), "Python 3.11 이상이 필요합니다 (권장 3.12)"'
-if [[ ! -d .venv ]]; then
-  "$python_bin" -m venv .venv
+# Conda 환경 'urp' 활성화 확인 (이름 또는 경로)
+if [[ "${CONDA_DEFAULT_ENV:-}" != "urp" && "${CONDA_DEFAULT_ENV:-}" != */urp ]]; then
+  printf '%s\n' '오류: Conda 환경 urp가 활성화되어 있지 않습니다. 먼저 conda activate urp를 실행하세요.' >&2
+  exit 1
 fi
-source .venv/bin/activate
+python -c 'import sys; assert sys.version_info >= (3, 11), "Python 3.11 이상이 필요합니다 (권장 3.12)"'
 mkdir -p runs/environment
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 exec > >(tee -a "runs/environment/setup-${stamp}.log") 2>&1
