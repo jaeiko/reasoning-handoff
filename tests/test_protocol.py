@@ -195,6 +195,53 @@ def test_missing_row_blocks_accuracy_and_repeated_seeds_not_independent(tmp_path
     assert incomplete[0]["accuracy"] is None
 
 
+def test_gold_surface_match_filtered_from_accuracy_and_paired(tmp_path):
+    """정답 노출 문항이 accuracy와 paired bootstrap 양쪽에서 제외되는지 검증한다.
+
+    픽스처: item1(gold="A"), item2(gold="B"). 모의 답은 항상 "A".
+    item1을 노출 문항으로 표시하면:
+      - accuracy_unfiltered = mean([correct=True, correct=False]) = 0.5
+      - accuracy           = mean([correct=False]) = 0.0  (item1 제외)
+    paired bootstrap에서도 item1이 제외되므로 n_questions == 1이어야 한다.
+    """
+    cfg = ROOT / "configs/pilot_qwen35.json"
+    data = ROOT / "tests/fixtures/synthetic.jsonl"
+    run(cfg, data, tmp_path, "mock", "all")
+    records_dir = tmp_path / "records"
+    # handoff·self 조건에서 item1(gold="A", correct=True)을 노출 문항으로 표시한다.
+    for p in records_dir.glob("*.json"):
+        r = json.loads(p.read_text())
+        if r["item_id"] == "synthetic/1" and r.get("prefix") is not None:
+            r["gold_surface_match"] = True
+            p.write_text(json.dumps(r))
+    summarize(tmp_path, True)
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    for group in summary["groups"]:
+        # 모든 그룹에 새 필드가 존재해야 한다.
+        assert "gold_surface_match_count" in group
+        assert "n_questions_evaluated" in group
+        assert "accuracy_unfiltered" in group
+        assert group["n_questions_evaluated"] == group["n_questions"] - group["gold_surface_match_count"]
+        cond = group["condition"]
+        if cond in ("handoff", "self"):
+            # item1을 노출로 표시했으므로 count=1
+            assert group["gold_surface_match_count"] == 1
+            # accuracy: item2(correct=False)만 남으므로 0.0
+            # accuracy_unfiltered: item1(True)+item2(False) = 0.5
+            assert group["accuracy"] == 0.0
+            assert group["accuracy_unfiltered"] == 0.5
+            # paired bootstrap은 노출 문항을 제외한 집합으로 계산된다.
+            paired = group.get("paired_vs_solo_off")
+            if paired is not None:
+                assert paired["n_questions"] == 1  # 2문항 - 1 노출 = 1
+                assert paired["excluded_exposed_questions"] == 1
+                assert paired["excluded_incomplete_questions"] == 0
+        else:
+            # solo 조건에는 prefix가 없으므로 항상 0
+            assert group["gold_surface_match_count"] == 0
+            assert group["n_questions_evaluated"] == group["n_questions"]
+
+
 def test_olympiad_never_reports_unverified_scores():
     assert score(None, ["2"], "olympiad") is None
     assert score("2", ["2"], "olympiad") is None

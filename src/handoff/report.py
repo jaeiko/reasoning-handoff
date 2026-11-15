@@ -110,6 +110,25 @@ def summarize(directory, allow_synthetic=False):
             for r in records
         ]
         times = [t for t in times if t is not None]
+        # 정답 노출 문항: prefix에 gold 답이 포함된 것으로 판정된 item_id 집합.
+        # solo 조건에는 gold_surface_match 필드가 없으므로 get()이 None(falsy)을 반환한다.
+        exposed_item_ids = {r["item_id"] for r in records if r.get("gold_surface_match")}
+        n_exposed = len(exposed_item_ids)
+        filtered_records = [r for r in records if r["item_id"] not in exposed_item_ids]
+        ungraded_filtered = sum(r["evaluation"]["correct"] is None for r in filtered_records)
+        # 필터링 전 정확도 (비교용 보조 지표; 기존 계산 방식)
+        accuracy_unfiltered = (
+            None
+            if ungraded or not complete_group
+            else statistics.mean(bool(r["evaluation"]["correct"]) for r in records)
+        )
+        # 필터링 후 정확도 (primary): 정답 노출 문항 제외
+        accuracy = (
+            None
+            if ungraded_filtered or not complete_group or not filtered_records
+            else statistics.mean(bool(r["evaluation"]["correct"]) for r in filtered_records)
+        )
+        n_questions = len({r["item_id"] for r in records})
         row = {
             "dataset": dataset,
             "condition": condition,
@@ -120,12 +139,13 @@ def summarize(directory, allow_synthetic=False):
             "n_records": len(records),
             "expected_records": expected,
             "complete_group": complete_group,
-            "n_questions": len({r["item_id"] for r in records}),
+            "n_questions": n_questions,
+            "gold_surface_match_count": n_exposed,
+            "n_questions_evaluated": n_questions - n_exposed,
             "ungraded": ungraded,
             "invalid_source": sum(r["status"] != "completed" for r in records),
-            "accuracy": None
-            if ungraded or not complete_group
-            else statistics.mean(bool(r["evaluation"]["correct"]) for r in records),
+            "accuracy": accuracy,
+            "accuracy_unfiltered": accuracy_unfiltered,
             "strict_answer_only_rate": statistics.mean(
                 r["evaluation"].get("strict_answer_only", False) for r in records
             )
@@ -198,6 +218,10 @@ def summarize(directory, allow_synthetic=False):
                 paired_seeds = defaultdict(set)
                 transitions = defaultdict(int)
                 for current in records:
+                    # 정답 노출 문항은 양쪽 조건에서 동일하게 제외한다.
+                    # solo baseline도 같은 item_id를 건너뛰므로 비교 집합이 일치한다.
+                    if current["item_id"] in exposed_item_ids:
+                        continue
                     before = baselines.get((current["item_id"], current["seed"]))
                     if before is None or before["evaluation"]["correct"] is None:
                         continue
@@ -214,7 +238,8 @@ def summarize(directory, allow_synthetic=False):
                 stats = paired_bootstrap(complete)
                 if stats:
                     stats["transitions_question_seed_pairs"] = dict(transitions)
-                    stats["excluded_incomplete_questions"] = row["n_questions"] - len(complete)
+                    stats["excluded_exposed_questions"] = n_exposed
+                    stats["excluded_incomplete_questions"] = (n_questions - n_exposed) - len(complete)
                 row["paired_vs_solo_" + mode] = stats
         output.append(row)
     result = {
