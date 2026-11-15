@@ -75,10 +75,10 @@ def validate_config(config):
             raise ValueError("명시적인 CUDA 장치를 지정하세요")
     if not config["seeds"] or len(set(config["seeds"])) != len(config["seeds"]):
         raise ValueError("중복 없는 seed가 필요합니다")
-    if any(not isinstance(s, int) or not 0 <= s < 2**32 for s in config["seeds"]):
+    if any(isinstance(s, bool) or not isinstance(s, int) or not 0 <= s < 2**32 for s in config["seeds"]):
         raise ValueError("seed는 0 이상 2**32 미만 정수")
     for key in ("provider_max_new_tokens", "receiver_max_new_tokens"):
-        if not isinstance(config[key], int) or config[key] < 1:
+        if isinstance(config[key], bool) or not isinstance(config[key], int) or config[key] < 1:
             raise ValueError("토큰 예산은 양의 정수")
     for key in ("ratios", "self_ratios"):
         if (
@@ -90,7 +90,7 @@ def validate_config(config):
             )
         ):
             raise ValueError("절단 비율은 중복 없이 0 < ratio <= 1")
-    if any(not isinstance(n, int) or n < 1 for n in config["online_provider_budgets"]):
+    if any(isinstance(n, bool) or not isinstance(n, int) or n < 1 for n in config["online_provider_budgets"]):
         raise ValueError("온라인 생성 예산은 양의 정수")
     if len(set(config["online_provider_budgets"])) != len(config["online_provider_budgets"]):
         raise ValueError("온라인 생성 예산은 중복될 수 없습니다")
@@ -107,6 +107,7 @@ def validate_config(config):
         if (
             params["temperature"] <= 0
             or not 0 < params["top_p"] <= 1
+            or isinstance(params["top_k"], bool)
             or not isinstance(params["top_k"], int)
             or params["top_k"] < 0
         ):
