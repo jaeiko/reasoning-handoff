@@ -149,7 +149,7 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                     issue("question_prompt", "원본 질문이 프롬프트와 다릅니다", path)
                 if len(gen["ids"]) != gen["output_tokens"]:
                     issue("output_tokens", "실제 토큰 ID 개수와 출력 길이가 다릅니다", path)
-                if any(type(token) is not int or token < 0 for token in gen["ids"]):
+                if any(isinstance(token, bool) or not isinstance(token, int) or token < 0 for token in gen["ids"]):
                     issue("token_ids", "유효하지 않은 생성 토큰 ID입니다", path)
                 if manifest["synthetic"] and MockTokenizer().decode(gen["ids"]) != raw:
                     issue("mock_decode", "모의 생성 토큰과 원문이 다릅니다", path)
