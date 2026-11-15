@@ -2,7 +2,7 @@
 """두 Receiver 예산 조건의 smoke test 결과를 나란히 비교한다.
 
 사용법:
-    python scripts/compare_receiver_budget.py runs/qwen35_bbh_smoke runs/qwen35_r1024_bbh_smoke
+    python scripts/compare_receiver_budget.py runs/qwen35_logiqa_smoke runs/qwen35_r1024_logiqa_smoke
 """
 from __future__ import annotations
 

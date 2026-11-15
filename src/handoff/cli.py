@@ -3,7 +3,7 @@ import dataclasses
 import json
 
 from .core import MODELS, atomic_json
-from .data import BBH_TASKS, HF_DATA, prepare
+from .data import HF_DATA, prepare
 from .preflight import preflight
 from .report import export_review, summarize
 from .runner import doctor, run
@@ -20,8 +20,7 @@ def main(argv=None):
     check.add_argument("--receiver", choices=MODELS)
     check.add_argument("--output", default="runs/environment/preflight.json")
     data = sub.add_parser("prepare", help="자료 다운로드 및 문항 ID 고정")
-    data.add_argument("--dataset", choices=["bbh", "logiqa", *HF_DATA], required=True)
-    data.add_argument("--task", choices=BBH_TASKS)
+    data.add_argument("--dataset", choices=["logiqa", *HF_DATA], required=True)
     data.add_argument("--partition", choices=["pilot", "evaluation"], required=True)
     data.add_argument("--limit", type=int, default=10)
     data.add_argument("--seed", type=int, default=20261022)
@@ -54,7 +53,7 @@ def main(argv=None):
         result = [dataclasses.asdict(m) for m in MODELS.values()]
     elif args.command == "prepare":
         result = prepare(
-            args.dataset, args.output, args.limit, args.seed, args.partition, args.task
+            args.dataset, args.output, args.limit, args.seed, args.partition
         )
     elif args.command == "run":
         result = run(

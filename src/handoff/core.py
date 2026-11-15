@@ -49,14 +49,6 @@ MODELS = {
     m.key: m
     for m in [
         ModelSpec(
-            "qwen35_2b",
-            "Qwen/Qwen3.5-2B",
-            "15852e8c16360a2fea060d615a32b45270f8a8fc",
-            "qwen35",
-            "Qwen3_5ForConditionalGeneration",
-            2274069824,
-        ),
-        ModelSpec(
             "qwen35_4b",
             "Qwen/Qwen3.5-4B",
             "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
@@ -95,6 +87,14 @@ MODELS = {
             "qwen3",
             "Qwen3ForCausalLM",
             4022468096,
+        ),
+        ModelSpec(
+            "qwen3_8b",
+            "Qwen/Qwen3-8B",
+            "b968826d9c46dd6066d109eabc6255188de91218",
+            "qwen3",
+            "Qwen3ForCausalLM",
+            8190735360,
         ),
     ]
 }

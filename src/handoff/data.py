@@ -8,15 +8,7 @@ from pathlib import Path
 from .core import atomic_json, digest, validate_text
 
 
-BBH_REVISION = "9ee07bd481feebf959a6b59d61ea57bdcf30964d"
 LOGIQA_REVISION = "955e1d3df6c59d9bfb44d9913da1e1a27ec14e18"
-BBH_TASKS = (
-    "logical_deduction_five_objects",
-    "tracking_shuffled_objects_five_objects",
-    "web_of_lies",
-    "boolean_expressions",
-    "date_understanding",
-)
 HF_DATA = {
     "aime2024": (
         "HuggingFaceH4/aime_2024",
@@ -34,6 +26,8 @@ HF_DATA = {
     ),
     "arc": ("allenai/ai2_arc", "210d026faf9955653af8916fad021475a3f00453", "ARC-Challenge", "test"),
     "gsm8k": ("openai/gsm8k", "740312add88f781978c0658806c59bc2815b9866", "main", "test"),
+    "zebralogic": ("WildEval/ZebraLogic", "0a473f5a0054835754ed156d5a79c6ce27178bb1", "mc_mode", "test"),
+    "mmlupro": ("TIGER-Lab/MMLU-Pro", "b189ec765aa7ed75c8acfea42df31fdae71f97be", None, "test"),
 }
 
 
@@ -63,30 +57,13 @@ def load_items(path):
     return rows
 
 
-def prepare(name, output, limit, seed, partition, task=None):
+def prepare(name, output, limit, seed, partition):
     """원문·해설을 프롬프트에 섞지 않고 고정 문항 집합을 만든다."""
     if limit <= 0:
         raise ValueError("limit은 양수여야 합니다")
     source = {}
     rows = []
-    if name == "bbh":
-        if task not in BBH_TASKS:
-            raise ValueError(f"BBH task 후보: {BBH_TASKS}")
-        url = f"https://raw.githubusercontent.com/suzgunmirac/BIG-Bench-Hard/{BBH_REVISION}/bbh/{task}.json"
-        data = json.loads(download(url))["examples"]
-        for i, d in enumerate(data):
-            kind = "choice" if str(d["target"]).startswith("(") else "exact"
-            rows.append(
-                {
-                    "id": f"bbh/{task}/{i}",
-                    "dataset": f"bbh/{task}",
-                    "question": d["input"],
-                    "answer": d["target"],
-                    "kind": kind,
-                }
-            )
-        source = {"url": url, "revision": BBH_REVISION, "split": "official_unsplit"}
-    elif name == "logiqa":
+    if name == "logiqa":
         split = "dev" if partition == "pilot" else "test"
         url = f"https://raw.githubusercontent.com/csitfun/LogiQA2.0/{LOGIQA_REVISION}/logiqa/DATA/LOGIQA/{split}.txt"
         for i, line in enumerate(download(url).splitlines()):
@@ -118,8 +95,8 @@ def prepare(name, output, limit, seed, partition, task=None):
             )
         if name in ("aime2024", "aime2025") and partition != "pilot":
             raise ValueError("AIME 2024/2025는 이 설계에서 개발 전용입니다")
-        if name in ("arc", "gsm8k") and partition == "pilot":
-            split = "validation" if name == "arc" else "train"
+        if name in ("arc", "gsm8k", "mmlupro") and partition == "pilot":
+            split = "validation" if name in ("arc", "mmlupro") else "train"
         data = load_dataset(repo, subset, split=split, revision=revision)
         for i, d in enumerate(data):
             question = d.get("question", d.get("problem"))
@@ -134,6 +111,23 @@ def prepare(name, output, limit, seed, partition, task=None):
                 answer, kind = d["answerKey"], "choice"
             elif name == "gsm8k":
                 answer, kind = d["answer"].split("####")[-1].strip(), "number"
+            elif name == "zebralogic":
+                # mc_mode: puzzle(지문) + question + choices
+                question = (
+                    d["puzzle"]
+                    + "\n\n"
+                    + d["question"]
+                    + "\n"
+                    + "\n".join(f"({chr(65 + k)}) {opt}" for k, opt in enumerate(d["choices"]))
+                )
+                answer, kind = d["answer"], "choice"
+            elif name == "mmlupro":
+                # options는 최대 10개(A–J)
+                question += "\n" + "\n".join(
+                    f"({chr(65 + k)}) {opt}" for k, opt in enumerate(d["options"])
+                )
+                answer, kind = d["answer"], "choice"
+                extra = {"category": d.get("category")}
             else:
                 answer, kind = d["final_answer"], "olympiad"
                 extra = {
@@ -142,9 +136,10 @@ def prepare(name, output, limit, seed, partition, task=None):
                 }
                 if d.get("context"):
                     question = d["context"] + "\n\n" + question
+            item_id = d.get("question_id", d.get("id", i)) if name == "mmlupro" else d.get("id", i)
             rows.append(
                 {
-                    "id": f"{name}/{split}/{d.get('id', i)}",
+                    "id": f"{name}/{split}/{item_id}",
                     "dataset": name,
                     "question": question,
                     "answer": answer,
@@ -155,9 +150,6 @@ def prepare(name, output, limit, seed, partition, task=None):
         source = {"repo": repo, "revision": revision, "subset": subset, "split": split}
     original_count = len(rows)
     random.Random(seed).shuffle(rows)
-    if name == "bbh":
-        # 분할은 limit에 의존하지 않아 개발·평가 문항이 겹치지 않는다.
-        rows = rows[:50] if partition == "pilot" else rows[50:]
     if limit > len(rows):
         raise ValueError(f"요청 {limit}개 > 분할의 가용 문항 {len(rows)}개")
     rows = rows[:limit]

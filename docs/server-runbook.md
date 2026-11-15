@@ -42,7 +42,7 @@ Conda 환경 `urp`를 먼저 활성화합니다: `conda activate urp`. 환경이
 bash scripts/run_pilot.sh smoke
 ```
 
-BBH 논리 과제 개발 풀의 2문항으로 Qwen3.5-2B/4B의 단독 ON/OFF, 양방향 25/50/75/100%, SELF 50%를 실행합니다. 결과는 `runs/qwen35_bbh_smoke/`, 예상 기록은 **28개**입니다. 작은 정답률을 성능 결과로 주장하기 위한 실험이 아닙니다.
+LogiQA 개발 풀의 2문항으로 Qwen3.5-4B와 Qwen3-8B의 단독 ON/OFF, 양방향 25/50/75/100%, SELF 50%를 실행합니다. 결과는 `runs/qwen35_logiqa_smoke/`, 예상 기록은 **28개**입니다. 작은 정답률을 성능 결과로 주장하기 위한 실험이 아닙니다.
 
 `summary.json`과 `records/*.json` 일부를 함께 확인합니다.
 
@@ -70,7 +70,7 @@ bash scripts/run_pilot.sh solo
 bash scripts/run_pilot.sh handoff
 ```
 
-위치는 `runs/qwen35_bbh_offline/`, 기본 설정에서 총 **140개** 기록입니다. 무효 제공 trace도 실패 기록 1개로 포함됩니다. 한 모델씩 적재합니다. `summary.csv`는 비교표, `summary.json`에는 대응 통계가 있습니다. `trace_review.csv`에는 프롬프트·prefix·생성 답·원본 경로가 있으며 기존 수동 검토표를 덮어쓰지 않습니다.
+위치는 `runs/qwen35_logiqa_offline/`, 기본 설정에서 총 **140개** 기록입니다. 무효 제공 trace도 실패 기록 1개로 포함됩니다. 한 모델씩 적재합니다. `summary.csv`는 비교표, `summary.json`에는 대응 통계가 있습니다. `trace_review.csv`에는 프롬프트·prefix·생성 답·원본 경로가 있으며 기존 수동 검토표를 덮어쓰지 않습니다.
 
 ## 5. 온라인 전체 시간
 
@@ -80,7 +80,7 @@ bash scripts/run_pilot.sh handoff
 bash scripts/run_pilot.sh online
 ```
 
-양방향 각각 제공 새 토큰 예산 256/512/1,024와 같은 두 모델 상주 상태의 수신 solo-ON/OFF를 측정합니다. 기본 10문항·seed 1개에서 총 **100개** 기록, 위치는 `runs/qwen35_bbh_online/`입니다. 한 방향에서 중단되면 반대 방향이 아직 계획 파일에 없을 수 있으므로 명령 종료 상태와 총 100개를 함께 확인합니다.
+양방향 각각 제공 새 토큰 예산 256/512/1,024와 같은 두 모델 상주 상태의 수신 solo-ON/OFF를 측정합니다. 기본 10문항·seed 1개에서 총 **100개** 기록, 위치는 `runs/qwen35_logiqa_online/`입니다. 한 방향에서 중단되면 반대 방향이 아직 계획 파일에 없을 수 있으므로 명령 종료 상태와 총 100개를 함께 확인합니다.
 
 `online_end_to_end_seconds`는 워밍업 후 제공 생성·전달·수신 처리까지 포함합니다. 최초 다운로드/적재·파일 저장·채점은 제외됩니다. 오프라인 수신 시간으로 온라인 속도 향상을 주장하지 않습니다. `first_forward_seconds`는 순수 prefill 또는 TTFT가 아닙니다. 서로 다른 토크나이저의 토큰 수를 같은 계산 비용으로 보지 않습니다. 메모리는 해당 프로세스의 PyTorch 할당량입니다.
 
@@ -123,6 +123,6 @@ Gemma 동시 적재는 더 큰 메모리가 필요하므로 별도 점검합니�
 
 ## 8. 본 평가 전
 
-개발 파일럿에서 추론 종료·OFF 출력·채점·메모리·시간 측정을 확인하고 모델·예산·샘플링·seed·표본·주 비교를 고정합니다. 그다음 분리된 BBH 평가 풀·LogiQA test·AIME2026 등을 사용합니다. BBH 개발/평가 선정 seed는 반드시 같은 값을 사용합니다. 정답률을 보고 유리한 문항만 남기지 않습니다.
+개발 파일럿에서 추론 종료·OFF 출력·채점·메모리·시간 측정을 확인하고 모델·예산·샘플링·seed·표본·주 비교를 고정합니다. 그다음 LogiQA test·ZebraLogic·MMLU-Pro·AIME2026 등을 사용합니다. 정답률을 보고 유리한 문항만 남기지 않습니다.
 
-현재는 수신 OFF 구현입니다. 공식 minimum·자유 이어쓰기는 미구현입니다. OlympiadBench도 공식 동치 채점 통합 전이므로 `correct=null`이며 정답률 본 평가에 사용하지 않습니다. AIME2025와 BBH/LogiQA 개발 파일럿은 이 기능 없이 시작할 수 있습니다.
+현재는 수신 OFF 구현입니다. 공식 minimum·자유 이어쓰기는 미구현입니다. OlympiadBench도 공식 동치 채점 통합 전이므로 `correct=null`이며 정답률 본 평가에 사용하지 않습니다. AIME2025와 LogiQA/ZebraLogic/MMLU-Pro 개발 파일럿은 이 기능 없이 시작할 수 있습니다.

@@ -1,7 +1,7 @@
 {
   "models": [
-    "qwen35_2b",
     "qwen35_4b",
+    "qwen3_8b",
     "gemma4_e2b",
     "gemma4_e4b"
   ],
@@ -43,7 +43,7 @@
     }
   },
   "devices": {
-    "qwen35_2b": "cuda:0",
+    "qwen3_8b": "cuda:0",
     "qwen35_4b": "cuda:0",
     "gemma4_e2b": "cuda:0",
     "gemma4_e4b": "cuda:0"

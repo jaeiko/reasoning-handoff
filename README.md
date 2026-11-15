@@ -38,7 +38,7 @@ bash scripts/server_setup.sh
 bash scripts/run_pilot.sh smoke
 ```
 
-설치·CUDA·메모리·ON/OFF 템플릿을 자동 점검한 뒤 BBH 개발 2문항을 실행합니다. 기본 Qwen3.5 쌍의 결과는 `runs/qwen35_bbh_smoke/`에 28개 기록으로 저장합니다. 원문·종료·OFF 준수·채점을 검토한 다음 `bash scripts/run_pilot.sh solo`, `bash scripts/run_pilot.sh handoff` 순서로 개발 10문항(총 140개 기록)을 진행합니다. 온라인은 두 모델이 배정 GPU에 함께 적재될 때 `bash scripts/run_pilot.sh online`으로 별도 실행합니다(기본 총 100개 기록).
+설치·CUDA·메모리·ON/OFF 템플릿을 자동 점검한 뒤 LogiQA 개발 2문항을 실행합니다. 기본 Qwen3.5 쌍의 결과는 `runs/qwen35_logiqa_smoke/`에 28개 기록으로 저장합니다. 원문·종료·OFF 준수·채점을 검토한 다음 `bash scripts/run_pilot.sh solo`, `bash scripts/run_pilot.sh handoff` 순서로 개발 10문항(총 140개 기록)을 진행합니다. 온라인은 두 모델이 배정 GPU에 함께 적재될 때 `bash scripts/run_pilot.sh online`으로 별도 실행합니다(기본 총 100개 기록).
 
 가중치는 실행할 때 다운로드합니다. GPU가 없으면 CPU 실험으로 자동 전환하지 않습니다. 자동 점검 성공만으로 실제 모델 적재/생성이 성공했다고 기록하지 않습니다. 구체적인 실패 대응·재개·다른 데이터/모델 명령은 실행 안내에 있습니다.
 
@@ -67,7 +67,7 @@ SELF는 재시작과 강제 추론 종료가 함께 포함된 대조군입니다
 ## 채점 범위
 
 - AIME: `<answer>` 안의 정수만 비교합니다. `062`와 `62`는 동일합니다.
-- BBH·LogiQA·ARC: 선택지 또는 과제별 짧은 문자열을 비교합니다.
+- ZebraLogic·MMLU-Pro·LogiQA·ARC: 선택지 문자열을 비교합니다.
 - GSM8K: 숫자를 비교합니다.
 - **OlympiadBench: 자료 정규화·생성은 지원하지만 공식 수학 동치 평가기 연결은 미완료입니다.** 답을 문자열만으로 맞다고 판단하지 않고 `correct=null`로 남깁니다. 이 상태의 정답률은 내보내지 않습니다.
 

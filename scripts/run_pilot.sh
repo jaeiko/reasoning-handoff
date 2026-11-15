@@ -19,13 +19,13 @@ limit=10
 suffix=offline
 if [[ "$mode" == smoke ]]; then limit=2; suffix=smoke; fi
 if [[ "$mode" == online ]]; then suffix=online; fi
-output="runs/${label}_bbh_${suffix}"
-data="data/pilot_bbh_${limit}.jsonl"
+output="runs/${label}_logiqa_${suffix}"
+data="data/pilot_logiqa_${limit}.jsonl"
 mkdir -p "$output/logs"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 exec > >(tee -a "$output/logs/${mode}-${stamp}.log") 2>&1
 if [[ ! -f "$data" ]]; then
-  python -m handoff.cli prepare --dataset bbh --task logical_deduction_five_objects \
+  python -m handoff.cli prepare --dataset logiqa \
     --partition pilot --seed 20261022 --limit "$limit" --output "$data"
 fi
 

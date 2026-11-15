@@ -22,9 +22,9 @@ bash scripts/run_pilot.sh online  configs/pilot_qwen35_r2048.json qwen35_r2048
 ```
 
 결과 위치:
-- `runs/qwen35_r2048_bbh_smoke/`
-- `runs/qwen35_r2048_bbh_offline/`
-- `runs/qwen35_r2048_bbh_online/`
+- `runs/qwen35_r2048_logiqa_smoke/`
+- `runs/qwen35_r2048_logiqa_offline/`
+- `runs/qwen35_r2048_logiqa_online/`
 
 ---
 

@@ -1,7 +1,7 @@
 {
   "models": [
-    "qwen35_2b",
-    "qwen35_4b"
+    "qwen35_4b",
+    "qwen3_8b"
   ],
   "seeds": [
     17
@@ -39,7 +39,7 @@
     }
   },
   "devices": {
-    "qwen35_2b": "cuda:0",
-    "qwen35_4b": "cuda:0"
+    "qwen35_4b": "cuda:0",
+    "qwen3_8b": "cuda:0"
   }
 }

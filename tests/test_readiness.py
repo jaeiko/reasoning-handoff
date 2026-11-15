@@ -33,14 +33,14 @@ def test_entire_condition_missing_is_visible_and_blocks_paired_estimate(tmp_path
 
 def test_completed_resume_does_not_reload_models(monkeypatch, tmp_path):
     run(CONFIG, DATA, tmp_path, "mock", "all")
-    run(CONFIG, DATA, tmp_path, "mock", "online", provider="qwen35_2b", receiver="qwen35_4b")
+    run(CONFIG, DATA, tmp_path, "mock", "online", provider="qwen35_4b", receiver="qwen3_8b")
 
     def forbidden(*args, **kwargs):
         raise AssertionError("이미 완료된 실행이 모델을 다시 적재했습니다")
 
     monkeypatch.setattr("handoff.runner.initialize_model", forbidden)
     run(CONFIG, DATA, tmp_path, "mock", "all")
-    run(CONFIG, DATA, tmp_path, "mock", "online", provider="qwen35_2b", receiver="qwen35_4b")
+    run(CONFIG, DATA, tmp_path, "mock", "online", provider="qwen35_4b", receiver="qwen3_8b")
 
 
 def test_raw_gemma_activation_is_not_hidden():
@@ -52,7 +52,7 @@ def test_raw_gemma_activation_is_not_hidden():
 
 
 @pytest.mark.parametrize("prefix", ["Answer is (A).", "The answer is A.", "We choose (A)."])
-def test_bbh_parenthesized_gold_exposure(prefix):
+def test_parenthesized_gold_exposure(prefix):
     assert exposure_flag(prefix, "(A)", "choice")
     assert not exposure_flag(prefix, "(B)", "choice")
 
@@ -62,7 +62,7 @@ def test_partial_control_token_is_invalid():
     parsed = parse_trace(
         tokenizer.encode("unfinished <|im_end|>"),
         tokenizer,
-        MODELS["qwen35_2b"],
+        MODELS["qwen35_4b"],
         "<think>\n",
         allow_partial=True,
     )
@@ -76,7 +76,7 @@ def test_partial_control_token_is_invalid():
         ("online_provider_budgets", [256, 256]),
         ("ratios", [True]),
         ("ratios", [float("nan")]),
-        ("devices", {"qwen35_2b": "cuda:abc", "qwen35_4b": "cuda:0"}),
+        ("devices", {"qwen35_4b": "cuda:abc", "qwen3_8b": "cuda:0"}),
     ],
 )
 def test_invalid_config_stops_before_loading(field, value):
@@ -96,7 +96,7 @@ def test_non_integer_sampling_top_k_rejected():
 def test_incompatible_cli_arguments_do_not_create_run(tmp_path):
     output = tmp_path / "uncreated"
     with pytest.raises(ValueError):
-        run(CONFIG, DATA, output, "mock", "all", model="qwen35_2b")
+        run(CONFIG, DATA, output, "mock", "all", model="qwen35_4b")
     assert not output.exists()
 
 

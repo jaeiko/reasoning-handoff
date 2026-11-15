@@ -58,7 +58,7 @@ def tiny_model(family):
     return transformers.Gemma4ForConditionalGeneration(transformers.Gemma4Config(text_config=text))
 
 
-@pytest.mark.parametrize("key", ["qwen3_1_7b", "qwen35_2b", "gemma4_e2b"])
+@pytest.mark.parametrize("key", ["qwen3_1_7b", "qwen35_4b", "gemma4_e2b"])
 def test_actual_generate_api_and_stop_sequence(monkeypatch, key):
     spec = MODELS[key]
     model = tiny_model(spec.family).eval()

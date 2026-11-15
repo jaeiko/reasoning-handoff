@@ -1,11 +1,11 @@
 # 모델 선정
 
-조사 기준일 2026-10-22. 최신 소형 후보는 Qwen3.5-2B·4B와 Gemma 4 E2B·E4B다. 공식 Qwen 계정의 Qwen3.6/3.8 목록에서도 총 8B 이하 후보를 찾아보았으나 이번 조사에서는 확인하지 못했다. ‘최신’은 이 조사 시점과 크기 조건 안에서의 선택이며 앞으로의 모델 공개를 보장하지 않는다.
+조사 기준일 2026-10-22, 모델 조합 2026-11-15 업데이트. 주 파일럿 조합은 Qwen3.5-4B(S)·Qwen3-8B(L)다. ‘최신’은 이 조사 시점과 크기 조건 안에서의 선택이며 앞으로의 모델 공개를 보장하지 않는다.
 
 | 키 | 공식 모델 | Hub 저장 텐서 수 | 추론 제어 | 위치 |
 |---|---|---:|---|---|
-| qwen35_2b | [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) | 2,274,069,824 | enable_thinking True/False | 우선 파일럿 |
-| qwen35_4b | [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) | 4,659,865,088 | enable_thinking True/False | 우선 파일럿 |
+| qwen35_4b | [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) | 4,659,865,088 | enable_thinking True/False | 주 파일럿 (S) |
+| qwen3_8b | [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) | 8,190,735,360 | enable_thinking True/False | 주 파일럿 (L) |
 | gemma4_e2b | [Gemma 4 E2B](https://huggingface.co/google/gemma-4-E2B-it) | 5,123,178,051 | enable_thinking True/False | 2차 |
 | gemma4_e4b | [Gemma 4 E4B](https://huggingface.co/google/gemma-4-E4B-it) | 7,996,156,490 | enable_thinking True/False | 2차 |
 | qwen3_1_7b | [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) | 2,031,739,904 | enable_thinking True/False | 기존 설계 호환 |
@@ -15,7 +15,7 @@
 
 Gemma의 E는 effective를 뜻하며 E2B/E4B를 총 2B/4B 모델로 취급하면 잘못된 체급 비교가 된다. 공식 문서는 embeddings 포함 약 5.1B/8B로 설명한다. [Gemma 모델 카드](https://huggingface.co/google/gemma-4-E4B-it)
 
-Qwen3-8B는 확인한 저장 텐서 수가 8,190,735,360으로 엄격한 총 8B 조건을 넘어서 기본 후보에서 제외했다. 35B-A3B 같은 MoE 모델도 활성 매개변수가 작다는 이유로 허용하지 않는다. ‘8B급’으로 조건을 바꾸는 결정은 이번 구현에서 하지 않았다.
+Qwen3-8B는 저장 텐서 수 8,190,735,360으로 초기 엄격한 8B 조건을 초과해 제외했으나, 교수님 지시에 따라 4B·8B 조합으로 확정하면서 9B 이하로 한도를 조정하고 등록했다. 35B-A3B 같은 MoE 모델은 활성 매개변수가 작더라도 허용하지 않는다.
 
 Gemma 이름의 `-it`만으로 일반 비추론 모델이라고 제외하지 않는다. 이 후보는 공식 thinking 기능이 있는 모델이다. 반대로 일반 Gemma 3 Instruct에 생각하라고 지시하는 것은 이 연구의 추론 모델 선정 근거로 사용하지 않는다. DeepSeek-R1-Distill의 추론 기능이 있다고 해서 Qwen3의 OFF 스위치를 그대로 사용할 수도 없다.
 

@@ -37,7 +37,7 @@ def test_closed_prefix_and_thinking_switch(key):
     )
 
 
-@pytest.mark.parametrize("key", ["qwen35_2b", "gemma4_e2b"])
+@pytest.mark.parametrize("key", ["qwen35_4b", "gemma4_e2b"])
 def test_only_trace_is_handed_off(key):
     spec = MODELS[key]
     backend = MockBackend(spec)
@@ -54,7 +54,7 @@ def test_only_trace_is_handed_off(key):
 
 
 def test_unclosed_donor_not_accepted_as_complete():
-    spec = MODELS["qwen35_2b"]
+    spec = MODELS["qwen35_4b"]
     tokenizer = MockTokenizer()
     ids = tokenizer.encode("unfinished reasoning")
     assert parse_trace(ids, tokenizer, spec, "<think>\n")["status"] == "unclosed"
@@ -71,7 +71,7 @@ def test_tags_and_gold_not_placed_in_prompt():
     item = {"question": "Which letter?", "answer": "SECRET_GOLD", "solution": "SECRET_SOLUTION"}
     assert "SECRET" not in question_prompt(item)
     with pytest.raises(ValueError):
-        make_prompt(MockTokenizer(), MODELS["qwen35_2b"], "Question", False, "<think>attack")
+        make_prompt(MockTokenizer(), MODELS["qwen35_4b"], "Question", False, "<think>attack")
 
 
 def test_rethinking_and_extra_prose_detected():
@@ -122,7 +122,7 @@ def test_mock_pipeline_resume_online_and_summary(tmp_path):
     assert all(
         g["paired_vs_solo_off"]["n_questions"] == 2 for g in groups if g["condition"] == "handoff"
     )
-    run(cfg, data, tmp_path, "mock", "online", provider="qwen35_2b", receiver="qwen35_4b")
+    run(cfg, data, tmp_path, "mock", "online", provider="qwen35_4b", receiver="qwen3_8b")
     assert len(list((tmp_path / "records").glob("*.json"))) == 38
     changed = json.loads(cfg.read_text())
     changed["seeds"] = [18]
@@ -145,18 +145,6 @@ def test_duplicate_ids_and_config_typos_rejected(tmp_path):
     with pytest.raises(ValueError, match="설정 키"):
         validate_config(wrong)
 
-
-def test_bbh_pilot_and_evaluation_disjoint(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        "handoff.data.download",
-        lambda url: json.dumps(
-            {"examples": [{"input": f"Question {i}", "target": "Yes"} for i in range(100)]}
-        ),
-    )
-    pilot, final = tmp_path / "pilot.jsonl", tmp_path / "final.jsonl"
-    prepare("bbh", pilot, 20, 42, "pilot", "web_of_lies")
-    prepare("bbh", final, 20, 42, "evaluation", "web_of_lies")
-    assert not {x["id"] for x in load_items(pilot)} & {x["id"] for x in load_items(final)}
 
 
 def test_rethinking_not_hidden_by_special_token_removal():

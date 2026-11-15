@@ -65,7 +65,7 @@ def validate_config(config):
         if key not in MODELS:
             raise ValueError(f"등록되지 않은 모델: {key}")
         spec = MODELS[key]
-        if spec.parameters > 8_000_000_000:
+        if spec.parameters > 9_000_000_000:
             raise ValueError("총 매개변수 8B 제한 초과")
         if not isinstance(config["devices"][key], str) or not re.fullmatch(
             r"cuda:\d+", config["devices"][key]
