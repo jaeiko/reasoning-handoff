@@ -100,25 +100,16 @@ def verify_traces(dir_a: Path, dir_b: Path):
 # ── 유효 완료 정확도 계산 ───────────────────────────────────────────────
 
 
-def completed_accuracy(records):
-    """status=completed이면서 answer_format_valid=True인 레코드의 정확도."""
+def completed_stats(records):
+    """status=completed이면서 answer_format_valid=True인 레코드의 (accuracy, count)."""
     valid = [
         r for r in records
         if r["status"] == "completed"
         and r.get("evaluation", {}).get("answer_format_valid", False)
     ]
-    if not valid:
-        return None
-    return sum(bool(r["evaluation"]["correct"]) for r in valid) / len(valid)
-
-
-def completed_count(records):
-    """answer_format_valid=True인 레코드 수."""
-    return sum(
-        1 for r in records
-        if r["status"] == "completed"
-        and r.get("evaluation", {}).get("answer_format_valid", False)
-    )
+    count = len(valid)
+    accuracy = sum(bool(r["evaluation"]["correct"]) for r in valid) / count if count else None
+    return accuracy, count
 
 
 # ── 그룹 → 레코드 매핑 ─────────────────────────────────────────────────
@@ -175,10 +166,8 @@ def compare(dir_a: Path, dir_b: Path):
         recs_a = rec_index_a.get(key, [])
         recs_b = rec_index_b.get(key, [])
         condition, provider, receiver, ratio = key
-        comp_acc_a = completed_accuracy(recs_a)
-        comp_acc_b = completed_accuracy(recs_b)
-        comp_count_a = completed_count(recs_a)
-        comp_count_b = completed_count(recs_b)
+        comp_acc_a, comp_count_a = completed_stats(recs_a)
+        comp_acc_b, comp_count_b = completed_stats(recs_b)
         rows.append({
             "condition": condition,
             "provider": provider,

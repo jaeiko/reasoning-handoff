@@ -297,17 +297,8 @@ def detect_repetition(text, min_span=20, min_count=3):
     """긴 구간의 비정상적 반복 루프를 탐지한다.
 
     단어·짧은 표현의 자연스러운 재등장(< min_span 문자)은 무시한다.
-    확인하려면: record["evaluation"]["max_repeated_span"]으로 원문을 직접 확인할 것.
-
-    한계: 의미상 정상적인 반복 구조(예: 단계별 풀이에서 같은 형식의 문장)도
-    탐지될 수 있다. 탐지 여부는 검토 신호이며 반복 루프의 확정 판정이 아니다.
-
-    Returns dict:
-        detected (bool)
-        start_char (int | None): 반복이 시작되는 문자 위치 (두 번째 등장 시작점)
-        count (int): 비중복 등장 횟수
-        ratio (float): 반복 구간이 전체 텍스트에서 차지하는 추정 비율 (0–1)
-        span (str): 탐지된 반복 구간 원문 (최대 200자)
+    한계: 의미상 정상적인 반복 구조도 탐지될 수 있다. 탐지 여부는 검토 신호이며
+    반복 루프의 확정 판정이 아니다.
     """
     n = len(text)
     if n < min_span * min_count:

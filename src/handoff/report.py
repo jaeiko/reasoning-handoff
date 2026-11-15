@@ -253,18 +253,16 @@ def summarize(directory, allow_synthetic=False):
                 if r["status"] == "completed"
             ),
         }
+        cached = {}
         for field in ("input_tokens", "output_tokens", "first_forward_seconds"):
             values = [
                 r["generation"][field]
                 for r in records
                 if r.get("generation", {}).get(field) is not None
             ]
+            cached[field] = values
             row["mean_receiver_" + field] = statistics.mean(values) if values else None
-        output_tok_vals = [
-            r["generation"]["output_tokens"]
-            for r in records
-            if r.get("generation", {}).get("output_tokens") is not None
-        ]
+        output_tok_vals = cached["output_tokens"]
         row["median_receiver_output_tokens"] = (
             statistics.median(output_tok_vals) if output_tok_vals else None
         )

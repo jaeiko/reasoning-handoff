@@ -32,9 +32,9 @@ bash scripts/run_pilot.sh online  configs/pilot_qwen35_r2048.json qwen35_r2048
 
 실행 완료 후 아래를 확인한다.
 
-- [ ] 형식 오류(`answer_format_failures`) 감소 여부 — 특히 4B solo_off, 2B solo_off
+- [ ] 형식 오류(`answer_format_failures`) 감소 여부 — 특히 qwen35_4b solo_off, qwen3_8b solo_off
 - [ ] `generation_length_limit_count` 감소 여부
-- [ ] `invalid_source` 건수 변화 (2B solo_on 미완결 3건은 receiver 예산과 무관하므로 유지될 수 있음)
+- [ ] `invalid_source` 건수 변화 (solo_on 미완결 건은 receiver 예산과 무관하므로 유지될 수 있음)
 - [ ] S→L / L→S 정확도 변화
 
 확인 후 노션 페이지에 결과 삽입 요청.
