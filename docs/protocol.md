@@ -50,11 +50,13 @@ GPU 메모리는 해당 프로세스에서 PyTorch가 적재한 peak allocated b
 
 ## 6. 자료·통계·오류 분석
 
-일반 추론은 ZebraLogic(mc_mode)·MMLU-Pro·LogiQA를 우선 사용할 계획이다. LogiQA는 공식 dev/test를 나눈다. ZebraLogic은 test 분할만 존재하며 MMLU-Pro의 파일럿은 validation 분할을 사용한다. AIME2024/2025는 개발, AIME2026와 OlympiadBench는 평가 후보로 유지한다. 라이브러리의 split 이름이 `train`이어도 우리 연구에서 학습하는 것은 아니다.
+일반 추론은 ZebraLogic(mc_mode)·MMLU-Pro·LogiQA를 우선 사용할 계획이다. LogiQA는 공식 dev/test를 나눈다. ZebraLogic은 공식 test 안에서 퍼즐 해시 단위로 pilot/holdout을 고정 분리한다([분할 규칙](datasets.md)). MMLU-Pro의 파일럿은 validation 분할을 사용한다. AIME2024/2025는 개발, AIME2026와 OlympiadBench는 평가 후보로 유지한다. 라이브러리의 split 이름이 `train`이어도 우리 연구에서 학습하는 것은 아니다.
 
 정답률은 조건별 전체 사전 선택 표본을 기준으로 계산한다. 제공 trace가 무효이면 시스템 실패로 기록한다. `plan.json`에 조건과 문항을 실행 전에 고정하며, 결과가 하나도 없는 조건도 미실행으로 표시한다. 미실행 행이 있는 그룹은 정확도 산출을 보류하고, 대응 기준선이 불완전하면 대응 비교도 보류한다. 샘플링 반복은 문제 안에서 묶고, 문항별 평균 정확도 차이를 5,000회 재표집하여 paired bootstrap 95% 구간을 계산한다. 이 횟수는 구현 설정이며 통계적 유의성을 보장하지 않는다. 여러 비교를 탐색하면 탐색 분석임을 표시하고 사전 지정 주 비교와 구분할 계획이다.
 
 현재 자동 표면 일치 신호(`gold_surface_match`)는 **정답 노출의 확정 판정이 아니다**. 숫자가 우연히 나온 경우와 실제 최종 답 진술을 사람이 구분한다. 제공 모델의 최종 오답과 prefix 자체의 오류도 구분한다. 수동 검토표에 prefix 오류, 정답 노출, 동일 오류 반복과 검토자·근거를 기록할 계획이다. 오류 회복 메커니즘을 정답 전환표만으로 단정하지 않는다.
+
+요약 형식 v2의 주지표 `accuracy`와 `paired_vs_solo_*`는 전체 예정 문항을 유지한다. `accuracy_unfiltered`는 호환용 별칭이다. 표면 일치 문항을 제외한 값은 `accuracy_excluding_gold_surface_match`와 `paired_excluding_gold_surface_match_vs_solo_*`라는 별도 진단 지표로 표시한다. 진단에서는 해당 그룹의 어느 seed에서든 표면 일치가 관측된 문항을 양쪽 비교에서 모두 제외한다. 대응 결과 안의 `baseline_accuracy`, `current_accuracy`, `n_questions`는 동일한 문항·seed 집합에 대한 값이다. 서로 다른 ratio에서 제외 문항이 달라질 수 있으므로 진단 정확도만으로 ratio 효과를 결론 내리지 않는다. 구버전 summary와 v2의 `accuracy` 의미를 혼동하지 않도록 버전·분모를 함께 보존한다.
 
 OlympiadBench는 답의 수학적 동치·다중 답·허용 오차를 검증한 공식 평가기 연결 후 본 평가에 사용한다. 현재는 결과에 `correct=null`이 있으며 채점 완료로 간주하지 않는다.
 

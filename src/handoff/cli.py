@@ -2,6 +2,7 @@ import argparse
 import dataclasses
 import json
 
+from .audit import audit_run
 from .core import MODELS, atomic_json
 from .data import HF_DATA, prepare
 from .preflight import preflight
@@ -37,6 +38,11 @@ def main(argv=None):
     report = sub.add_parser("summarize", help="문제 단위 대응 비교")
     report.add_argument("directory")
     report.add_argument("--allow-synthetic", action="store_true")
+    audit = sub.add_parser("audit", help="전달 prefix·생성 원문·채점·누락 기록 검수")
+    audit.add_argument("directory")
+    audit.add_argument("--data", help="문항 스냅샷이 없는 구버전 실행의 원본 JSONL")
+    audit.add_argument("--output", help="기본: 실행 폴더의 audit.json")
+    audit.add_argument("--allow-incomplete", action="store_true", help="진행 중 누락은 허용하되 기록 오류는 실패")
     review = sub.add_parser("export-review", help="수동 검토표 내보내기")
     review.add_argument("directory")
     args = parser.parse_args(argv)
@@ -68,6 +74,15 @@ def main(argv=None):
         )
     elif args.command == "summarize":
         result = summarize(args.directory, args.allow_synthetic)
+    elif args.command == "audit":
+        result = audit_run(
+            args.directory, data_path=args.data, output=args.output,
+            require_complete=not args.allow_incomplete,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if not result["ok"]:
+            raise SystemExit(2)
+        return
     else:
         result = export_review(args.directory)
     print(json.dumps(result, ensure_ascii=False, indent=2))

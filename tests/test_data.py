@@ -1,0 +1,86 @@
+import json
+import sys
+from collections import Counter
+from types import SimpleNamespace
+
+import pytest
+
+from handoff.data import load_items, prepare
+
+
+@pytest.fixture
+def zebra_source(monkeypatch):
+    rows = [
+        {
+            "id": f"p{puzzle}-q{question}",
+            # Whitespace variants of a puzzle must remain in one partition.
+            "puzzle": f"Puzzle {puzzle}: the same clues.".replace(" ", " " * (question + 1)),
+            "question": f"Question {question}?",
+            "choices": ["First", "Second"],
+            "answer": "A",
+        }
+        for puzzle in range(100)
+        for question in range(3)
+    ]
+    calls = []
+
+    def load_dataset(repo, subset, *, split, revision):
+        calls.append((repo, subset, split, revision))
+        return rows
+
+    monkeypatch.setitem(sys.modules, "datasets", SimpleNamespace(load_dataset=load_dataset))
+    return rows, calls
+
+
+def test_zebra_holdout_is_disjoint_by_puzzle_independent_of_limit_and_seed(tmp_path, zebra_source):
+    source, calls = zebra_source
+    selected = {}
+    for partition, seed in [("pilot", 17), ("evaluation", 99)]:
+        small = tmp_path / f"{partition}-small.jsonl"
+        prepare("zebralogic", small, 1, seed, partition)
+        meta = json.loads((tmp_path / f"{partition}-small.jsonl.meta.json").read_text())
+        assert meta["original_count"] == len(source)
+        assert meta["source"]["partitioning"]["selection_seed_independent"] is True
+        count = meta["eligible_count"]
+        assert 1 < count < len(source)
+        full = tmp_path / f"{partition}-full.jsonl"
+        prepare("zebralogic", full, count, seed + 1000, partition)
+        selected[partition] = load_items(full)
+        assert load_items(small)[0]["id"] in {r["id"] for r in selected[partition]}
+        # A third selection seed still cannot move a puzzle to the other pool.
+        another = tmp_path / f"{partition}-another.jsonl"
+        prepare("zebralogic", another, min(10, count), seed + 2000, partition)
+        assert {r["id"] for r in load_items(another)} <= {r["id"] for r in selected[partition]}
+    pilot, evaluation = selected["pilot"], selected["evaluation"]
+    assert not {r["id"] for r in pilot} & {r["id"] for r in evaluation}
+    assert not {r["puzzle_group_id"] for r in pilot} & {r["puzzle_group_id"] for r in evaluation}
+    assert len(pilot) + len(evaluation) == len(source)
+    assert set(Counter(r["puzzle_group_id"] for r in pilot + evaluation).values()) == {3}
+    assert all(
+        repo == "WildEval/ZebraLogic" and subset == "mc_mode" and split == "test" and revision
+        for repo, subset, split, revision in calls
+    )
+
+
+def test_zebra_rejects_limit_larger_than_its_partition_without_writing(tmp_path, zebra_source):
+    source, _ = zebra_source
+    path = tmp_path / "oversize.jsonl"
+    with pytest.raises(ValueError, match="가용 문항"):
+        prepare("zebralogic", path, len(source), 17, "pilot")
+    assert not path.exists()
+
+
+def test_prepare_preserves_existing_files(tmp_path, zebra_source):
+    path = tmp_path / "existing.jsonl"
+    path.write_text("user content\n")
+    with pytest.raises(FileExistsError):
+        prepare("zebralogic", path, 1, 17, "pilot")
+    assert path.read_text() == "user content\n"
+
+
+def test_prepare_rejects_unknown_partition_before_network_or_output(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "datasets", None)
+    path = tmp_path / "bad.jsonl"
+    with pytest.raises(ValueError, match="partition"):
+        prepare("zebralogic", path, 1, 17, "typo")
+    assert not path.exists()

@@ -3,10 +3,17 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import tempfile
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+
+
+# Nominal 8B models can contain more than 8,000,000,000 stored parameters.
+# Use the same absolute safety limit before and after loading weights.
+MAX_MODEL_PARAMETERS = 9_000_000_000
 
 
 def digest(value) -> str:
@@ -22,9 +29,23 @@ def read_json(path):
 def atomic_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    # Audits may be requested while a run finishes. Each writer needs its own
+    # temporary file, so concurrent atomic replacements cannot consume it.
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix="." + path.name + ".", suffix=".tmp", delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            json.dump(value, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -324,11 +345,11 @@ def detect_repetition(text, min_span=20, min_count=3):
     return {"detected": False, "start_char": None, "count": 0, "ratio": 0.0, "span": ""}
 
 
-def output_audit(text):
+def output_audit(text, *, repetition_text=None):
     answer = extract_answer(text)
     tags = any(m in text for m in CONTROL_MARKERS[:5])
     remainder = re.sub(r"<answer>.*?</answer>", "", text, flags=re.S).strip()
-    rep = detect_repetition(text)
+    rep = detect_repetition(text if repetition_text is None else repetition_text)
     return {
         "answer": answer,
         "reasoning_marker_generated": tags,

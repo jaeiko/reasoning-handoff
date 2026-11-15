@@ -4,8 +4,8 @@
 
 | 후보 | 평가하는 내용 | 이 연구에서의 활용 | 주의점 | 코드 상태 |
 |---|---|---|---|---|
-| [ZebraLogic](https://huggingface.co/datasets/WildEval/ZebraLogic) | 단서를 단계적으로 조합하는 격자 논리 퍼즐 (`mc_mode`) | 부분 trace가 추론에 실제로 기여했는지 분석 | HF revision 고정 필요; test 분할만 존재 | 어댑터 구현 완료, HF revision 미고정 |
-| [MMLU-Pro](https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro) | 수학 외 지식 기반 추론 (10지선다, 14개 도메인) | 수학 이외 도메인에서 handoff 효과 확인 | HF revision 고정 필요; 도메인별 결과를 혼합 평균 하나로 끝내지 않는다 | 어댑터 구현 완료, HF revision 미고정 |
+| [ZebraLogic](https://huggingface.co/datasets/WildEval/ZebraLogic) | 단서를 단계적으로 조합하는 격자 논리 퍼즐 (`mc_mode`) | 부분 trace가 추론에 실제로 기여했는지 분석 | 공식 test를 퍼즐 단위 pilot/holdout으로 분리 | 어댑터·고정 HF revision·분할 회귀 검사 구현 |
+| [MMLU-Pro](https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro) | 수학 외 지식 기반 추론 (10지선다, 14개 도메인) | 수학 이외 도메인에서 handoff 효과 확인 | 파일럿 validation, 평가 test; 도메인별 결과도 확인 | 어댑터·고정 HF revision 구현 |
 | [LogiQA 2.0](https://github.com/csitfun/LogiQA2.0) | 지문·선택지를 이용한 논리적 독해 | 산술 밖에서 양방향 전달과 오류 전파 비교 | 독해 능력·번역 영향도 포함될 수 있다. | 공식 영문 dev/test 준비·채점 구현 |
 | [ARC-Challenge](https://huggingface.co/datasets/allenai/ai2_arc) | 초등·중등 수준 과학 질문의 객관식 선택 | 지식과 추론이 함께 필요한 조건으로 확장 | 지식 부족과 추론 전달 실패를 구분하기 어렵다. | validation/test 준비·채점 구현 |
 | [StrategyQA](https://github.com/eladsegal/strategyqa) | 여러 사실을 연결해야 하는 짧은 질문 | 상식·다단계 추론으로 추가 확인 | 외부 사실 지식과 검색 유무를 통제해야 한다. 공식 코드의 train/dev 분할은 원 train을 나눈 비공식 분할이다. | 조사 완료, 어댑터 미구현 |
@@ -23,6 +23,10 @@ AIME + ZebraLogic + MMLU-Pro 조합은 수학 고난도 추론, 단계별 제약
 5. 본 평가 결과를 본 뒤 예산·프롬프트·모델을 다시 고르고 같은 문항을 최종 평가라고 부르지 않는다.
 
 자료는 질문과 정답을 함께 저장하지만, 모델 입력은 `question`만 사용한다. LogiQA·ARC의 선택지 순서는 보존한다. ARC의 숫자 선택지 라벨도 A/B/C/D로 임의 바꾸지 않는다.
+
+ZebraLogic은 공백을 정규화한 `puzzle` 문자열의 SHA-256 정수를 5로 나눈 나머지로 그룹을 고정한다. 버킷 0(대략 20%)은 pilot, 나머지는 evaluation이다. 같은 퍼즐의 여러 질문은 함께 배정된다. 정확한 비율은 데이터에 따라 달라지며 selection seed와 limit은 분할 배정을 바꾸지 않는다. 이후 각 풀 안에서만 seed로 섞어 limit만큼 선택한다. `.meta.json`에 `puzzle_sha256_mod5_v1`, 원본/분할 가용 수와 선택 ID를 저장한다.
+
+이 분리 방식이 없는 구버전 ZebraLogic 파일을 본 평가 holdout으로 재사용하지 않는다. 새 파일명으로 준비하고, 이전에 열어 본 파일럿 문항은 필요하면 별도로 제외한다. 이번 CPU 검사는 분할 로직의 fixture 검사이며, 현재 HF 배포본의 다운로드·스키마 검사를 대신하지 않는다.
 
 ## 라이선스·분할 기록
 

@@ -1,6 +1,6 @@
 # Reasoning Handoff
 
-8B 이하 Qwen·Gemma 추론 모델의 **단일 양방향 trace 전달**을 평가하는 연구용 실행 코드입니다. 현재 구현은 제공 모델 thinking ON, 수신 모델 thinking OFF인 **파일럿 조건**입니다.
+명목상 8B급 이하 Qwen·Gemma 추론 모델의 **단일 양방향 trace 전달**을 평가하는 연구용 실행 코드입니다. 실제 매개변수 안전 한도는 등록/적재 시 동일하게 9B입니다. 현재 구현은 제공 모델 thinking ON, 수신 모델 thinking OFF인 **파일럿 조건**입니다.
 
 교수님의 메일은 수신 모델의 reasoning effort를 **OFF 또는 최소 설정**으로 제어하도록 요청했습니다. OFF만이 유일한 최종 지침이라는 뜻은 아닙니다. 공식 최소 설정은 모델별 지원과 의미를 확인한 뒤 별도 조건으로 검토하며, 현재 코드에는 구현되어 있지 않습니다. 작은 출력 상한을 공식 minimum 설정으로 취급하지 않습니다. 본 실험 조건은 아직 확정되지 않았습니다.
 
@@ -11,6 +11,8 @@
 - [모델 선정 근거](docs/models.md)
 - [일반 추론 데이터셋 후보](docs/datasets.md)
 - [서하님 서버 실행 절차](docs/server-runbook.md)
+- [Sirius/Backend.AI 스토리지·GPU 세션 설정](docs/backend-ai.md)
+- [전달·원문 채점 검수와 로그 확인](docs/auditing.md)
 - [구현 범위·검증 상태](docs/validation.md)
 
 ## GPU 없이 실행 경로 확인
@@ -25,6 +27,7 @@ handoff run --config configs/pilot_qwen35.json \
   --data tests/fixtures/synthetic.jsonl --output runs/mock \
   --backend mock --stage all
 handoff summarize runs/mock --allow-synthetic
+handoff audit runs/mock
 ```
 
 모의 결과는 배관 검사이며 모델 성능이 아닙니다. 실제 데이터셋으로 모의 실험하는 것은 코드에서 차단합니다. 모의 기록에는 시간이 `null`, `synthetic=true`로 저장됩니다.
@@ -41,6 +44,8 @@ bash scripts/run_pilot.sh smoke
 설치·CUDA·메모리·ON/OFF 템플릿을 자동 점검한 뒤 LogiQA 개발 2문항을 실행합니다. 기본 Qwen3.5 쌍의 결과는 `runs/qwen35_logiqa_smoke/`에 28개 기록으로 저장합니다. 원문·종료·OFF 준수·채점을 검토한 다음 `bash scripts/run_pilot.sh solo`, `bash scripts/run_pilot.sh handoff` 순서로 개발 10문항(총 140개 기록)을 진행합니다. 온라인은 두 모델이 배정 GPU에 함께 적재될 때 `bash scripts/run_pilot.sh online`으로 별도 실행합니다(기본 총 100개 기록).
 
 가중치는 실행할 때 다운로드합니다. GPU가 없으면 CPU 실험으로 자동 전환하지 않습니다. 자동 점검 성공만으로 실제 모델 적재/생성이 성공했다고 기록하지 않습니다. 구체적인 실패 대응·재개·다른 데이터/모델 명령은 실행 안내에 있습니다.
+
+도우미의 네 번째 인수는 데이터셋입니다(생략하면 `logiqa`). 예: `bash scripts/run_pilot.sh smoke configs/pilot_qwen35_r2048.json qwen35_r2048 mmlupro`. 실행 이름만 바꾸면 데이터셋은 바뀌지 않습니다. Conda가 없는 이미지에서는 [Backend.AI 안내](docs/backend-ai.md)의 venv와 일반 CLI 경로를 사용합니다.
 
 ## 구현한 비교
 
@@ -61,6 +66,10 @@ SELF는 재시작과 강제 추론 종료가 함께 포함된 대조군입니다
 `runs/<이름>/manifest.json`에 설정·모델 revision·코드 해시·문항 해시·환경과 GPU 노출 설정을 저장합니다. `plan.json`은 사전 계획한 문항·조건 목록입니다. `records/*.json`에는 프롬프트, 생성 토큰, trace, prefix, 출력, 채점, 시간이 저장됩니다. 기록은 원자적으로 교체되어 중단 후 동일 명령으로 재개할 수 있습니다. 완료 단계는 가중치도 다시 적재하지 않습니다. 한 실행 폴더에는 동시에 한 실행 프로세스만 접근합니다.
 
 요약표는 통째로 미실행된 조건도 0개/누락으로 표시합니다. 누락 조건과 누락 기준선의 정확도·대응 비교는 산출하지 않습니다. 도우미 스크립트는 실행 중 출력과 오류를 `logs/`에 남깁니다.
+
+새 실행은 원본 문항 `data_snapshot.json`, 단계·모델·요청·저장 이벤트 `logs/events.jsonl`, 단계 종료 시 자동 검수 `audit.json`도 저장합니다. 오프라인 전달 기록은 제공 기록의 키/해시를 참조합니다. 새 형식의 요약은 원문 재채점과 전달 검수를 통과해야 생성됩니다. `audit`의 완결성은 예정 기록의 존재 여부이며, 무효 제공 trace나 정상 오답도 기록으로 포함됩니다. [검수 범위와 실패 대응](docs/auditing.md)을 확인합니다.
+
+요약 v2의 `accuracy`는 전체 예정 표본 기준입니다. 정답 표면 일치 제외 분석은 별도 `accuracy_excluding_gold_surface_match`와 대응 진단 필드로 보존합니다. 자동 문자열 일치를 정답 노출의 확정 판정으로 사용하지 않습니다. 구버전 요약과 지표 의미가 달라 버전/분모를 함께 확인해야 합니다.
 
 자료·설정·코드·실행 환경이 바뀌면 새 폴더가 필요합니다. 실패한 제공 trace를 조용히 빼지 않고 기록합니다. 데이터셋, 가중치, 실제 연구 결과, 인증 정보는 Git에 올리지 않습니다.
 

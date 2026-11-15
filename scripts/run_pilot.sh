@@ -5,8 +5,13 @@ cd "$(dirname "$0")/.."
 mode="${1:-}"
 config="${2:-configs/pilot_qwen35.json}"
 label="${3:-qwen35}"
+dataset="${4:-logiqa}"
 if [[ ! "$mode" =~ ^(smoke|solo|handoff|online)$ || ! "$label" =~ ^[a-zA-Z0-9_-]+$ ]]; then
-  printf '%s\n' '사용법: bash scripts/run_pilot.sh smoke|solo|handoff|online [config.json] [새 실행 이름]'
+  printf '%s\n' '사용법: bash scripts/run_pilot.sh smoke|solo|handoff|online [config.json] [새 실행 이름] [dataset=logiqa]'
+  exit 2
+fi
+if [[ ! "$dataset" =~ ^(logiqa|mmlupro|zebralogic|aime2024|aime2025|arc|gsm8k)$ ]]; then
+  printf '%s\n' '지원하는 파일럿 데이터: logiqa mmlupro zebralogic aime2024 aime2025 arc gsm8k' >&2
   exit 2
 fi
 # Conda 환경 'urp' 활성화 확인 (이름 또는 경로)
@@ -19,13 +24,14 @@ limit=10
 suffix=offline
 if [[ "$mode" == smoke ]]; then limit=2; suffix=smoke; fi
 if [[ "$mode" == online ]]; then suffix=online; fi
-output="runs/${label}_logiqa_${suffix}"
-data="data/pilot_logiqa_${limit}.jsonl"
+output="runs/${label}_${dataset}_${suffix}"
+data="data/pilot_${dataset}_${limit}.jsonl"
 mkdir -p "$output/logs"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 exec > >(tee -a "$output/logs/${mode}-${stamp}.log") 2>&1
+printf '%s\n' "데이터셋: ${dataset}; 설정: ${config}; 실행 이름: ${label}"
 if [[ ! -f "$data" ]]; then
-  python -m handoff.cli prepare --dataset logiqa \
+  python -m handoff.cli prepare --dataset "$dataset" \
     --partition pilot --seed 20261022 --limit "$limit" --output "$data"
 fi
 

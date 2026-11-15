@@ -16,7 +16,7 @@ from handoff.core import (
     question_prompt,
     score,
 )
-from handoff.data import load_items, prepare
+from handoff.data import load_items
 from handoff.report import paired_bootstrap, summarize
 from handoff.runner import evaluation, run, validate_config
 
@@ -185,7 +185,9 @@ def test_missing_row_blocks_accuracy_and_repeated_seeds_not_independent(tmp_path
         if group["condition"] == "handoff":
             assert group["n_records"] == 4
             assert group["paired_vs_solo_off"]["n_questions"] == 2
-    record = next((output / "records").glob("*.json"))
+    # Remove a target result, leaving its provider evidence available for audit.
+    record = next(p for p in (output / "records").glob("*.json")
+                  if json.loads(p.read_text())["condition"] == "handoff")
     removed = json.loads(record.read_text())
     record.unlink()
     summarize(output, True)
@@ -196,15 +198,8 @@ def test_missing_row_blocks_accuracy_and_repeated_seeds_not_independent(tmp_path
     assert incomplete[0]["accuracy"] is None
 
 
-def test_gold_surface_match_filtered_from_accuracy_and_paired(tmp_path):
-    """정답 노출 문항이 accuracy와 paired bootstrap 양쪽에서 제외되는지 검증한다.
-
-    픽스처: item1(gold="A"), item2(gold="B"). 모의 답은 항상 "A".
-    item1을 노출 문항으로 표시하면:
-      - accuracy_unfiltered = mean([correct=True, correct=False]) = 0.5
-      - accuracy           = mean([correct=False]) = 0.0  (item1 제외)
-    paired bootstrap에서도 item1이 제외되므로 n_questions == 1이어야 한다.
-    """
+def test_surface_match_is_diagnostic_and_paired_populations_match(tmp_path):
+    """Primary comparisons retain all items; filtered diagnostics match both sides."""
     cfg = ROOT / "configs/pilot_qwen35.json"
     data = ROOT / "tests/fixtures/synthetic.jsonl"
     run(cfg, data, tmp_path, "mock", "all")
@@ -217,26 +212,35 @@ def test_gold_surface_match_filtered_from_accuracy_and_paired(tmp_path):
             p.write_text(json.dumps(r))
     summarize(tmp_path, True)
     summary = json.loads((tmp_path / "summary.json").read_text())
+    assert summary["summary_schema_version"] == 2
     for group in summary["groups"]:
         # 모든 그룹에 새 필드가 존재해야 한다.
         assert "gold_surface_match_count" in group
         assert "n_questions_evaluated" in group
         assert "accuracy_unfiltered" in group
-        assert group["n_questions_evaluated"] == group["n_questions"] - group["gold_surface_match_count"]
+        assert group["n_questions_evaluated"] == group["n_questions"]
+        assert group["n_questions_excluding_gold_surface_match"] == (
+            group["n_questions"] - group["gold_surface_match_count"]
+        )
         cond = group["condition"]
         if cond in ("handoff", "self"):
             # item1을 노출로 표시했으므로 count=1
             assert group["gold_surface_match_count"] == 1
-            # accuracy: item2(correct=False)만 남으므로 0.0
-            # accuracy_unfiltered: item1(True)+item2(False) = 0.5
-            assert group["accuracy"] == 0.0
+            assert group["accuracy"] == 0.5
             assert group["accuracy_unfiltered"] == 0.5
-            # paired bootstrap은 노출 문항을 제외한 집합으로 계산된다.
+            assert group["accuracy_excluding_gold_surface_match"] == 0.0
             paired = group.get("paired_vs_solo_off")
             if paired is not None:
-                assert paired["n_questions"] == 1  # 2문항 - 1 노출 = 1
-                assert paired["excluded_exposed_questions"] == 1
+                assert paired["n_questions"] == 2
+                assert paired["excluded_exposed_questions"] == 0
                 assert paired["excluded_incomplete_questions"] == 0
+                assert paired["baseline_accuracy"] == paired["current_accuracy"] == 0.5
+                assert paired["mean"] == 0.0
+                diagnostic = group["paired_excluding_gold_surface_match_vs_solo_off"]
+                assert diagnostic["n_questions"] == 1
+                assert diagnostic["excluded_exposed_questions"] == 1
+                assert diagnostic["baseline_accuracy"] == diagnostic["current_accuracy"] == 0.0
+                assert diagnostic["mean"] == 0.0
         else:
             # solo 조건에는 prefix가 없으므로 항상 0
             assert group["gold_surface_match_count"] == 0

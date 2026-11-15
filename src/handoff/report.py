@@ -6,6 +6,7 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
+from .audit import audit_run
 from .core import atomic_json, digest, read_json
 from .plan import planned_cases
 
@@ -38,6 +39,47 @@ def group_key(row):
     )
 
 
+def paired_comparison(records, baselines, seeds, excluded_item_ids=frozenset()):
+    """Report both accuracies and their paired difference on identical items/seeds."""
+    paired = defaultdict(list)
+    item_ids = {r["item_id"] for r in records}
+    for current in records:
+        if current["item_id"] in excluded_item_ids:
+            continue
+        before = baselines.get((current["item_id"], current["seed"]))
+        if (
+            before is None
+            or before["evaluation"]["correct"] is None
+            or current["evaluation"]["correct"] is None
+        ):
+            continue
+        paired[current["item_id"]].append(
+            (current["seed"], bool(before["evaluation"]["correct"]),
+             bool(current["evaluation"]["correct"]))
+        )
+    complete = [v for v in paired.values() if {seed for seed, _, _ in v} == seeds]
+    stats = paired_bootstrap(
+        [statistics.mean(int(b) - int(a) for _, a, b in pairs) for pairs in complete]
+    )
+    if stats:
+        transitions = defaultdict(int)
+        for pairs in complete:
+            for _, a, b in pairs:
+                transitions[f"{int(a)}_to_{int(b)}"] += 1
+        stats.update(
+            baseline_accuracy=statistics.mean(
+                statistics.mean(a for _, a, _ in pairs) for pairs in complete
+            ),
+            current_accuracy=statistics.mean(
+                statistics.mean(b for _, _, b in pairs) for pairs in complete
+            ),
+            transitions_question_seed_pairs=dict(transitions),
+            excluded_exposed_questions=len(item_ids & excluded_item_ids),
+            excluded_incomplete_questions=len(item_ids - excluded_item_ids) - len(complete),
+        )
+    return stats
+
+
 def summarize(directory, allow_synthetic=False):
     directory = Path(directory)
     manifest = read_json(directory / "manifest.json")
@@ -45,6 +87,12 @@ def summarize(directory, allow_synthetic=False):
         raise ValueError(
             "모의 결과는 연구 성능이 아닙니다. 배관 검사용 요약에만 --allow-synthetic을 사용하세요"
         )
+    record_audit = "unverified_legacy_run_use_audit_with_original_data"
+    if manifest.get("record_schema_version", 1) >= 2:
+        audit = audit_run(directory, require_complete=False)
+        if not audit["integrity_ok"]:
+            raise ValueError("생성 원문/전달 기록 검수 실패. audit.json을 확인하세요. 요약을 생성하지 않습니다")
+        record_audit = "passed"
     rows = [read_json(p) for p in sorted((directory / "records").glob("*.json"))]
     if not rows:
         raise ValueError("기록이 없습니다")
@@ -110,20 +158,20 @@ def summarize(directory, allow_synthetic=False):
             for r in records
         ]
         times = [t for t in times if t is not None]
-        # 정답 노출 문항: prefix에 gold 답이 포함된 것으로 판정된 item_id 집합.
-        # solo 조건에는 gold_surface_match 필드가 없으므로 get()이 None(falsy)을 반환한다.
+        # Surface matches are diagnostic signals, not confirmed answer exposure.
+        # Keep every planned item in the primary analysis. Any filtered analysis
+        # is separately named and uses the same subset on both sides of a pair.
         exposed_item_ids = {r["item_id"] for r in records if r.get("gold_surface_match")}
         n_exposed = len(exposed_item_ids)
         filtered_records = [r for r in records if r["item_id"] not in exposed_item_ids]
         ungraded_filtered = sum(r["evaluation"]["correct"] is None for r in filtered_records)
-        # 필터링 전 정확도 (비교용 보조 지표; 기존 계산 방식)
+        # Primary accuracy retains invalid_source failures and all selected items.
         accuracy_unfiltered = (
             None
             if ungraded or not complete_group
             else statistics.mean(bool(r["evaluation"]["correct"]) for r in records)
         )
-        # 필터링 후 정확도 (primary): 정답 노출 문항 제외
-        accuracy = (
+        accuracy_filtered = (
             None
             if ungraded_filtered or not complete_group or not filtered_records
             else statistics.mean(bool(r["evaluation"]["correct"]) for r in filtered_records)
@@ -141,11 +189,14 @@ def summarize(directory, allow_synthetic=False):
             "complete_group": complete_group,
             "n_questions": n_questions,
             "gold_surface_match_count": n_exposed,
-            "n_questions_evaluated": n_questions - n_exposed,
+            "n_questions_evaluated": n_questions,
+            "n_questions_excluding_gold_surface_match": n_questions - n_exposed,
+            "n_records_excluding_gold_surface_match": len(filtered_records),
             "ungraded": ungraded,
             "invalid_source": sum(r["status"] != "completed" for r in records),
-            "accuracy": accuracy,
+            "accuracy": accuracy_unfiltered,
             "accuracy_unfiltered": accuracy_unfiltered,
+            "accuracy_excluding_gold_surface_match": accuracy_filtered,
             "strict_answer_only_rate": statistics.mean(
                 r["evaluation"].get("strict_answer_only", False) for r in records
             )
@@ -161,6 +212,8 @@ def summarize(directory, allow_synthetic=False):
             else "this_generation_only_not_online_latency",
             "paired_vs_solo_off": None,
             "paired_vs_solo_on": None,
+            "paired_excluding_gold_surface_match_vs_solo_off": None,
+            "paired_excluding_gold_surface_match_vs_solo_on": None,
             "synthetic": manifest["synthetic"],
             "missing_records": expected - len(records),
             "answer_format_failures": sum(
@@ -248,35 +301,15 @@ def summarize(directory, allow_synthetic=False):
                     baseline_key, set()
                 ):
                     continue
-                paired = defaultdict(list)
-                paired_seeds = defaultdict(set)
-                transitions = defaultdict(int)
-                for current in records:
-                    # 정답 노출 문항은 양쪽 조건에서 동일하게 제외한다.
-                    # solo baseline도 같은 item_id를 건너뛰므로 비교 집합이 일치한다.
-                    if current["item_id"] in exposed_item_ids:
-                        continue
-                    before = baselines.get((current["item_id"], current["seed"]))
-                    if before is None or before["evaluation"]["correct"] is None:
-                        continue
-                    a, b = (
-                        bool(before["evaluation"]["correct"]),
-                        bool(current["evaluation"]["correct"]),
-                    )
-                    paired[current["item_id"]].append(int(b) - int(a))
-                    paired_seeds[current["item_id"]].add(current["seed"])
-                    transitions[f"{int(a)}_to_{int(b)}"] += 1
-                complete = [
-                    statistics.mean(v) for k, v in paired.items() if paired_seeds[k] == seeds
-                ]
-                stats = paired_bootstrap(complete)
-                if stats:
-                    stats["transitions_question_seed_pairs"] = dict(transitions)
-                    stats["excluded_exposed_questions"] = n_exposed
-                    stats["excluded_incomplete_questions"] = (n_questions - n_exposed) - len(complete)
-                row["paired_vs_solo_" + mode] = stats
+                row["paired_vs_solo_" + mode] = paired_comparison(records, baselines, seeds)
+                row["paired_excluding_gold_surface_match_vs_solo_" + mode] = paired_comparison(
+                    records, baselines, seeds, exposed_item_ids
+                )
         output.append(row)
     result = {
+        "summary_schema_version": 2,
+        "accuracy_policy": "all_planned_items_surface_match_filter_is_diagnostic_only",
+        "record_audit": record_audit,
         "fingerprint": manifest["fingerprint"],
         "synthetic": manifest["synthetic"],
         "note": "합성 배관 검사 결과. 연구 성능으로 인용 불가."

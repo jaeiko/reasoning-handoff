@@ -11,7 +11,7 @@
 | qwen3_1_7b | [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) | 2,031,739,904 | enable_thinking True/False | 기존 설계 호환 |
 | qwen3_4b | [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) | 4,022,468,096 | enable_thinking True/False | 기존 설계 호환 |
 
-수치는 [HF 모델 API](https://huggingface.co/docs/hub/api)의 각 저장소 `safetensors.total`을 확인한 값이며, 고정 revision은 `handoff models`로 확인한다. 모델 명칭, 유효 매개변수 수, 저장 텐서 수, 공유 가중치를 한 번만 세는 적재 매개변수 수는 구분한다. GPU 실행 시 `sum(p.numel())`도 기록하고 8,000,000,000 초과를 차단한다. 표의 저장 텐서 수를 실제 계산량 또는 텍스트 전용 유효 매개변수로 해석하지 않는다.
+수치는 [HF 모델 API](https://huggingface.co/docs/hub/api)의 각 저장소 `safetensors.total`을 확인한 값이며, 고정 revision은 `handoff models`로 확인한다. 모델 명칭, 유효 매개변수 수, 저장 텐서 수, 공유 가중치를 한 번만 세는 적재 매개변수 수는 구분한다. GPU 실행 시 `sum(p.numel())`도 기록한다. 명목상 8B인 Qwen3-8B를 허용하도록 등록 크기와 실제 적재 크기 모두 `MAX_MODEL_PARAMETERS = 9,000,000,000`의 동일 안전 한도로 검사한다. 표의 저장 텐서 수를 실제 계산량 또는 텍스트 전용 유효 매개변수로 해석하지 않는다.
 
 Gemma의 E는 effective를 뜻하며 E2B/E4B를 총 2B/4B 모델로 취급하면 잘못된 체급 비교가 된다. 공식 문서는 embeddings 포함 약 5.1B/8B로 설명한다. [Gemma 모델 카드](https://huggingface.co/google/gemma-4-E4B-it)
 

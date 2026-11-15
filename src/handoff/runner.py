@@ -13,10 +13,12 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .backend import create_backend
 from .core import (
+    MAX_MODEL_PARAMETERS,
     MODELS,
     atomic_json,
     cut_trace,
@@ -65,8 +67,8 @@ def validate_config(config):
         if key not in MODELS:
             raise ValueError(f"등록되지 않은 모델: {key}")
         spec = MODELS[key]
-        if spec.parameters > 9_000_000_000:
-            raise ValueError("총 매개변수 8B 제한 초과")
+        if spec.parameters > MAX_MODEL_PARAMETERS:
+            raise ValueError("총 매개변수 9B 안전 한도 초과")
         if not isinstance(config["devices"][key], str) or not re.fullmatch(
             r"cuda:\d+", config["devices"][key]
         ):
@@ -186,6 +188,7 @@ class Store:
             atomic_json(
                 manifest,
                 {
+                    "record_schema_version": 2,
                     "fingerprint": self.fingerprint,
                     **self.identity,
                     "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -193,6 +196,32 @@ class Store:
                     "item_ids": [r["id"] for r in items],
                 },
             )
+        snapshot = self.path / "data_snapshot.json"
+        if snapshot.exists():
+            saved = read_json(snapshot)
+            if saved.get("data_digest") != self.identity["data_digest"] or digest(
+                saved.get("items")
+            ) != self.identity["data_digest"]:
+                raise ValueError("저장된 문항 스냅샷의 해시가 일치하지 않습니다")
+        else:
+            atomic_json(snapshot, {"data_digest": self.identity["data_digest"], "items": items})
+
+    def event(self, name, **fields):
+        event = {
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "event": name,
+            "pid": os.getpid(),
+            "fingerprint": self.fingerprint,
+            **fields,
+        }
+        path = self.path / "logs" / "events.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(event, ensure_ascii=False)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        print(line, file=sys.stderr, flush=True)
 
     def case_path(self, key):
         return self.path / "records" / (digest(key) + ".json")
@@ -216,13 +245,7 @@ class Store:
                 **value,
             },
         )
-        print(
-            json.dumps(
-                {"event": "case_saved", "key": key, "status": value["status"]}, ensure_ascii=False
-            ),
-            file=sys.stderr,
-            flush=True,
-        )
+        self.event("case_saved", key=key, status=value["status"])
 
     def register_plan(self, provider=None, receiver=None):
         path = self.path / "plan.json"
@@ -248,7 +271,7 @@ def locked(directory):
 
 
 def initialize_model(store, key):
-    print(json.dumps({"event": "model_loading", "model": key}), file=sys.stderr, flush=True)
+    store.event("model_loading", model=key)
     model = create_backend(
         store.backend, MODELS[key], store.config["devices"][key], store.config["dtype"]
     )
@@ -256,11 +279,14 @@ def initialize_model(store, key):
     prompt = make_prompt(model.tokenizer, MODELS[key], "Reply with <answer>A</answer>.", False)
     model.generate(prompt, 16, 0, store.config["sampling"]["off"])
     atomic_json(store.path / "environment" / (key + ".json"), model.metadata)
+    store.event("model_ready", model=key)
     return model
 
 
 def evaluation(output, item, thinking_off=True):
-    audit = output_audit(output["text"])
+    # ON scoring uses only answer_text, but repetition must inspect the entire
+    # generation, including an unfinished thinking trace.
+    audit = output_audit(output["text"], repetition_text=output["raw_text"])
     # special token을 제거한 디코딩이 재추론 태그를 숨기지 않도록 원문도 검사한다.
     raw = output["raw_text"]
     if thinking_off and any(
@@ -302,6 +328,7 @@ def offline_solos(store, selected=None):
                         identity = solo_key(item, key, seed, thinking)
                         if store.get(identity):
                             continue
+                        store.event("request_started", key=identity)
                         prompt = make_prompt(
                             model.tokenizer, MODELS[key], question_prompt(item), thinking
                         )
@@ -403,6 +430,8 @@ def offline_handoffs(store, selected=None):
                                 "ratio": ratio,
                                 "receiver_thinking": False,
                                 "timing_regime": "offline_cached_prefix",
+                                "source_record_key": source["key"],
+                                "source_record_digest": digest(source),
                             }
                             cut = source["cuts"].get(str(ratio))
                             if not cut or "error" in cut:
@@ -421,6 +450,7 @@ def offline_handoffs(store, selected=None):
                                 )
                                 continue
                             prefix = cut["text"]
+                            store.event("request_started", key=identity)
                             prompt = make_prompt(
                                 model.tokenizer,
                                 MODELS[receiver],
@@ -484,6 +514,8 @@ def online_pair(store, provider, receiver):
                     identity = ["online", condition, item["id"], provider, receiver, seed, budget]
                     if store.get(identity):
                         continue
+                    # Durable logging stays outside the measured request interval.
+                    store.event("request_started", key=identity)
                     started = time.perf_counter()
                     common = {
                         "item_id": item["id"],
@@ -625,17 +657,26 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
         if metadata.get("content_sha256") and metadata["content_sha256"] != digest(items):
             raise ValueError("자료 파일과 자료 manifest의 해시가 다릅니다")
         store = Store(output, config, items, backend, metadata)
-        store.register_plan(
-            provider if stage == "online" else None, receiver if stage == "online" else None
-        )
-        if stage in ("solo", "all"):
-            offline_solos(store, [model] if model else None)
-        if stage in ("handoff", "all"):
-            offline_handoffs(store, [model] if model else None)
-        if stage == "online":
-            if not provider or not receiver:
-                raise ValueError("온라인에는 --provider와 --receiver가 필요합니다")
-            online_pair(store, provider, receiver)
+        store.event("stage_started", stage=stage, model=model, provider=provider, receiver=receiver)
+        try:
+            store.register_plan(
+                provider if stage == "online" else None, receiver if stage == "online" else None
+            )
+            if stage in ("solo", "all"):
+                offline_solos(store, [model] if model else None)
+            if stage in ("handoff", "all"):
+                offline_handoffs(store, [model] if model else None)
+            if stage == "online":
+                online_pair(store, provider, receiver)
+            from .audit import audit_run
+
+            audit = audit_run(output, require_complete=False)
+            if not audit["integrity_ok"]:
+                raise ValueError("실행 기록 검수 실패. audit.json의 errors를 확인하세요")
+        except BaseException as error:
+            store.event("stage_failed", stage=stage, error_type=type(error).__name__, message=str(error))
+            raise
+        store.event("stage_completed", stage=stage, audit=str(store.path / "audit.json"))
     return {
         "output": str(output),
         "fingerprint": store.fingerprint,

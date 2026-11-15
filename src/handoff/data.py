@@ -61,6 +61,8 @@ def prepare(name, output, limit, seed, partition):
     """원문·해설을 프롬프트에 섞지 않고 고정 문항 집합을 만든다."""
     if limit <= 0:
         raise ValueError("limit은 양수여야 합니다")
+    if partition not in ("pilot", "evaluation"):
+        raise ValueError("partition은 pilot 또는 evaluation이어야 합니다")
     source = {}
     rows = []
     if name == "logiqa":
@@ -121,6 +123,9 @@ def prepare(name, output, limit, seed, partition):
                     + "\n".join(f"({chr(65 + k)}) {opt}" for k, opt in enumerate(d["choices"]))
                 )
                 answer, kind = d["answer"], "choice"
+                # All questions about the same puzzle stay in one partition.
+                # Assignment is independent of the selection seed and limit.
+                extra = {"puzzle_group_id": digest(" ".join(d["puzzle"].split()))}
             elif name == "mmlupro":
                 # options는 최대 10개(A–J)
                 question += "\n" + "\n".join(
@@ -149,6 +154,19 @@ def prepare(name, output, limit, seed, partition):
             )
         source = {"repo": repo, "revision": revision, "subset": subset, "split": split}
     original_count = len(rows)
+    if name == "zebralogic":
+        rows = [
+            row for row in rows
+            if (int(row["puzzle_group_id"], 16) % 5 == 0) == (partition == "pilot")
+        ]
+        source["partitioning"] = {
+            "version": "puzzle_sha256_mod5_v1",
+            "group_key": "sha256_of_whitespace_normalized_puzzle",
+            "pilot_buckets": [0],
+            "evaluation_buckets": [1, 2, 3, 4],
+            "selection_seed_independent": True,
+        }
+    eligible_count = len(rows)
     random.Random(seed).shuffle(rows)
     if limit > len(rows):
         raise ValueError(f"요청 {limit}개 > 분할의 가용 문항 {len(rows)}개")
@@ -166,6 +184,7 @@ def prepare(name, output, limit, seed, partition):
         {
             "source": source,
             "original_count": original_count,
+            "eligible_count": eligible_count,
             "partition": partition,
             "selection_seed": seed,
             "count": len(rows),

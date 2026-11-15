@@ -3,7 +3,7 @@ from __future__ import annotations
 import gc
 import time
 
-from .core import make_prompt
+from .core import MAX_MODEL_PARAMETERS, make_prompt
 
 
 class MockTokenizer:
@@ -119,8 +119,8 @@ class TransformersBackend:
             "loaded_parameters": sum(p.numel() for p in self.model.parameters()),
             "generation_defaults": self.model.generation_config.to_dict(),
         }
-        if self.metadata["loaded_parameters"] > 8_000_000_000:
-            raise RuntimeError("실제로 적재한 매개변수 수가 8B를 초과했습니다")
+        if self.metadata["loaded_parameters"] > MAX_MODEL_PARAMETERS:
+            raise RuntimeError("실제로 적재한 매개변수 수가 9B 안전 한도를 초과했습니다")
         probe = "Return <answer>A</answer>."
         on = make_prompt(self.tokenizer, spec, probe, True)
         off = make_prompt(self.tokenizer, spec, probe, False)
