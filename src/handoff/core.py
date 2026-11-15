@@ -272,16 +272,74 @@ def score(answer, gold, kind):
     raise ValueError(f"지원하지 않는 채점 형식: {kind}")
 
 
+def detect_repetition(text, min_span=20, min_count=3):
+    """긴 구간의 비정상적 반복 루프를 탐지한다.
+
+    단어·짧은 표현의 자연스러운 재등장(< min_span 문자)은 무시한다.
+    확인하려면: record["evaluation"]["max_repeated_span"]으로 원문을 직접 확인할 것.
+
+    한계: 의미상 정상적인 반복 구조(예: 단계별 풀이에서 같은 형식의 문장)도
+    탐지될 수 있다. 탐지 여부는 검토 신호이며 반복 루프의 확정 판정이 아니다.
+
+    Returns dict:
+        detected (bool)
+        start_char (int | None): 반복이 시작되는 문자 위치 (두 번째 등장 시작점)
+        count (int): 비중복 등장 횟수
+        ratio (float): 반복 구간이 전체 텍스트에서 차지하는 추정 비율 (0–1)
+        span (str): 탐지된 반복 구간 원문 (최대 200자)
+    """
+    n = len(text)
+    if n < min_span * min_count:
+        return {"detected": False, "start_char": None, "count": 0, "ratio": 0.0, "span": ""}
+
+    best = {"count": 0, "span": "", "start": None}
+    for span_len in (100, 75, 50, 30, min_span):
+        if span_len * min_count > n:
+            continue
+        step = max(1, span_len // 2)
+        for i in range(0, n - span_len, step):
+            cand = text[i : i + span_len]
+            count, pos = 0, 0
+            while True:
+                pos = text.find(cand, pos)
+                if pos == -1:
+                    break
+                count += 1
+                pos += span_len  # 비중복 카운트
+            if count >= min_count and count > best["count"]:
+                first = text.find(cand)
+                second = text.find(cand, first + span_len)
+                best = {"count": count, "span": cand, "start": second}
+        if best["count"] >= min_count:
+            break  # 긴 구간에서 먼저 탐지되면 짧은 구간 검사 생략
+
+    if best["count"] >= min_count:
+        return {
+            "detected": True,
+            "start_char": best["start"],
+            "count": best["count"],
+            "ratio": round(min(best["count"] * len(best["span"]) / n, 1.0), 4),
+            "span": best["span"][:200],
+        }
+    return {"detected": False, "start_char": None, "count": 0, "ratio": 0.0, "span": ""}
+
+
 def output_audit(text):
     answer = extract_answer(text)
     tags = any(m in text for m in CONTROL_MARKERS[:5])
     remainder = re.sub(r"<answer>.*?</answer>", "", text, flags=re.S).strip()
+    rep = detect_repetition(text)
     return {
         "answer": answer,
         "reasoning_marker_generated": tags,
         "extra_text_outside_answer": bool(remainder),
         "answer_format_valid": answer is not None,
         "strict_answer_only": answer is not None and not tags and not remainder,
+        "repetition_detected": rep["detected"],
+        "repetition_start_char": rep["start_char"],
+        "repetition_count": rep["count"],
+        "repetition_ratio": rep["ratio"],
+        "max_repeated_span": rep["span"],
     }
 
 

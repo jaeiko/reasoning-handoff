@@ -174,6 +174,31 @@ def summarize(directory, allow_synthetic=False):
             "trace_complete_count": sum(
                 r.get("trace", {}).get("status") == "complete" for r in records if r.get("trace")
             ),
+            # 1,000 토큰 초과 (완료 기록만 집계)
+            "over_1000_tokens_count": sum(
+                r["evaluation"].get("over_1000_tokens", False)
+                for r in records
+                if r["status"] == "completed"
+            ),
+            # 반복 탐지 (완료 기록만 집계)
+            "repetition_detected_count": sum(
+                r["evaluation"].get("repetition_detected", False)
+                for r in records
+                if r["status"] == "completed"
+            ),
+            # 반복 탐지 AND 길이 상한 도달 동시 발생
+            "repetition_and_length_limit_count": sum(
+                bool(r["evaluation"].get("repetition_detected", False))
+                and r.get("generation", {}).get("finish_reason") == "length"
+                for r in records
+                if r["status"] == "completed"
+            ),
+            # 길이 상한 미도달 AND 답 형식 완성
+            "answer_completed_count": sum(
+                r["evaluation"].get("answer_completed", False)
+                for r in records
+                if r["status"] == "completed"
+            ),
         }
         for field in ("input_tokens", "output_tokens", "first_forward_seconds"):
             values = [
@@ -182,6 +207,15 @@ def summarize(directory, allow_synthetic=False):
                 if r.get("generation", {}).get(field) is not None
             ]
             row["mean_receiver_" + field] = statistics.mean(values) if values else None
+        output_tok_vals = [
+            r["generation"]["output_tokens"]
+            for r in records
+            if r.get("generation", {}).get("output_tokens") is not None
+        ]
+        row["median_receiver_output_tokens"] = (
+            statistics.median(output_tok_vals) if output_tok_vals else None
+        )
+        row["max_receiver_output_tokens"] = max(output_tok_vals) if output_tok_vals else None
         memory = [
             r["generation"]["peak_allocated_bytes"]
             for r in records

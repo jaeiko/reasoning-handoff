@@ -8,6 +8,7 @@ from handoff.backend import MockBackend, MockTokenizer
 from handoff.core import (
     MODELS,
     cut_trace,
+    detect_repetition,
     extract_answer,
     make_prompt,
     output_audit,
@@ -240,6 +241,82 @@ def test_gold_surface_match_filtered_from_accuracy_and_paired(tmp_path):
             # solo 조건에는 prefix가 없으므로 항상 0
             assert group["gold_surface_match_count"] == 0
             assert group["n_questions_evaluated"] == group["n_questions"]
+
+
+def test_detect_repetition_no_loop():
+    """자연스러운 긴 추론 텍스트는 반복으로 판정하지 않는다."""
+    text = (
+        "First, let me identify the key facts. The question asks about X. "
+        "Looking at the options, A says one thing and B says another. "
+        "The critical difference between A and B is the scope of the claim. "
+        "Given the evidence, the correct interpretation supports option A."
+    )
+    result = detect_repetition(text)
+    assert not result["detected"]
+    assert result["count"] == 0
+    assert result["span"] == ""
+
+
+def test_detect_repetition_short_words_not_flagged():
+    """20자 미만 짧은 표현의 반복은 탐지하지 않는다."""
+    # "and the" (7자)가 여러 번 등장하지만 20자 이상 구간은 반복되지 않음
+    text = "the cat and the dog, the bird and the fish, the snake and the rat"
+    result = detect_repetition(text)
+    assert not result["detected"]
+
+
+def test_detect_repetition_loop_detected():
+    """50자 이상 구간이 3회 이상 반복되면 탐지된다."""
+    phrase = "Let me reconsider from the beginning. The answer should be "
+    text = phrase * 5  # 약 285자, 같은 50자 구간이 5회 등장
+    result = detect_repetition(text)
+    assert result["detected"]
+    assert result["count"] >= 3
+    assert result["start_char"] is not None
+    assert len(result["span"]) >= 20
+    assert result["ratio"] > 0
+
+
+def test_detect_repetition_start_char_points_to_second_occurrence():
+    """start_char는 두 번째 등장 시작 위치여야 한다."""
+    phrase = "This exact sentence appears multiple times in the output text. "
+    text = "prefix " + phrase * 4
+    result = detect_repetition(text)
+    assert result["detected"]
+    # start_char 위치부터 span과 일치하는지 확인
+    assert text[result["start_char"] : result["start_char"] + 20] == result["span"][:20]
+
+
+def test_output_audit_includes_repetition_fields():
+    """output_audit 결과에 반복 탐지 필드 5개가 항상 포함된다."""
+    result = output_audit("<answer>A</answer>")
+    for field in ("repetition_detected", "repetition_start_char", "repetition_count",
+                  "repetition_ratio", "max_repeated_span"):
+        assert field in result, f"{field} missing from output_audit"
+    assert not result["repetition_detected"]
+
+
+def test_evaluation_over_1000_tokens_and_answer_completed():
+    """evaluation()이 over_1000_tokens, answer_completed를 올바르게 계산한다."""
+    from handoff.runner import evaluation
+    item = {"answer": "A", "kind": "choice"}
+    # 정상 출력: 500 토큰, stop으로 종료, 답 형식 완성
+    out_ok = {"text": "<answer>A</answer>", "raw_text": "<answer>A</answer>",
+               "output_tokens": 500, "finish_reason": "stop"}
+    r = evaluation(out_ok, item)
+    assert not r["over_1000_tokens"]
+    assert r["answer_completed"]
+    # 1,001 토큰, 길이 상한 도달
+    out_long = {"text": "<answer>A</answer>", "raw_text": "<answer>A</answer>",
+                "output_tokens": 1001, "finish_reason": "length"}
+    r2 = evaluation(out_long, item)
+    assert r2["over_1000_tokens"]
+    assert not r2["answer_completed"]  # 길이 상한 도달 → answer_completed=False
+    # output_tokens 없는 테스트 호출도 안전하게 처리
+    out_bare = {"text": "<answer>A</answer>", "raw_text": "<answer>A</answer>"}
+    r3 = evaluation(out_bare, item)
+    assert not r3["over_1000_tokens"]
+    assert r3["answer_completed"]
 
 
 def test_olympiad_never_reports_unverified_scores():

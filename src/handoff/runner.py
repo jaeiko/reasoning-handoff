@@ -268,8 +268,14 @@ def evaluation(output, item, thinking_off=True):
     ):
         audit["reasoning_marker_generated"] = True
         audit["strict_answer_only"] = False
+    output_tokens = output.get("output_tokens") or 0
+    finish_reason = output.get("finish_reason")
     return {
         **audit,
+        # 1,000 토큰 초과 여부 (오류가 아니라 관측 플래그)
+        "over_1000_tokens": output_tokens > 1000,
+        # 길이 상한에 걸리지 않고 답 형식도 완성된 경우
+        "answer_completed": audit["answer_format_valid"] and finish_reason != "length",
         "correct": score(audit["answer"], item["answer"], item["kind"]),
         "requires_official_grading": item["kind"] == "olympiad",
     }
