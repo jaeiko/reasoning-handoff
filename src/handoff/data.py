@@ -34,6 +34,8 @@ HF_DATA = {
     ),
     "arc": ("allenai/ai2_arc", "210d026faf9955653af8916fad021475a3f00453", "ARC-Challenge", "test"),
     "gsm8k": ("openai/gsm8k", "740312add88f781978c0658806c59bc2815b9866", "main", "test"),
+    # revision은 최초 다운로드 후 고정할 것 (현재 None → 최신 커밋 사용)
+    "mmlu_pro": ("TIGER-Lab/MMLU-Pro", None, None, "test"),
 }
 
 
@@ -118,8 +120,8 @@ def prepare(name, output, limit, seed, partition, task=None):
             )
         if name in ("aime2024", "aime2025") and partition != "pilot":
             raise ValueError("AIME 2024/2025는 이 설계에서 개발 전용입니다")
-        if name in ("arc", "gsm8k") and partition == "pilot":
-            split = "validation" if name == "arc" else "train"
+        if name in ("arc", "gsm8k", "mmlu_pro") and partition == "pilot":
+            split = "validation" if name in ("arc", "mmlu_pro") else "train"
         data = load_dataset(repo, subset, split=split, revision=revision)
         for i, d in enumerate(data):
             question = d.get("question", d.get("problem"))
@@ -134,6 +136,11 @@ def prepare(name, output, limit, seed, partition, task=None):
                 answer, kind = d["answerKey"], "choice"
             elif name == "gsm8k":
                 answer, kind = d["answer"].split("####")[-1].strip(), "number"
+            elif name == "mmlu_pro":
+                question += "\n" + "\n".join(
+                    f"({chr(65 + j)}) {opt}" for j, opt in enumerate(d["options"])
+                )
+                answer, kind = d["answer"], "choice"
             else:
                 answer, kind = d["final_answer"], "olympiad"
                 extra = {
@@ -144,7 +151,7 @@ def prepare(name, output, limit, seed, partition, task=None):
                     question = d["context"] + "\n\n" + question
             rows.append(
                 {
-                    "id": f"{name}/{split}/{d.get('id', i)}",
+                    "id": f"{name}/{split}/{d.get('question_id', d.get('id', i))}",
                     "dataset": name,
                     "question": question,
                     "answer": answer,

@@ -1,0 +1,45 @@
+{
+  "models": [
+    "qwen35_2b",
+    "qwen35_4b"
+  ],
+  "seeds": [
+    17
+  ],
+  "ratios": [
+    0.25,
+    0.5,
+    0.75,
+    1.0
+  ],
+  "self_ratios": [
+    0.5
+  ],
+  "boundary": "sentence",
+  "provider_max_new_tokens": 8192,
+  "receiver_max_new_tokens": 1024,
+  "online_provider_budgets": [
+    256,
+    512,
+    1024
+  ],
+  "dtype": "bfloat16",
+  "sampling": {
+    "on": {
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "top_k": 20,
+      "presence_penalty": 0.0
+    },
+    "off": {
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "top_k": 20,
+      "presence_penalty": 0.0
+    }
+  },
+  "devices": {
+    "qwen35_2b": "cuda:0",
+    "qwen35_4b": "cuda:0"
+  }
+}

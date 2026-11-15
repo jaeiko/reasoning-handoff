@@ -378,10 +378,6 @@ def offline_handoffs(store, selected=None):
                 for item in store.items:
                     for seed in store.config["seeds"]:
                         source = store.get(solo_key(item, provider, seed, True))
-                        if source is None:
-                            raise ValueError(
-                                f"제공 trace가 없습니다. 먼저 solo 단계를 실행하세요: {provider}, {item['id']}"
-                            )
                         for ratio in ratios:
                             condition = "self" if provider == receiver else "handoff"
                             identity = [condition, item["id"], provider, receiver, seed, ratio]
@@ -606,7 +602,7 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
         raise ValueError(
             "모의 실행에는 합성 fixture만 사용합니다. 실제 평가 자료와 혼합하지 않습니다"
         )
-    for key in [x for x in (model, provider, receiver) if x]:
+    for key in filter(None, (model, provider, receiver)):
         if key not in config["models"]:
             raise ValueError(f"설정에 없는 모델: {key}")
     with locked(output):
@@ -627,8 +623,6 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
         if stage in ("handoff", "all"):
             offline_handoffs(store, [model] if model else None)
         if stage == "online":
-            if not provider or not receiver:
-                raise ValueError("온라인에는 --provider와 --receiver가 필요합니다")
             online_pair(store, provider, receiver)
     return {
         "output": str(output),
@@ -640,16 +634,7 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
 
 def doctor():
     info = runtime_info()
-    try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        info["gpus"] = result.stdout.strip() if result.returncode == 0 else result.stderr.strip()
-    except (OSError, subprocess.TimeoutExpired):
-        info["gpus"] = "nvidia-smi 사용 불가"
+    info["gpus"] = info.get("gpu_inventory") or "nvidia-smi 사용 불가"
     try:
         import torch
 

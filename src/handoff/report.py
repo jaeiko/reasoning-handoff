@@ -110,6 +110,9 @@ def summarize(directory, allow_synthetic=False):
             for r in records
         ]
         times = [t for t in times if t is not None]
+        incomplete_count = sum(
+            r.get("generation", {}).get("finish_reason") == "length" for r in records
+        )
         row = {
             "dataset": dataset,
             "condition": condition,
@@ -148,13 +151,28 @@ def summarize(directory, allow_synthetic=False):
                 for r in records
                 if r["status"] == "completed"
             ),
-            "generation_length_limit_count": sum(
-                r.get("generation", {}).get("finish_reason") == "length" for r in records
-            ),
+            "generation_length_limit_count": incomplete_count,
+            "incomplete_count": incomplete_count,
             "trace_complete_count": sum(
                 r.get("trace", {}).get("status") == "complete" for r in records if r.get("trace")
             ),
         }
+        completed_records = [r for r in records if r["status"] == "completed"]
+        valid_total = len(completed_records)
+        row["valid_accuracy"] = (
+            statistics.mean(bool(r["evaluation"]["correct"]) for r in completed_records)
+            if valid_total > 0
+            else None
+        )
+        total_tokens_values = [
+            r["generation"]["input_tokens"] + r["generation"]["output_tokens"]
+            for r in records
+            if r.get("generation", {}).get("input_tokens") is not None
+            and r.get("generation", {}).get("output_tokens") is not None
+        ]
+        row["mean_total_tokens"] = (
+            statistics.mean(total_tokens_values) if total_tokens_values else None
+        )
         for field in ("input_tokens", "output_tokens", "first_forward_seconds"):
             values = [
                 r["generation"][field]
