@@ -12,6 +12,24 @@ Sirius / Backend.AI에서 일반 GPU 실행하기
 6. 스토리지 연결 단계에서 **`urp-trade-off`를 읽기 및 쓰기로 선택**한다. 마운트 경로는 화면이 표시한 값을 사용한다. 아래 예시는 `/home/work/urp-trade-off`다. 스토리지 상세 창의 Quota Scope/VFolder 내부 ID 경로를 터미널 경로로 쓰지 않는다.
 7. 세션이 RUNNING이 되면 Terminal 앱을 연다. 단순히 스토리지만 생성한 상태에서는 GPU를 쓸 수 없다.
 
+사용자에게 표시된 `PyTorch (NGC) 25.03 / x86_64 / PyTorch 2.7 / Python 3.12 / GPU:CUDA12.8` 이미지는 기본 실행 환경으로 선택할 수 있다. 이는 저장소의 고정 의존성이 이미 설치됐다는 뜻이 아니다. `default` 그룹과 `cuda02-medium`의 CPU 8코어, RAM 40GiB, SHM 1GiB, FGPU 1.0, 세션 1, 단일 노드/컨테이너 1을 시작값으로 유지한다. OpenMP 자동 최적화는 기본 ON을 유지한다. CPU·RAM·FGPU·세션 수를 모두 최대로 늘릴 필요는 없다. MEM은 시스템 RAM이며 GPU VRAM이 아니다. FGPU 2.0으로 올려도 기본 코드가 두 장의 VRAM을 자동 합치지는 않는다.
+
+CUDA 12.8 표시는 이미지의 기본 CUDA이지 호스트 드라이버의 지원 상한이 아니다. 세션을 시작한 뒤 **설치 전에** 확인한다.
+
+```bash
+nvidia-smi
+python - <<'PY'
+import torch
+print('Image PyTorch:', torch.__version__, 'image CUDA:', torch.version.cuda)
+print('CUDA available:', torch.cuda.is_available())
+if torch.cuda.is_available():
+    print('GPU:', torch.cuda.get_device_name(0))
+    print('VRAM GiB:', torch.cuda.get_device_properties(0).total_memory / 2**30)
+PY
+```
+
+드라이버가 CUDA 13.0을 지원하면 이미지가 CUDA 12.8이어도 별도 venv에서 아래 cu130 wheel을 설치·검증하는 경로를 사용할 수 있다. 드라이버가 12.x까지만 지원하면 현재 저장소의 cu130 조합을 그대로 실행한다고 가정하지 않는다. 관리자에게 CUDA 13 지원 노드/드라이버를 확인하거나, 팀에서 다른 PyTorch/CUDA 조합을 별도로 검증하고 고정해야 한다. 공식 wheel 확인 당시 cu130에는 `2.14.1+cu130`이 있었고 cu128에는 같은 버전이 없었다. 따라서 존재를 확인하지 않고 `torch==2.14.1+cu128`을 안내하거나 고정 의존성을 PyTorch 2.7로 임의 낮추지 않는다.
+
 **가져오기 & 실행 메뉴를 사용할 때**
 
 `GitHub 저장소 가져오기`는 저장소를 별도 스토리지 폴더로 가져온 뒤 세션에 연결하는 편의 기능이다. URL에는 `https://github.com/jaeiko/reasoning-handoff`를 쓰며, 가져온 폴더가 생기면 세션에 그것을 마운트하고 실제 branch/commit을 확인한다. 비공개 저장소는 사이트가 지원하는 계정 인증과 권한이 필요하다. 비밀 토큰을 URL에 붙이지 않는다.

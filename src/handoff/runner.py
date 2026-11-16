@@ -102,7 +102,11 @@ def validate_config(config):
         params = config["sampling"][mode]
         if set(params) != {"temperature", "top_p", "top_k", "presence_penalty"}:
             raise ValueError("sampling 키 불일치")
-        if any(not isinstance(v, (int, float)) or not math.isfinite(v) for v in params.values()):
+        # bool is an int subclass, but JSON true/false are not numeric settings.
+        if any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+            for v in params.values()
+        ):
             raise ValueError("sampling 값은 유한한 숫자여야 합니다")
         if (
             params["temperature"] <= 0

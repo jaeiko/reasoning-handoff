@@ -253,3 +253,30 @@ def test_primary_and_filtered_paired_analysis_keep_their_own_consistent_denomina
             assert filtered["n_questions"] == 1
             assert filtered["baseline_accuracy"] == filtered["current_accuracy"] == 0.0
             assert group["n_records_excluding_gold_surface_match"] == 2
+
+
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize(
+    "path",
+    [
+        ("seeds", 0),
+        ("provider_max_new_tokens",),
+        ("receiver_max_new_tokens",),
+        ("online_provider_budgets", 0),
+        ("ratios", 0),
+        ("self_ratios", 0),
+        *[
+            ("sampling", mode, key)
+            for mode in ("on", "off")
+            for key in ("temperature", "top_p", "presence_penalty", "top_k")
+        ],
+    ],
+)
+def test_every_numeric_config_field_rejects_json_booleans(path, value):
+    config = json.loads(CONFIG.read_text())
+    target = config
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    with pytest.raises(ValueError):
+        validate_config(config)
