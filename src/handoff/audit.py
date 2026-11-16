@@ -10,12 +10,15 @@ from .core import (
     ModelSpec,
     atomic_json,
     digest,
+    evaluate_output,
     extract_answer,
     question_prompt,
     read_json,
     score,
 )
+from .contracts import answer_domain, constraint_metadata
 from .data import load_items
+from .exposure import exposure_audit
 
 
 def trace_from_raw(raw, prompt, spec):
@@ -37,12 +40,14 @@ def trace_from_raw(raw, prompt, spec):
 def audit_run(directory, *, data_path=None, output=None, require_complete=True):
     directory = Path(directory)
     output = Path(output) if output is not None else directory / "audit.json"
-    protected = {directory / name for name in ("manifest.json", "plan.json", "data_snapshot.json")}
+    protected = {directory / name for name in (
+        "manifest.json", "plan.json", "data_snapshot.json", "run_config.json"
+    )}
     if data_path is not None:
         protected.update({Path(data_path), Path(str(data_path) + ".meta.json")})
     if output.resolve() in {p.resolve() for p in protected} or any(
         (directory / name).resolve() in output.resolve().parents
-        for name in ("records", "logs", "environment")
+        for name in ("records", "logs", "environment", "inputs")
     ):
         raise ValueError(
             "검수 보고서로 문항·manifest·plan·records·logs·environment를 덮어쓸 수 없습니다"
@@ -65,6 +70,11 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
     manifest, cases, items, records = {}, {}, {}, {}
     try:
         manifest = read_json(directory / "manifest.json")
+        prompt_version = manifest["config"].get("prompt_version", 1)
+        if prompt_version not in (1, 2) or isinstance(prompt_version, bool):
+            raise ValueError("알 수 없는 프롬프트 버전")
+        if (manifest.get("record_schema_version", 1) >= 3) != (prompt_version == 2):
+            raise ValueError("기록 스키마와 프롬프트 버전이 일치하지 않습니다")
         plan = read_json(directory / "plan.json")
         if plan["fingerprint"] != manifest["fingerprint"]:
             issue("plan_fingerprint", "실행 계획의 fingerprint가 다릅니다")
@@ -145,7 +155,7 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                     raise ValueError("생성 원문과 프롬프트는 문자열이어야 합니다")
                 if row["receiver_thinking"] is not on:
                     issue("thinking_mode", "기록의 thinking 설정이 조건과 다릅니다", path)
-                if question_prompt(item) not in prompt:
+                if question_prompt(item, prompt_version) not in prompt:
                     issue("question_prompt", "원본 질문이 프롬프트와 다릅니다", path)
                 if len(gen["ids"]) != gen["output_tokens"]:
                     issue("output_tokens", "실제 토큰 ID 개수와 출력 길이가 다릅니다", path)
@@ -156,6 +166,21 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                 trace, suffix = trace_from_raw(raw, prompt, spec) if on else (None, raw)
                 actual_answer = extract_answer(suffix) if suffix is not None else None
                 expected = score(actual_answer, item["answer"], item["kind"])
+                if prompt_version == 2:
+                    reconstructed = evaluate_output(
+                        {**gen, "text": suffix or "", "answer_raw_text": suffix or ""},
+                        item, not on, strict=True,
+                    )
+                    expected = reconstructed["correct"]
+                    for field in (
+                        "answer_value_valid", "output_contract_valid", "strict_answer_only",
+                        "reasoning_marker_generated", "extra_text_outside_answer", "answer_completed",
+                    ):
+                        if row["evaluation"].get(field) is not reconstructed[field]:
+                            issue("output_contract", f"실제 원문과 {field}가 다릅니다", path)
+                    if manifest["config"].get("answer_policy") == "finite":
+                        if gen.get("answer_constraint") != constraint_metadata(answer_domain(item), on):
+                            issue("answer_constraint", "답변 제약이 문항 입력/실행 정책과 다릅니다", path)
                 counts[
                     "records_with_answer" if actual_answer is not None else "records_without_answer"
                 ] += 1
@@ -177,6 +202,28 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                 if on and row.get("trace") and row["trace"].get("status") == "complete":
                     if row["trace"]["text"] != trace or suffix is None:
                         issue("trace_text", "저장된 제공 trace가 생성 원문과 다릅니다", path)
+                    for ratio, cut in row.get("cuts", {}).items():
+                        if "error" in cut:
+                            continue
+                        tokens, ids = cut["tokens"], row["trace"]["ids"]
+                        if (
+                            isinstance(tokens, bool) or not isinstance(tokens, int)
+                            or not 0 < tokens <= len(ids)
+                            or cut["token_ids"] != ids[:tokens]
+                            or cut["full_tokens"] != len(ids)
+                            or cut["actual_ratio"] != tokens / len(ids)
+                            or cut["requested_ratio"] != float(ratio)
+                            or not cut["text"].strip()
+                            or not row["trace"]["text"].startswith(cut["text"])
+                            or any(marker in cut["text"] for marker in CONTROL_MARKERS)
+                        ):
+                            issue("source_cut", "제공 cut이 trace의 토큰/문자열 앞부분과 다릅니다", path)
+                    if prompt_version == 2:
+                        for cut in row.get("cuts", {}).values():
+                            if "error" not in cut and cut.get("exposure") != exposure_audit(
+                                cut["text"], item["answer"], item["kind"]
+                            ):
+                                issue("exposure", "제공 cut의 노출 탐지 근거가 원문과 다릅니다", path)
             else:
                 issue("record_status", "알 수 없는 기록 상태입니다", path)
 
@@ -229,7 +276,7 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                     donor = row["donor_generation"]
                     if len(donor["ids"]) != donor["output_tokens"]:
                         issue("donor_tokens", "제공 생성의 토큰 개수와 출력 길이가 다릅니다", path)
-                    if question_prompt(item) not in row["donor_prompt"]:
+                    if question_prompt(item, prompt_version) not in row["donor_prompt"]:
                         issue(
                             "donor_question", "제공 모델에 전달한 질문이 원본 문항과 다릅니다", path
                         )
@@ -252,6 +299,12 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                         "수신 프롬프트에 동일 prefix가 닫힌 trace로 주입되지 않았습니다",
                         path,
                     )
+                if prompt_version == 2:
+                    expected_exposure = exposure_audit(prefix["text"], item["answer"], item["kind"])
+                    if row.get("exposure") != expected_exposure or row.get(
+                        "gold_surface_match"
+                    ) is not expected_exposure["gold_surface_match"]:
+                        issue("exposure", "전달 노출 플래그/근거가 원문과 다릅니다", path)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
             issue("record_validation", f"기록 검수 실패: {error}", path)
 

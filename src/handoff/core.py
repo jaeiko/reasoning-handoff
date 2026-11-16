@@ -142,10 +142,29 @@ def validate_text(text):
         raise ValueError("문제 또는 trace에 채팅 제어 토큰이 들어 있습니다")
 
 
-def question_prompt(item):
+def question_prompt(item, version=1):
     # 정답·해설·오류 분석용 메타데이터는 프롬프트에 넣지 않는다.
     validate_text(item["question"])
-    return item["question"] + "\n\nReturn your final answer as <answer>...</answer>."
+    if version == 1:
+        return item["question"] + "\n\nReturn your final answer as <answer>...</answer>."
+    if version != 2:
+        raise ValueError("지원하지 않는 질문 프롬프트 버전")
+    if item["kind"] == "choice":
+        from .contracts import choice_labels
+
+        target = "one option label from " + ", ".join(choice_labels(item))
+        detail = " Use the option label, not the option text or its numeric value."
+    elif item["kind"] == "integer":
+        target, detail = "a single integer", " Do not include units or a derivation."
+    else:
+        target, detail = "only the final answer", ""
+    return (
+        item["question"] + "\n\nReturn " + target + "." + detail
+        + " After any internal thinking, your final response must be exactly "
+        "<answer>VALUE</answer>, replacing VALUE with your answer. "
+        "Do not output explanations, reasoning steps, Markdown, or any other text "
+        "outside this final answer."
+    )
 
 
 def make_prompt(tokenizer, spec, question, thinking, prefix=None):
@@ -218,6 +237,7 @@ def parse_trace(ids, tokenizer, spec, prompt, allow_partial=False):
         "ids": trace_ids,
         "text": text,
         "answer_text": tokenizer.decode(ids[end + len(closing) :], skip_special_tokens=True),
+        "answer_raw_text": tokenizer.decode(ids[end + len(closing) :], skip_special_tokens=False),
     }
 
 
@@ -356,10 +376,44 @@ def output_audit(text, *, repetition_text=None):
 
 
 def exposure_flag(prefix, gold, kind):
-    # 검색 신호일 뿐, 논리적 정답 노출이나 오류 존재의 자동 판정이 아니다.
-    if kind in ("integer", "number"):
-        return bool(re.search(r"(?<![\w.])" + re.escape(str(gold)) + r"(?![\w.])", prefix))
-    if kind == "choice":
-        label = re.escape(str(gold).strip().strip("()"))
-        return bool(re.search(r"(?:answer\s*(?:is|:)\s*\(?|\()" + label + r"\b", prefix, re.I))
-    return str(gold).casefold() in prefix.casefold()
+    from .exposure import exposure_audit
+
+    return exposure_audit(prefix, gold, kind)["gold_surface_match"]
+
+
+def evaluate_output(output, item, thinking_off=True, strict=False):
+    from .contracts import answer_value_valid
+
+    text = output["text"]
+    if strict:
+        text = answer_suffix_text(output.get("answer_raw_text", output["raw_text"]))
+    audit = output_audit(text, repetition_text=output["raw_text"])
+    if thinking_off and any(
+        tag in output["raw_text"]
+        for tag in ("<think>", "</think>", "<|channel>", "<channel|>", "<|think|>")
+    ):
+        audit["reasoning_marker_generated"] = True
+        audit["strict_answer_only"] = False
+    value_valid = answer_value_valid(audit["answer"], item)
+    contract_valid = (
+        audit["strict_answer_only"] and value_valid and output.get("finish_reason") != "length"
+    )
+    correct = score(audit["answer"], item["answer"], item["kind"])
+    if strict and not contract_valid and correct is not None:
+        correct = False
+    return {
+        **audit,
+        "answer_value_valid": value_valid,
+        "output_contract_valid": contract_valid,
+        "over_1000_tokens": (output.get("output_tokens") or 0) > 1000,
+        "answer_completed": contract_valid if strict else (
+            audit["answer_format_valid"] and output.get("finish_reason") != "length"
+        ),
+        "correct": correct,
+        "requires_official_grading": item["kind"] == "olympiad",
+    }
+
+
+def answer_suffix_text(raw):
+    """Remove terminal EOS markers only; preserve unexpected thinking/control tags."""
+    return re.sub(r"(?:\s*(?:<\|im_end\|>|<\|endoftext\|>|<eos>|<turn\|>))+\s*$", "", raw)

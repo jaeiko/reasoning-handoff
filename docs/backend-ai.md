@@ -173,31 +173,27 @@ git rev-parse HEAD > "runs/environment/git-commit-${stamp}.txt"
 
 서하와 같은 GPU일 필요는 없지만 정확도 비교에 사용하는 코드/문항/설정은 맞춘다. 시간은 같은 GPU·전력 제한·공유 부하 조건의 기준선과 비교한다. 사진상 서하 GPU 1의 75W 전력 제한과 GPU 0의 600W는 같은 시간 조건이 아니다. 직접 바꾸지 말고 사용한 조건을 기록한다.
 
-**MMLU-Pro부터 실제 2문항 smoke**
+**MMLU-Pro부터 실제 2문항 smoke — 출력 제약 v2**
 
-다음 config는 수신 상한 2048의 개발 점검 예시다. 서하와 합의한 config를 쓰고, 본 평가 전에 고정한다. 2048이나 제공 상한 8192가 모든 AIME 문제에 충분하다는 뜻은 아니다.
+A5000에서는 [v2 재실행 안내](smoke-v2.md)의 `scripts/run_backendai_smoke_v2.sh`를 권장한다. 제공 상한은 32,768이고 OFF/최종 답은 선택지 라벨만 생성하도록 제한한다. 기존 8,192토큰 실행과 출력 정책이 다르므로 새 폴더를 사용한다. 스크립트가 preflight, solo, 요약, 원문 검토표, 준비 검사, 실패 시 ZIP 저장을 처리한다.
 
-```bash
-cfg=configs/pilot_qwen35_r2048.json
-python -m handoff.cli preflight --config "$cfg" --output runs/environment/preflight.json
-python -m handoff.cli prepare --dataset mmlupro --partition pilot --limit 2 --seed 20261022 --output data/mmlupro_val_smoke2.jsonl
-python -m handoff.cli run --config "$cfg" --data data/mmlupro_val_smoke2.jsonl --output runs/mmlupro_val_smoke2 --backend transformers --stage all
-python -m handoff.cli audit runs/mmlupro_val_smoke2
-python -m handoff.cli summarize runs/mmlupro_val_smoke2
-python -m handoff.cli export-review runs/mmlupro_val_smoke2
-```
-
-`preflight.ready=true`와 28/28 기록이 존재한다는 것만으로 실제 출력이 모두 정상이라는 뜻은 아니다. `audit.json`의 integrity/누락/원문 재채점, summary의 invalid_source·길이/형식 실패, OFF 원문을 확인한다. 실제 자료를 mock backend에 넣으면 차단된다.
-
-10문항으로 확대할 때는 새 data/runs 경로를 사용하고 먼저 `--stage solo`, 검토 후 같은 폴더에 `--stage handoff`를 실행한다. AIME 개발용 dataset 이름은 `aime2024`/`aime2025`, ZebraLogic은 `zebralogic`이다. MMLU-Pro evaluation은 test, ZebraLogic은 [퍼즐 단위 고정 holdout](datasets.md)을 사용한다. 구버전 ZebraLogic 문항 파일을 새 holdout으로 간주하지 않는다.
-
-Conda `urp` 환경을 정상 구성한 경우에는 도우미의 네 번째 인수로 데이터셋을 지정해도 된다.
+일반 CLI를 직접 쓸 때의 A5000 예시:
 
 ```bash
-bash scripts/run_pilot.sh smoke configs/pilot_qwen35_r2048.json qwen35_r2048 mmlupro
+cfg=configs/pilot_qwen35_v2.json
+python -m handoff.cli preflight --config "$cfg" --dependency-profile gpu-cu128 --output runs/environment/preflight-v2.json
+python -m handoff.cli prepare --dataset mmlupro --partition pilot --limit 2 --seed 20261022 --output data/mmlupro_val_v2.jsonl
+python -m handoff.cli run --config "$cfg" --data data/mmlupro_val_v2.jsonl --output runs/mmlupro_val_v2 --backend transformers --stage solo
+python -m handoff.cli summarize runs/mmlupro_val_v2
+python -m handoff.cli export-review runs/mmlupro_val_v2
+python -m handoff.cli check-solo runs/mmlupro_val_v2
 ```
 
-이 인수를 생략하면 LogiQA다. venv 환경에서 Conda 변수만 가짜로 지정해 helper를 통과시키지 말고 위 일반 CLI를 사용한다.
+`preflight.ready=true`는 실행 준비 점검이다. `check-solo`도 정답률이나 의미상 정답 노출을 판정하지 않는다. audit의 원문 재채점과 요약의 형식/길이 실패, 검토표의 실제 풀이를 함께 확인한다. v2는 단독 준비에 실패하면 handoff를 시작하지 않는다. 실제 자료를 mock backend에 넣으면 차단된다.
+
+10문항으로 확대할 때는 새 data/runs 경로를 사용하고 먼저 solo를 수행한다. AIME 개발용 dataset 이름은 `aime2024`/`aime2025`, ZebraLogic은 `zebralogic`이다. MMLU-Pro evaluation은 test, ZebraLogic은 [퍼즐 단위 고정 holdout](datasets.md)을 사용한다. v2 finite는 이들 선택지/AIME 형식에 대응하며 임의의 자유 답변 자료에 자동 적용하지 않는다.
+
+Conda urp의 일반 연구실 GPU 도우미도 기본 설정은 v2다. A5000의 CUDA 12.8 venv에서는 위 안내의 전용 스크립트를 사용한다. Conda 변수를 가짜로 지정해 기존 도우미를 통과시키지 않는다.
 
 새 세션에서는 스토리지를 다시 연결하고 작업 경로로 이동한 뒤 `.venv/bin/activate`와 cache 환경변수를 다시 설정한다. 코드·환경·문항이 같을 때 같은 run 명령으로 완료 문항을 건너뛰며 재개할 수 있다. 업데이트 전 실행을 새 코드로 같은 폴더에 이어 붙이지 않는다.
 

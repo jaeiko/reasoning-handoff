@@ -7,6 +7,7 @@ from .core import MODELS, atomic_json
 from .data import HF_DATA, prepare
 from .preflight import DEPENDENCY_PROFILES, preflight
 from .report import export_review, summarize
+from .readiness import check_solo
 from .runner import doctor, run
 
 
@@ -47,6 +48,9 @@ def main(argv=None):
     audit.add_argument("--allow-incomplete", action="store_true", help="진행 중 누락은 허용하되 기록 오류는 실패")
     review = sub.add_parser("export-review", help="수동 검토표 내보내기")
     review.add_argument("directory")
+    readiness = sub.add_parser("check-solo", help="단독 답 형식·소스 완결·cut 준비 상태 검사")
+    readiness.add_argument("directory")
+    readiness.add_argument("--output", help="기본: 실행 폴더의 solo_readiness.json")
     args = parser.parse_args(argv)
     if args.command == "doctor":
         result = doctor()
@@ -83,6 +87,12 @@ def main(argv=None):
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if not result["ok"]:
+            raise SystemExit(2)
+        return
+    elif args.command == "check-solo":
+        result = check_solo(args.directory, args.output)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if not result["ready_for_handoff"]:
             raise SystemExit(2)
         return
     else:

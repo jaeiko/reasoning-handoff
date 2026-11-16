@@ -9,6 +9,9 @@
 | `records/*.json` | 실제 프롬프트, 생성 토큰/원문, 제공 trace, 전달 prefix, 채점 |
 | 전달 기록의 `source_record_key`, `source_record_digest` | 어떤 제공 기록에서 prefix를 가져왔는지와 그 기록의 해시 |
 | `audit.json` | 원문 재채점·전달 대조·기록 누락/중복 검수 결과 |
+| `solo_readiness.json` | v2 전달 전 단독 형식·추론 완결·cut 준비 검사 |
+| 제공 cut/전달 기록의 `exposure` | 후보 값·표현·원문 위치·탐지 버전, 수동 검토 필요 여부 |
+| `generation.answer_constraint` | v2 답변 제약 정책·허용 값의 정의·적용 구간 |
 
 로그는 요청 단위로 남긴다. 토큰 단위 스트리밍이나 진행 중인 생성의 부분 토큰 저장은 하지 않는다. 실행 중에는 다음처럼 확인한다.
 
@@ -53,6 +56,8 @@ handoff audit runs/<실행 이름> --output runs/<실행 이름>/audit-final.jso
 `integrity_ok`는 위 기록 대조 성공, `complete`는 현재 plan에 있는 기록의 존재 여부다. 둘 다 true여도 정답률이 높거나 모든 생성이 유효하다는 뜻은 아니다. `counts.invalid_source_records`, `counts.records_without_answer`, `counts.correct_from_raw`와 summary의 형식/길이 실패를 함께 본다. online plan에 한 방향만 등록했다면 반대 방향의 미실행은 알 수 없으므로 두 방향 명령을 모두 수행해야 한다.
 
 원문을 해석해 추론의 논리적 타당성을 판정하거나 실제 모델 토큰 ID를 토크나이저로 재디코딩하는 검사는 하지 않는다. 서로 일관되게 조작된 파일을 외부 서명 없이 진품이라고 증명할 수도 없다. 따라서 자동 검수 통과 후에도 `handoff export-review runs/<실행 이름>`으로 원문을 검토한다. 기존 수동 검토표는 덮어쓰지 않는다.
+
+export-review는 단독 생성과 제공 cut도 포함한다. 새 노출 탐지기의 `unresolved`/`absence_proven=false`는 의미상 노출이 없다는 판정이 아니다. 단순 보기 언급과 답 선택 후보의 근거를 구분하며 수동 판정 칸은 비워 둔다. 스키마 3의 audit는 새 답변 계약과 노출 근거도 재계산한다. v1 프롬프트·채점은 당시 규약으로 검수한다. 자세한 정책과 실패 후 재실행은 [v2 안내](smoke-v2.md)를 따른다.
 
 업데이트 전 결과를 보존하는 방법:
 

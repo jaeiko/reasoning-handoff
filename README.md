@@ -4,7 +4,9 @@
 
 교수님의 메일은 수신 모델의 reasoning effort를 **OFF 또는 최소 설정**으로 제어하도록 요청했습니다. OFF만이 유일한 최종 지침이라는 뜻은 아닙니다. 공식 최소 설정은 모델별 지원과 의미를 확인한 뒤 별도 조건으로 검토하며, 현재 코드에는 구현되어 있지 않습니다. 작은 출력 상한을 공식 minimum 설정으로 취급하지 않습니다. 본 실험 조건은 아직 확정되지 않았습니다.
 
-**현재 상태: 설치·CPU 회귀 검사·실제 토크나이저·작은 무작위 모델의 생성 API를 확인한 OFF 파일럿용 구현. 실제 가중치의 GPU 생성·속도·정확도는 아직 측정하지 않았습니다.**
+**현재 상태: RTX A5000에서 이전 프로토콜의 실제 단독 실행을 확인했습니다. 답 형식 누락·미완결 추론·OFF의 서술형 풀이를 보완한 v2는 별도 GPU 파일럿으로 검증해야 합니다.**
+
+**새 Qwen3.5/Qwen3 파일럿은 [출력 제약 v2 실행 안내](docs/smoke-v2.md)를 사용하세요.** `configs/pilot_qwen35_v2.json`은 제공 상한 32,768토큰, 버전이 있는 질문 지시, 선택지/AIME 답변 디코딩 제약, 전달 전 준비 검사를 사용합니다. 기존 설정 파일은 이전 실행의 조건을 재현하기 위해 유지합니다.
 
 - [설계 검토 및 교체 문장](docs/design-review.md)
 - [실험 프로토콜](docs/protocol.md)
@@ -13,6 +15,7 @@
 - [서하님 서버 실행 절차](docs/server-runbook.md)
 - [Sirius/Backend.AI 스토리지·GPU 세션 설정](docs/backend-ai.md)
 - [전달·원문 채점 검수와 로그 확인](docs/auditing.md)
+- [답 형식·OFF 출력·노출 탐지 수정과 v2 재실행](docs/smoke-v2.md)
 - [구현 범위·검증 상태](docs/validation.md)
 
 ## GPU 없이 실행 경로 확인
@@ -41,7 +44,7 @@ bash scripts/server_setup.sh
 bash scripts/run_pilot.sh smoke
 ```
 
-설치·CUDA·메모리·ON/OFF 템플릿을 자동 점검한 뒤 LogiQA 개발 2문항을 실행합니다. 기본 Qwen3.5 쌍의 결과는 `runs/qwen35_logiqa_smoke/`에 28개 기록으로 저장합니다. 원문·종료·OFF 준수·채점을 검토한 다음 `bash scripts/run_pilot.sh solo`, `bash scripts/run_pilot.sh handoff` 순서로 개발 10문항(총 140개 기록)을 진행합니다. 온라인은 두 모델이 배정 GPU에 함께 적재될 때 `bash scripts/run_pilot.sh online`으로 별도 실행합니다(기본 총 100개 기록).
+설치·CUDA·메모리·ON/OFF 템플릿을 자동 점검한 뒤 LogiQA 개발 2문항을 실행합니다. 기본 설정은 출력 제약 v2이며 결과는 `runs/qwen35_v2_logiqa_smoke/`에 저장합니다. 단독 준비 검사를 통과해야 전달을 계속해 28개 기록을 완성합니다. 원문·종료·OFF 준수·채점을 검토한 다음 `bash scripts/run_pilot.sh solo`, `bash scripts/run_pilot.sh handoff` 순서로 개발 10문항(총 140개 기록)을 진행합니다. 온라인은 두 모델이 배정 GPU에 함께 적재될 때 별도 검증합니다.
 
 가중치는 실행할 때 다운로드합니다. GPU가 없으면 CPU 실험으로 자동 전환하지 않습니다. 자동 점검 성공만으로 실제 모델 적재/생성이 성공했다고 기록하지 않습니다. 구체적인 실패 대응·재개·다른 데이터/모델 명령은 실행 안내에 있습니다.
 

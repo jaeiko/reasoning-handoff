@@ -138,7 +138,25 @@ def preflight(config_path, provider=None, receiver=None, dependency_profile="gpu
             tokenizer = AutoTokenizer.from_pretrained(
                 spec.repo, revision=spec.revision, trust_remote_code=False
             )
-            result["models"].append(check_template(spec, tokenizer))
+            model_check = check_template(spec, tokenizer)
+            if config.get("answer_policy") == "finite":
+                from .contracts import FiniteAnswerGrammar
+
+                max_tokens = []
+                for domain in (
+                    {"kind": "choice", "labels": list("ABCDEFGHIJ")},
+                    {"kind": "integer_range", "minimum": 0, "maximum": 999},
+                ):
+                    grammar = FiniteAnswerGrammar(
+                        tokenizer, domain, 0,
+                        tokenizer.encode(spec.closing, add_special_tokens=False), False,
+                    )
+                    max_tokens.append(grammar.max_answer_tokens)
+                model_check["finite_answer_roundtrip"] = True
+                model_check["max_finite_answer_tokens"] = max(max_tokens)
+                if config["receiver_max_new_tokens"] < max(max_tokens):
+                    errors.append(f"{key}: 수신 예산이 답변 문법 길이보다 작습니다")
+            result["models"].append(model_check)
         except Exception as error:
             errors.append(f"{key}: {type(error).__name__}: {error}")
     result["warnings"].append(

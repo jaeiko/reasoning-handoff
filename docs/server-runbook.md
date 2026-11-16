@@ -44,7 +44,7 @@ Conda 환경 `urp`를 먼저 활성화합니다: `conda activate urp`. 환경이
 bash scripts/run_pilot.sh smoke
 ```
 
-LogiQA 개발 풀의 2문항으로 Qwen3.5-4B와 Qwen3-8B의 단독 ON/OFF, 양방향 25/50/75/100%, SELF 50%를 실행합니다. 결과는 `runs/qwen35_logiqa_smoke/`, 예상 기록은 **28개**입니다. 작은 정답률을 성능 결과로 주장하기 위한 실험이 아닙니다.
+LogiQA 개발 풀의 2문항으로 Qwen3.5-4B와 Qwen3-8B의 단독 ON/OFF, 양방향 25/50/75/100%, SELF 50%를 실행합니다. 결과는 `runs/qwen35_v2_logiqa_smoke/`, 예상 기록은 **28개**입니다. 작은 정답률을 성능 결과로 주장하기 위한 실험이 아닙니다.
 
 `summary.json`과 `records/*.json` 일부를 함께 확인합니다.
 
@@ -58,7 +58,7 @@ LogiQA 개발 풀의 2문항으로 Qwen3.5-4B와 Qwen3-8B의 단독 ON/OFF, 양�
 | 절단 | `prefix.requested_ratio`, `actual_ratio`, `token_ids`; 같은 prefix로 잘린 조건 확인 |
 | 채점 | 원문 답·정답·자동 채점을 수동 대조. 100% 정답은 동작 검증 요구조건이 아님 |
 
-실패를 삭제하지 않습니다. 미완결·형식 위반이 있으면 원인을 검토하고 설정을 수정한 **새 JSON과 새 실행 이름**으로 확인합니다. 기본 제공 8,192/수신 512토큰이 어려운 수학에도 충분하다고 검증된 것은 아닙니다.
+실패를 삭제하지 않습니다. 미완결·형식 위반이 있으면 원인을 검토하고 설정을 수정한 **새 JSON과 새 실행 이름**으로 확인합니다. 기본 v2의 제공 32,768/수신 2,048토큰도 모든 문제에 충분하다고 보장하지 않습니다. v2는 최종 출력 문법을 제한하고 단독 준비에 실패하면 전달을 시작하지 않습니다. [v2 규약](smoke-v2.md)을 확인하세요.
 
 ## 4. 개발 10문항: 단독 → 전달
 
@@ -72,7 +72,7 @@ bash scripts/run_pilot.sh solo
 bash scripts/run_pilot.sh handoff
 ```
 
-위치는 `runs/qwen35_logiqa_offline/`, 기본 설정에서 총 **140개** 기록입니다. 무효 제공 trace도 실패 기록 1개로 포함됩니다. 한 모델씩 적재합니다. `summary.csv`는 비교표, `summary.json`에는 대응 통계가 있습니다. `trace_review.csv`에는 프롬프트·prefix·생성 답·원본 경로가 있으며 기존 수동 검토표를 덮어쓰지 않습니다.
+위치는 `runs/qwen35_v2_logiqa_offline/`, 기본 설정에서 총 **140개** 기록입니다. v2는 먼저 단독 준비 검사를 통과해야 합니다. 이전 v1 설정은 무효 제공 trace를 실패 기록으로 남기는 동작을 유지합니다. 한 모델씩 적재합니다. `summary.csv`는 비교표, `summary.json`에는 대응 통계가 있습니다. `trace_review.csv`에는 프롬프트·prefix·생성 답·원본 경로가 있으며 기존 수동 검토표를 덮어쓰지 않습니다.
 
 ## 5. 온라인 전체 시간
 
@@ -82,7 +82,7 @@ bash scripts/run_pilot.sh handoff
 bash scripts/run_pilot.sh online
 ```
 
-양방향 각각 제공 새 토큰 예산 256/512/1,024와 같은 두 모델 상주 상태의 수신 solo-ON/OFF를 측정합니다. 기본 10문항·seed 1개에서 총 **100개** 기록, 위치는 `runs/qwen35_logiqa_online/`입니다. 한 방향에서 중단되면 반대 방향이 아직 계획 파일에 없을 수 있으므로 명령 종료 상태와 총 100개를 함께 확인합니다.
+양방향 각각 제공 새 토큰 예산 256/512/1,024와 같은 두 모델 상주 상태의 수신 solo-ON/OFF를 측정합니다. 기본 10문항·seed 1개에서 총 **100개** 기록, 위치는 `runs/qwen35_v2_logiqa_online/`입니다. 한 방향에서 중단되면 반대 방향이 아직 계획 파일에 없을 수 있으므로 명령 종료 상태와 총 100개를 함께 확인합니다.
 
 `online_end_to_end_seconds`는 워밍업 후 제공 생성·전달·수신 처리까지 포함합니다. 최초 다운로드/적재·파일 저장·채점은 제외됩니다. 오프라인 수신 시간으로 온라인 속도 향상을 주장하지 않습니다. `first_forward_seconds`는 순수 prefill 또는 TTFT가 아닙니다. 서로 다른 토크나이저의 토큰 수를 같은 계산 비용으로 보지 않습니다. 메모리는 해당 프로세스의 PyTorch 할당량입니다.
 

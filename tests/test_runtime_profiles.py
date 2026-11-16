@@ -57,11 +57,13 @@ def test_cu128_profile_still_checks_shared_transformers_pin(monkeypatch):
         ("gpu", "12.8", True),
     ],
 )
+@pytest.mark.parametrize("config", ["configs/pilot_qwen35.json", "configs/pilot_qwen35_v2.json"])
 def test_preflight_records_profile_and_checks_actual_cuda_build(
     monkeypatch,
     profile,
     cuda,
     expected_mismatch,
+    config,
 ):
     # No real CUDA, model weights or tokenizer download is used in this test.
     monkeypatch.setattr("handoff.preflight.dependency_errors", lambda _: [])
@@ -82,10 +84,12 @@ def test_preflight_records_profile_and_checks_actual_cuda_build(
             Qwen3_5ForConditionalGeneration=object(),
         ),
     )
-    result = preflight("configs/pilot_qwen35.json", dependency_profile=profile)
+    result = preflight(config, dependency_profile=profile)
     assert result["dependency_profile"] == profile and result["torch_cuda"] == cuda
     assert any("CUDA 빌드 불일치" in e for e in result["errors"]) == expected_mismatch
     assert not result["ready"]  # A CPU mock must never be accepted as GPU-ready.
+    if config.endswith("_v2.json"):
+        assert all(m["finite_answer_roundtrip"] for m in result["models"])
 
 
 def test_unknown_profile_fails_before_configuration_or_download():

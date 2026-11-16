@@ -4,6 +4,7 @@ import gc
 import time
 
 from .core import MAX_MODEL_PARAMETERS, make_prompt
+from .contracts import FiniteAnswerGrammar, constraint_metadata, domain_values
 
 
 class MockTokenizer:
@@ -41,7 +42,8 @@ class MockBackend:
             "load_seconds": None,
         }
 
-    def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False):
+    def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False,
+                 answer_domain=None, thinking=False):
         thinking = prompt.rstrip().endswith("<think>") or "<|think|>" in prompt
         if thinking:
             trace = "First compare the stated facts.\n\nThen check the alternatives.\n\nConclude."
@@ -53,9 +55,12 @@ class MockBackend:
                 text += "<answer>A</answer>"
         else:
             text = "<answer>A</answer>"
+        if answer_domain is not None:
+            text = text.replace("<answer>A</answer>",
+                                "<answer>" + domain_values(answer_domain)[0] + "</answer>")
         ids = self.tokenizer.encode(text)[:max_new_tokens]
         raw = self.tokenizer.decode(ids)
-        return {
+        result = {
             "ids": ids,
             "raw_text": raw,
             "text": raw,
@@ -67,6 +72,11 @@ class MockBackend:
             "first_forward_seconds": None,
             "peak_allocated_bytes": None,
         }
+        if answer_domain is not None:
+            result["answer_constraint"] = constraint_metadata(answer_domain, thinking)
+            if len(ids) < max_new_tokens:
+                result["finish_reason"] = "answer_closed"
+        return result
 
     def close(self):
         pass
@@ -127,7 +137,8 @@ class TransformersBackend:
         if on == off:
             raise RuntimeError("thinking ON/OFF가 동일한 템플릿을 생성했습니다")
 
-    def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False):
+    def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False,
+                 answer_domain=None, thinking=False):
         from transformers import (
             LogitsProcessor,
             LogitsProcessorList,
@@ -148,6 +159,15 @@ class TransformersBackend:
             raise ValueError(f"입력+출력 예산 {input_len + max_new_tokens} > 컨텍스트 한도 {limit}")
         tokenization_seconds = time.perf_counter() - started
         closing_ids = self.tokenizer.encode(self.spec.closing, add_special_tokens=False)
+        grammar = None
+        if answer_domain is not None:
+            if stop_think:
+                raise ValueError("제공 추론 중단과 최종 답변 제약을 동시에 적용할 수 없습니다")
+            grammar = FiniteAnswerGrammar(
+                self.tokenizer, answer_domain, input_len, closing_ids, thinking
+            )
+            if max_new_tokens < grammar.max_answer_tokens:
+                raise ValueError("토큰 예산이 완전한 답변 태그 생성에 필요한 길이보다 작습니다")
 
         class StopThink(StoppingCriteria):
             def __call__(self, input_ids, scores, **kwargs):
@@ -161,6 +181,18 @@ class TransformersBackend:
                 seen = input_ids[0, input_len:].unique()
                 scores[0, seen] -= sampling.get("presence_penalty", 0.0)
                 return scores
+
+        class StopAnswer(StoppingCriteria):
+            def __call__(self, input_ids, scores, **kwargs):
+                return grammar.completed(input_ids)
+
+        processors = LogitsProcessorList([PresencePenalty()])
+        stops = StoppingCriteriaList()
+        if grammar is not None:
+            processors.append(grammar)
+            stops.append(StopAnswer())
+        elif stop_think:
+            stops.append(StopThink())
 
         first_forward = {"start": None, "seconds": None}
 
@@ -192,8 +224,8 @@ class TransformersBackend:
                     top_p=sampling["top_p"],
                     top_k=sampling["top_k"],
                     repetition_penalty=1.0,
-                    logits_processor=LogitsProcessorList([PresencePenalty()]),
-                    stopping_criteria=StoppingCriteriaList([StopThink()]) if stop_think else None,
+                    logits_processor=processors,
+                    stopping_criteria=stops,
                     pad_token_id=self.tokenizer.pad_token_id
                     if self.tokenizer.pad_token_id is not None
                     else self.tokenizer.eos_token_id,
@@ -205,13 +237,14 @@ class TransformersBackend:
                 handle.remove()
         ids = output[0, input_len:].tolist()
         closed = stop_think and ids[-len(closing_ids) :] == closing_ids
-        return {
+        answer_closed = grammar is not None and grammar.completed(output)
+        result = {
             "ids": ids,
             "raw_text": self.tokenizer.decode(ids, skip_special_tokens=False),
             "text": self.tokenizer.decode(ids, skip_special_tokens=True),
             "input_tokens": input_len,
             "output_tokens": len(ids),
-            "finish_reason": "think_closed"
+            "finish_reason": "answer_closed" if answer_closed else "think_closed"
             if closed
             else ("length" if len(ids) == max_new_tokens else "eos"),
             "generation_seconds": seconds,
@@ -219,6 +252,9 @@ class TransformersBackend:
             "first_forward_seconds": first_forward["seconds"],
             "peak_allocated_bytes": torch.cuda.max_memory_allocated(self.device),
         }
+        if grammar is not None:
+            result["answer_constraint"] = constraint_metadata(answer_domain, thinking)
+        return result
 
     def close(self):
         del self.model

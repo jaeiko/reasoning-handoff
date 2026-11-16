@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import random
 import statistics
 from collections import defaultdict
@@ -221,6 +222,21 @@ def summarize(directory, allow_synthetic=False):
                 for r in records
                 if r["status"] == "completed"
             ),
+            "answer_value_failures": sum(
+                r["evaluation"].get("answer") is not None
+                and not r["evaluation"].get("answer_value_valid", False)
+                for r in records if r["status"] == "completed"
+            ) if manifest.get("record_schema_version", 1) >= 3 else None,
+            "output_contract_failures": sum(
+                not r["evaluation"].get("output_contract_valid", False)
+                for r in records if r["status"] == "completed"
+            ) if manifest.get("record_schema_version", 1) >= 3 else None,
+            "gold_selection_candidate_count": sum(
+                r.get("exposure", {}).get("gold_selection_candidate", False) for r in records
+            ) if manifest.get("record_schema_version", 1) >= 3 else None,
+            "exposure_unresolved_count": sum(
+                r.get("exposure", {}).get("status") == "unresolved" for r in records
+            ) if manifest.get("record_schema_version", 1) >= 3 else None,
             "generation_length_limit_count": sum(
                 r.get("generation", {}).get("finish_reason") == "length" for r in records
             ),
@@ -305,7 +321,9 @@ def summarize(directory, allow_synthetic=False):
                 )
         output.append(row)
     result = {
-        "summary_schema_version": 2,
+        "summary_schema_version": 3 if manifest.get("record_schema_version", 1) >= 3 else 2,
+        "prompt_version": manifest["config"].get("prompt_version", 1),
+        "answer_policy": manifest["config"].get("answer_policy", "prompt"),
         "accuracy_policy": "all_planned_items_surface_match_filter_is_diagnostic_only",
         "record_audit": record_audit,
         "fingerprint": manifest["fingerprint"],
@@ -335,44 +353,68 @@ def summarize(directory, allow_synthetic=False):
 
 
 def export_review(directory):
-    """팀원들이 prefix 오류·정답 노출을 원문과 대조할 수 있는 표."""
+    """Export every generation and donor cut; human judgments stay blank."""
+    from .exposure import exposure_audit
+
     directory = Path(directory)
-    rows = [read_json(p) for p in sorted((directory / "records").glob("*.json"))]
+    manifest = read_json(directory / "manifest.json")
+    snapshot = directory / "data_snapshot.json"
+    items = {i["id"]: i for i in read_json(snapshot)["items"]} if snapshot.exists() else {}
     path = directory / "trace_review.csv"
     if path.exists():
         raise FileExistsError("기존 수동 검토표를 덮어쓰지 않습니다")
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        fields = [
-            "record_file",
-            "condition",
-            "question_prompt",
-            "item_id",
-            "provider",
-            "receiver",
-            "seed",
-            "ratio",
-            "budget",
-            "prefix",
-            "response",
-            "gold_surface_match",
-            "human_answer_exposure",
-            "human_trace_error",
-            "human_error_repeated",
-            "reviewer",
-            "notes",
-        ]
+    fields = [
+        "record_file", "review_scope", "condition", "question_prompt", "item_id",
+        "provider", "receiver", "seed", "ratio", "budget", "prefix", "response",
+        "trace_status", "finish_reason", "selected_answer", "correct",
+        "answer_value_valid", "strict_answer_only", "output_contract_valid",
+        "gold_surface_match", "exposure_status", "exposure_evidence",
+        "human_answer_exposure", "human_trace_error", "human_error_repeated",
+        "reviewer", "notes",
+    ]
+    with path.open("x", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
-        for row in rows:
-            if not row.get("prefix"):
-                continue
-            writer.writerow(
-                {
-                    **{k: row.get(k) for k in fields if k in row},
-                    "prefix": row["prefix"]["text"],
-                    "response": row["generation"]["raw_text"],
-                    "record_file": "records/" + digest(row["key"]) + ".json",
-                    "question_prompt": row["prompt"],
-                }
-            )
-    return {"path": str(path)}
+        for record_path in sorted((directory / "records").glob("*.json")):
+            row = read_json(record_path)
+            ev, gen = row.get("evaluation", {}), row.get("generation", {})
+            base = {
+                **{k: row.get(k) for k in fields if k in row},
+                "record_file": "records/" + record_path.name,
+                "review_scope": "handoff" if row.get("prefix") else "generation",
+                "question_prompt": row.get("prompt", ""),
+                "prefix": row.get("prefix", {}).get("text", "") if row.get("prefix") else "",
+                "response": gen.get("raw_text", ""),
+                "trace_status": (row.get("trace") or {}).get("status", ""),
+                "finish_reason": gen.get("finish_reason", ""),
+                "selected_answer": ev.get("answer"),
+                "correct": ev.get("correct"),
+                **{k: ev.get(k) for k in (
+                    "answer_value_valid", "strict_answer_only", "output_contract_valid"
+                )},
+                "human_answer_exposure": "", "human_trace_error": "",
+                "human_error_repeated": "",
+            }
+
+            def write_review(entry):
+                item = items.get(row["item_id"])
+                exposure = exposure_audit(entry["prefix"], item["answer"], item["kind"]) if (
+                    entry["prefix"] and item
+                ) else None
+                entry.update({
+                    "gold_surface_match": exposure["gold_surface_match"] if exposure else None,
+                    "exposure_status": exposure["status"] if exposure else "not_applicable",
+                    "exposure_evidence": json.dumps(exposure["evidence"], ensure_ascii=False)
+                    if exposure else "",
+                })
+                writer.writerow(entry)
+
+            write_review(base)
+            for ratio, cut in row.get("cuts", {}).items():
+                write_review({
+                    **base, "review_scope": "source_cut_error" if "error" in cut else "source_cut",
+                    "provider": row["receiver"], "ratio": ratio,
+                    "prefix": cut.get("text", ""), "response": "",
+                    "notes": cut.get("error", ""),
+                })
+    return {"path": str(path), "prompt_version": manifest["config"].get("prompt_version", 1)}

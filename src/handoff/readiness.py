@@ -1,0 +1,77 @@
+"""Mechanical solo readiness; incorrect answers remain part of the experiment."""
+
+from pathlib import Path
+
+from .audit import audit_run, trace_from_raw
+from .core import ModelSpec, atomic_json, evaluate_output, read_json
+from .plan import planned_cases
+
+
+def check_solo(directory, output=None):
+    directory = Path(directory)
+    output = Path(output) if output else directory / "solo_readiness.json"
+    # Apply the same evidence protection as audit_run before writing the report.
+    audit = audit_run(directory, output=output, require_complete=False)
+    blockers = []
+    if not audit["integrity_ok"]:
+        blockers.append({"code": "record_integrity", "errors": audit["errors"]})
+        report = {
+            "readiness_schema_version": 1, "fingerprint": audit.get("fingerprint"),
+            "synthetic": audit.get("synthetic"), "ready_for_handoff": False,
+            "expected_solo_records": None, "present_solo_records": None,
+            "blockers": blockers,
+        }
+        atomic_json(output, report)
+        return report
+    manifest = read_json(directory / "manifest.json")
+    plan = read_json(directory / "plan.json")["cases"]
+    items = {x["id"]: x for x in read_json(directory / "data_snapshot.json")["items"]}
+    cases = {key: c for key, c in planned_cases(manifest["config"], items.values()).items()
+             if c["condition"] in ("solo_on", "solo_off")}
+    if set(cases) - set(plan):
+        blockers.append({"code": "incomplete_solo_plan"})
+    present = 0
+    for key, case in cases.items():
+        path = directory / "records" / (key + ".json")
+        if not path.exists():
+            blockers.append({"code": "missing_solo", "key": case["key"]})
+            continue
+        present += 1
+        row = read_json(path)
+        if row["status"] != "completed":
+            blockers.append({"code": "incomplete_solo", "key": case["key"]})
+            continue
+        on = case["condition"] == "solo_on"
+        spec = ModelSpec(**manifest["models"][row["receiver"]])
+        gen = row["generation"]
+        suffix = trace_from_raw(gen["raw_text"], row["prompt"], spec)[1] if on else gen["raw_text"]
+        result = evaluate_output(
+            {**gen, "text": suffix or "", "answer_raw_text": suffix or ""},
+            items[row["item_id"]], not on, strict=True,
+        )
+        if on and (suffix is None or row.get("trace", {}).get("status") != "complete"):
+            blockers.append({"code": "unclosed_source", "key": case["key"]})
+        if gen["finish_reason"] == "length":
+            blockers.append({"code": "token_limit", "key": case["key"]})
+        if not result["output_contract_valid"]:
+            blockers.append({"code": "answer_contract", "key": case["key"]})
+        if on:
+            for ratio in set(manifest["config"]["ratios"] + manifest["config"]["self_ratios"]):
+                cut = row.get("cuts", {}).get(str(ratio))
+                if not cut or "error" in cut:
+                    blockers.append({"code": "missing_cut", "key": case["key"], "ratio": ratio})
+    if not cases:
+        blockers.append({"code": "no_solo_plan"})
+    report = {
+        "readiness_schema_version": 1,
+        "fingerprint": manifest["fingerprint"],
+        "synthetic": manifest["synthetic"],
+        "ready_for_handoff": not blockers,
+        "expected_solo_records": len(cases),
+        "present_solo_records": present,
+        "blockers": blockers,
+        "scope": "record_integrity_source_completion_and_final_answer_contract",
+        "note": "정답률·추론의 타당성·의미상 정답 노출은 준비 통과 조건이 아닙니다. 실패 사례는 삭제하지 않습니다.",
+    }
+    atomic_json(output, report)
+    return report
