@@ -75,3 +75,13 @@ def test_argument_precedence_and_local_profile_validation(tmp_path):
 def test_local_override_cannot_bypass_actual_runtime_or_driver(tmp_path, runtime, driver, override, mode):
     result = detection(tmp_path, runtime, driver, override=override, argument=mode)
     assert result.returncode == 1 and not result.stdout.strip()
+
+
+@pytest.mark.parametrize("override,argument,expected", [
+    ("auto", None, "gpu-cu128"),
+    ("auto", "--hardware", "gpu"),
+    ("gpu", "auto", "gpu-cu128"),
+])
+def test_auto_means_no_explicit_profile(tmp_path, override, argument, expected):
+    result = detection(tmp_path, "12.8", "13.0", override=override, argument=argument)
+    assert result.returncode == 0 and result.stdout.strip() == expected

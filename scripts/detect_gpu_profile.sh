@@ -9,6 +9,7 @@
 #                                      프로필에 맞는 PyTorch wheel 인덱스 URL을 출력한다.
 #
 # HANDOFF_DEP_PROFILE은 설치 대상을 지정한다. 실행 시에는 실제 torch/driver도 검증한다.
+# auto(또는 빈 값)는 지정 없음과 같다. 인수로 준 프로필/auto가 환경변수보다 우선한다.
 # 실패하면 종료 코드 1.
 set -euo pipefail
 
@@ -46,6 +47,7 @@ driver_cuda() {
 
 mode="${1:-torch}"
 requested_profile="${HANDOFF_DEP_PROFILE:-}"
+if [[ "$requested_profile" == auto ]]; then requested_profile=""; fi
 case "$mode" in
   --index-url)
     [[ $# -eq 2 ]] || die '사용법: detect_gpu_profile.sh --index-url PROFILE'
@@ -54,7 +56,8 @@ case "$mode" in
     exit 0
     ;;
   gpu|gpu-cu128) requested_profile="$mode"; mode=torch ;;
-  --hardware|torch|auto) ;;
+  auto) requested_profile=""; mode=torch ;;
+  --hardware|torch) ;;
   *) die "알 수 없는 옵션: $mode" ;;
 esac
 
