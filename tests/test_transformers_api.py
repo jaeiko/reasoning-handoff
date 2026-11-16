@@ -107,3 +107,115 @@ def test_actual_generate_api_and_stop_sequence(monkeypatch, key):
     assert result["finish_reason"] == "think_closed"
     assert result["first_forward_seconds"] is not None
     assert not model._forward_hooks and not model._forward_pre_hooks
+
+
+def constrained_backend(monkeypatch, key):
+    spec = MODELS[key]
+
+    class Tokenizer(MockTokenizer):
+        model_max_length = 256
+        pad_token_id = 0
+        eos_token_id = 2
+
+        def __call__(self, prompt, **kwargs):
+            ids = torch.tensor([self.encode(prompt)])
+            return transformers.BatchEncoding(
+                {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+            )
+
+    backend = TransformersBackend.__new__(TransformersBackend)
+    backend.torch, backend.spec, backend.device = torch, spec, "cpu"
+    backend.tokenizer, backend.model = Tokenizer(), tiny_model(spec.family).eval()
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda *args: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *args: 0)
+    return backend
+
+
+@pytest.mark.parametrize("key", ["qwen3_1_7b", "qwen35_4b", "gemma4_e2b"])
+@pytest.mark.parametrize("thinking", [False, True])
+def test_constrained_generation_blocks_prose_and_samples_label_from_logits(monkeypatch, key, thinking):
+    backend = constrained_backend(monkeypatch, key)
+    spec = backend.spec
+    prefix = spec.opening + "R" + spec.closing if thinking else ""
+    prefix_ids = backend.tokenizer.encode(prefix)
+
+    class PreferProse(transformers.LogitsProcessor):
+        def __call__(self, input_ids, scores):
+            position = input_ids.shape[-1] - 1
+            scores.fill_(-1000)
+            if position < len(prefix_ids):
+                scores[0, prefix_ids[position]] = 100
+            else:
+                # Unconstrained generation would emit L indefinitely. Of the
+                # legal labels A/B, the model logits strongly prefer B.
+                scores[0, ord("L")] = 100
+                scores[0, ord("B")] = 50
+            return scores
+
+    generate = backend.model.generate
+
+    def prefer_prose(**kwargs):
+        kwargs["logits_processor"].insert(0, PreferProse())
+        return generate(**kwargs)
+
+    monkeypatch.setattr(backend.model, "generate", prefer_prose)
+    result = backend.generate(
+        "Q", 120, 17,
+        {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
+        answer_domain={"kind": "choice", "labels": ["A", "B"]}, thinking=thinking,
+    )
+    assert result["raw_text"] == prefix + "<answer>B</answer>"
+    assert result["finish_reason"] == "answer_closed"
+    assert result["answer_constraint"]["activation"] == ("after_think" if thinking else "immediate")
+    assert not backend.model._forward_hooks and not backend.model._forward_pre_hooks
+
+
+def test_constrained_on_does_not_fabricate_a_closed_trace_when_budget_runs_out(monkeypatch):
+    backend = constrained_backend(monkeypatch, "qwen35_4b")
+
+    class EndlessReasoning(transformers.LogitsProcessor):
+        def __call__(self, input_ids, scores):
+            scores.fill_(float("-inf"))
+            scores[0, ord("R")] = 0
+            return scores
+
+    generate = backend.model.generate
+
+    def endless(**kwargs):
+        kwargs["logits_processor"].insert(0, EndlessReasoning())
+        return generate(**kwargs)
+
+    monkeypatch.setattr(backend.model, "generate", endless)
+    result = backend.generate(
+        "Q", 32, 17,
+        {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
+        answer_domain={"kind": "choice", "labels": ["A", "B"]}, thinking=True,
+    )
+    assert result["finish_reason"] == "length"
+    assert result["raw_text"] == "R" * 32
+
+
+def test_aime_grammar_stops_at_a_valid_three_digit_answer(monkeypatch):
+    backend = constrained_backend(monkeypatch, "qwen3_1_7b")
+
+    class PreferSeven(transformers.LogitsProcessor):
+        def __call__(self, input_ids, scores):
+            scores.fill_(-1000)
+            scores[0, ord("7")] = 100
+            return scores
+
+    generate = backend.model.generate
+
+    def seven(**kwargs):
+        kwargs["logits_processor"].insert(0, PreferSeven())
+        return generate(**kwargs)
+
+    monkeypatch.setattr(backend.model, "generate", seven)
+    result = backend.generate(
+        "Q", 64, 17,
+        {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
+        answer_domain={"kind": "integer_range", "minimum": 0, "maximum": 999},
+    )
+    assert result["raw_text"] == "<answer>777</answer>"
+    assert result["finish_reason"] == "answer_closed"

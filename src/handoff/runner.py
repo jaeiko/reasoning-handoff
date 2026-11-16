@@ -23,15 +23,16 @@ from .core import (
     atomic_json,
     cut_trace,
     digest,
+    evaluate_output,
     exposure_flag,
     make_prompt,
-    output_audit,
     parse_trace,
     question_prompt,
     read_json,
-    score,
 )
+from .contracts import answer_domain
 from .data import load_items
+from .exposure import exposure_audit
 from .plan import planned_cases
 
 
@@ -49,10 +50,18 @@ def validate_config(config):
         "sampling",
         "devices",
     }
-    if set(config) != required:
+    optional = {"prompt_version", "answer_policy"}
+    if not required <= set(config) or set(config) - required - optional:
         raise ValueError(
-            f"설정 키 불일치: 누락 {required - set(config)}, 추가 {set(config) - required}"
+            f"설정 키 불일치: 누락 {required - set(config)}, 추가 {set(config) - required - optional}"
         )
+    version = config.get("prompt_version", 1)
+    if isinstance(version, bool) or version not in (1, 2) or not isinstance(version, int):
+        raise ValueError("prompt_version은 정수 1 또는 2여야 합니다")
+    if config.get("answer_policy", "prompt") not in ("prompt", "finite"):
+        raise ValueError("answer_policy는 prompt 또는 finite")
+    if config.get("answer_policy") == "finite" and version != 2:
+        raise ValueError("finite 답변 정책에는 prompt_version=2가 필요합니다")
     if (
         not isinstance(config["models"], list)
         or not config["models"]
@@ -102,7 +111,11 @@ def validate_config(config):
         params = config["sampling"][mode]
         if set(params) != {"temperature", "top_p", "top_k", "presence_penalty"}:
             raise ValueError("sampling 키 불일치")
-        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in params.values()):
+        # bool is an int subclass, but JSON true/false are not numeric settings.
+        if any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+            for v in params.values()
+        ):
             raise ValueError("sampling 값은 유한한 숫자여야 합니다")
         if (
             params["temperature"] <= 0
@@ -189,7 +202,7 @@ class Store:
             atomic_json(
                 manifest,
                 {
-                    "record_schema_version": 2,
+                    "record_schema_version": 3 if config.get("prompt_version", 1) == 2 else 2,
                     "fingerprint": self.fingerprint,
                     **self.identity,
                     "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -206,6 +219,18 @@ class Store:
                 raise ValueError("저장된 문항 스냅샷의 해시가 일치하지 않습니다")
         else:
             atomic_json(snapshot, {"data_digest": self.identity["data_digest"], "items": items})
+
+    @property
+    def strict(self):
+        return self.config.get("prompt_version", 1) == 2
+
+    def question(self, item):
+        return question_prompt(item, self.config.get("prompt_version", 1))
+
+    def answer_kwargs(self, item, thinking):
+        if self.config.get("answer_policy") == "finite":
+            return {"answer_domain": answer_domain(item), "thinking": thinking}
+        return {}
 
     def event(self, name, **fields):
         event = {
@@ -284,28 +309,8 @@ def initialize_model(store, key):
     return model
 
 
-def evaluation(output, item, thinking_off=True):
-    # ON scoring uses only answer_text, but repetition must inspect the entire
-    # generation, including an unfinished thinking trace.
-    audit = output_audit(output["text"], repetition_text=output["raw_text"])
-    # special token을 제거한 디코딩이 재추론 태그를 숨기지 않도록 원문도 검사한다.
-    raw = output["raw_text"]
-    if thinking_off and any(
-        tag in raw for tag in ("<think>", "</think>", "<|channel>", "<channel|>", "<|think|>")
-    ):
-        audit["reasoning_marker_generated"] = True
-        audit["strict_answer_only"] = False
-    output_tokens = output.get("output_tokens", 0)
-    finish_reason = output.get("finish_reason")
-    return {
-        **audit,
-        # 1,000 토큰 초과 여부 (오류가 아니라 관측 플래그)
-        "over_1000_tokens": output_tokens > 1000,
-        # 길이 상한에 걸리지 않고 답 형식도 완성된 경우
-        "answer_completed": audit["answer_format_valid"] and finish_reason != "length",
-        "correct": score(audit["answer"], item["answer"], item["kind"]),
-        "requires_official_grading": item["kind"] == "olympiad",
-    }
+def evaluation(output, item, thinking_off=True, strict=False):
+    return evaluate_output(output, item, thinking_off, strict)
 
 
 def solo_key(item, key, seed, thinking):
@@ -331,7 +336,7 @@ def offline_solos(store, selected=None):
                             continue
                         store.event("request_started", key=identity)
                         prompt = make_prompt(
-                            model.tokenizer, MODELS[key], question_prompt(item), thinking
+                            model.tokenizer, MODELS[key], store.question(item), thinking
                         )
                         output = model.generate(
                             prompt,
@@ -340,6 +345,7 @@ def offline_solos(store, selected=None):
                             else store.config["receiver_max_new_tokens"],
                             case_seed(seed, item["id"], key),
                             store.config["sampling"]["on" if thinking else "off"],
+                            **store.answer_kwargs(item, thinking),
                         )
                         trace = (
                             parse_trace(output["ids"], model.tokenizer, MODELS[key], prompt)
@@ -349,6 +355,7 @@ def offline_solos(store, selected=None):
                         scored_output = dict(output)
                         if thinking:
                             scored_output["text"] = trace["answer_text"]
+                            scored_output["answer_raw_text"] = trace.get("answer_raw_text", "")
                         cuts = {}
                         if trace and trace["status"] == "complete":
                             for ratio in sorted(
@@ -361,6 +368,10 @@ def offline_solos(store, selected=None):
                                         ratio,
                                         store.config["boundary"],
                                     )
+                                    if store.strict:
+                                        cuts[str(ratio)]["exposure"] = exposure_audit(
+                                            cuts[str(ratio)]["text"], item["answer"], item["kind"]
+                                        )
                                 except ValueError as error:
                                     cuts[str(ratio)] = {"error": str(error)}
                         store.save(
@@ -378,7 +389,7 @@ def offline_solos(store, selected=None):
                                 "generation": output,
                                 "trace": trace,
                                 "cuts": cuts,
-                                "evaluation": evaluation(scored_output, item, not thinking),
+                                "evaluation": evaluation(scored_output, item, not thinking, store.strict),
                             },
                         )
         finally:
@@ -457,7 +468,7 @@ def offline_handoffs(store, selected=None):
                             prompt = make_prompt(
                                 model.tokenizer,
                                 MODELS[receiver],
-                                question_prompt(item),
+                                store.question(item),
                                 False,
                                 prefix,
                             )
@@ -466,6 +477,7 @@ def offline_handoffs(store, selected=None):
                                 store.config["receiver_max_new_tokens"],
                                 case_seed(seed, item["id"], receiver),
                                 store.config["sampling"]["off"],
+                                **store.answer_kwargs(item, False),
                             )
                             store.save(
                                 identity,
@@ -481,10 +493,13 @@ def offline_handoffs(store, selected=None):
                                         "generation_seconds"
                                     ],
                                     "generation": output,
-                                    "evaluation": evaluation(output, item),
+                                    "evaluation": evaluation(output, item, strict=store.strict),
                                     "gold_surface_match": exposure_flag(
                                         prefix, item["answer"], item["kind"]
                                     ),
+                                    **({"exposure": exposure_audit(
+                                        prefix, item["answer"], item["kind"]
+                                    )} if store.strict else {}),
                                     "human_trace_error": None,
                                     "human_answer_exposure": None,
                                     "online_end_to_end_seconds": None,
@@ -536,7 +551,7 @@ def online_pair(store, provider, receiver):
                     prompt_source = None
                     if condition == "handoff":
                         prompt_source = make_prompt(
-                            source.tokenizer, MODELS[provider], question_prompt(item), True
+                            source.tokenizer, MODELS[provider], store.question(item), True
                         )
                         donor = source.generate(
                             prompt_source,
@@ -575,7 +590,7 @@ def online_pair(store, provider, receiver):
                         prompt = make_prompt(
                             target.tokenizer,
                             MODELS[receiver],
-                            question_prompt(item),
+                            store.question(item),
                             False,
                             prefix["text"],
                         )
@@ -584,7 +599,7 @@ def online_pair(store, provider, receiver):
                         thinking = condition == "solo_on"
                         prefix = None
                         prompt = make_prompt(
-                            target.tokenizer, MODELS[receiver], question_prompt(item), thinking
+                            target.tokenizer, MODELS[receiver], store.question(item), thinking
                         )
                     output = target.generate(
                         prompt,
@@ -593,6 +608,7 @@ def online_pair(store, provider, receiver):
                         else store.config["receiver_max_new_tokens"],
                         case_seed(seed, item["id"], receiver),
                         store.config["sampling"]["on" if thinking else "off"],
+                        **store.answer_kwargs(item, thinking),
                     )
                     elapsed = time.perf_counter() - started
                     scored_output = dict(output)
@@ -601,6 +617,7 @@ def online_pair(store, provider, receiver):
                             output["ids"], target.tokenizer, MODELS[receiver], prompt
                         )
                         scored_output["text"] = parsed["answer_text"]
+                        scored_output["answer_raw_text"] = parsed.get("answer_raw_text", "")
                     store.save(
                         identity,
                         {
@@ -613,7 +630,7 @@ def online_pair(store, provider, receiver):
                             "donor_prompt": prompt_source,
                             "donor_trace_status": trace["status"] if donor else None,
                             "generation": output,
-                            "evaluation": evaluation(scored_output, item, not thinking),
+                            "evaluation": evaluation(scored_output, item, not thinking, store.strict),
                             "online_end_to_end_seconds": None
                             if store.backend == "mock"
                             else elapsed,
@@ -622,6 +639,9 @@ def online_pair(store, provider, receiver):
                             )
                             if prefix
                             else None,
+                            **({"exposure": exposure_audit(
+                                prefix["text"], item["answer"], item["kind"]
+                            )} if prefix and store.strict else {}),
                             "human_trace_error": None,
                             "human_answer_exposure": None,
                         },
@@ -644,6 +664,9 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
     elif provider or receiver or (stage == "all" and model):
         raise ValueError("--provider/--receiver는 online 전용, --model은 solo/handoff 전용입니다")
     items = load_items(data_path)
+    if config.get("answer_policy") == "finite":
+        for item in items:
+            answer_domain(item)  # Validate from task inputs before loading weights.
     if backend == "mock" and any(r["dataset"] != "synthetic" for r in items):
         raise ValueError(
             "모의 실행에는 합성 fixture만 사용합니다. 실제 평가 자료와 혼합하지 않습니다"
@@ -668,6 +691,12 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
             )
             if stage in ("solo", "all"):
                 offline_solos(store, [model] if model else None)
+            if store.strict and stage in ("solo", "handoff", "all"):
+                from .readiness import check_solo
+
+                readiness = check_solo(output)
+                if stage in ("handoff", "all") and not readiness["ready_for_handoff"]:
+                    raise ValueError("solo 준비 검사 실패. solo_readiness.json을 확인하세요")
             if stage in ("handoff", "all"):
                 offline_handoffs(store, [model] if model else None)
             if stage == "online":

@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Run the repaired solo pilot; archive evidence even if a command fails.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+if (( $# > 2 )); then
+  printf 'Usage: %s [new-output-directory] [existing-items.jsonl]\n' "$0" >&2
+  exit 2
+fi
+task_output="${1:-runs/mmlupro_a5000_v2_$(date -u +%Y%m%dT%H%M%SZ)}"
+task_data="${2:-data/mmlupro_a5000_smoke2.jsonl}"
+if [[ -e "$task_output" || -e "$task_output.zip" ]]; then
+  printf 'Use a new output directory; preserving existing evidence: %s\n' "$task_output" >&2
+  exit 2
+fi
+mkdir -p "$task_output/logs" "$task_output/inputs"
+
+archive_evidence() {
+  task_status=$?
+  trap - EXIT
+  printf '{"exit_code": %s}\n' "$task_status" > "$task_output/run_status.json"
+  if python -m zipfile -c "$task_output.zip" "$task_output"; then
+    printf 'Evidence ZIP: %s.zip (exit status: %s)\n' "$task_output" "$task_status"
+  else
+    printf 'ZIP creation failed; evidence remains in %s\n' "$task_output" >&2
+    if (( task_status == 0 )); then task_status=1; fi
+  fi
+  exit "$task_status"
+}
+trap archive_evidence EXIT
+
+cp configs/pilot_qwen35_v2.json "$task_output/run_config.json"
+if [[ -f "$task_data" ]]; then
+  cp "$task_data" "$task_output/inputs/items.jsonl"
+  if [[ -f "$task_data.meta.json" ]]; then
+    cp "$task_data.meta.json" "$task_output/inputs/items.jsonl.meta.json"
+  fi
+elif (( $# >= 2 )); then
+  printf 'Requested input file does not exist: %s\n' "$task_data" \
+    | tee "$task_output/logs/input-error.log" >&2
+  exit 2
+else
+  python -m handoff.cli prepare --dataset mmlupro --partition pilot --limit 2 \
+    --seed 20261022 --output "$task_output/inputs/items.jsonl" \
+    2>&1 | tee "$task_output/logs/prepare.log"
+fi
+
+python -m handoff.cli preflight --config "$task_output/run_config.json" \
+  --dependency-profile gpu-cu128 --output "$task_output/preflight.json" \
+  2>&1 | tee "$task_output/logs/preflight.log"
+python -m handoff.cli run --config "$task_output/run_config.json" \
+  --data "$task_output/inputs/items.jsonl" --output "$task_output" --stage solo \
+  2>&1 | tee "$task_output/logs/solo-console.log"
+python -m handoff.cli summarize "$task_output" \
+  2>&1 | tee "$task_output/logs/summary.log"
+python -m handoff.cli export-review "$task_output" \
+  2>&1 | tee "$task_output/logs/review-export.log"
+python -m handoff.cli check-solo "$task_output" \
+  2>&1 | tee "$task_output/logs/readiness.log"

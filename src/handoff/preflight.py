@@ -8,6 +8,33 @@ from .core import MODELS, make_prompt, parse_trace, read_json
 from .runner import runtime_info, validate_config
 
 
+DEPENDENCY_PROFILES = {"gpu": "13.0", "gpu-cu128": "12.8"}
+
+
+def dependency_errors(profile):
+    """Check exactly one declared extra, preserving the lab's existing pins."""
+    if profile not in DEPENDENCY_PROFILES:
+        raise ValueError(f"지원하지 않는 의존성 프로필: {profile}")
+    try:
+        from packaging.requirements import Requirement
+    except ImportError:
+        return [f"GPU 의존성 미설치: python -m pip install -e '.[{profile},dev]' 실행 필요"]
+    errors = []
+    for req in importlib.metadata.requires("reasoning-handoff") or []:
+        requirement = Requirement(req)
+        if requirement.marker and not requirement.marker.evaluate({"extra": profile}):
+            continue
+        try:
+            version = importlib.metadata.version(requirement.name)
+            if version not in requirement.specifier:
+                errors.append(
+                    f"패키지 버전 불일치: {requirement.name} {version}, 필요 {requirement.specifier}"
+                )
+        except importlib.metadata.PackageNotFoundError:
+            errors.append(f"패키지 미설치: {requirement.name}")
+    return errors
+
+
 def check_template(spec, tokenizer):
     on = make_prompt(tokenizer, spec, "Compute 1 + 1.", True)
     off = make_prompt(tokenizer, spec, "Compute 1 + 1.", False)
@@ -31,7 +58,9 @@ def check_template(spec, tokenizer):
     }
 
 
-def preflight(config_path, provider=None, receiver=None):
+def preflight(config_path, provider=None, receiver=None, dependency_profile="gpu"):
+    if dependency_profile not in DEPENDENCY_PROFILES:
+        raise ValueError(f"지원하지 않는 의존성 프로필: {dependency_profile}")
     config = validate_config(read_json(config_path))
     if bool(provider) != bool(receiver) or (provider and provider == receiver):
         raise ValueError("온라인 점검에는 서로 다른 provider/receiver 쌍이 필요합니다")
@@ -41,6 +70,8 @@ def preflight(config_path, provider=None, receiver=None):
     result = {
         "ready": False,
         "scope": "preflight_no_weights_no_generation",
+        "dependency_profile": dependency_profile,
+        "expected_torch_cuda": DEPENDENCY_PROFILES[dependency_profile],
         "mode": "online_two_models_resident" if provider else "offline_one_model_at_a_time",
         "runtime": runtime_info(),
         "errors": [],
@@ -50,23 +81,7 @@ def preflight(config_path, provider=None, receiver=None):
         "working_directory_free_bytes": shutil.disk_usage(os.getcwd()).free,
     }
     errors = result["errors"]
-    try:
-        from packaging.requirements import Requirement
-    except ImportError:
-        errors.append("GPU 의존성 미설치: python -m pip install -e '.[gpu,dev]' 실행 필요")
-        return result
-    for req in importlib.metadata.requires("reasoning-handoff") or []:
-        requirement = Requirement(req)
-        if requirement.marker and not requirement.marker.evaluate({"extra": "gpu"}):
-            continue
-        try:
-            version = importlib.metadata.version(requirement.name)
-            if version not in requirement.specifier:
-                errors.append(
-                    f"패키지 버전 불일치: {requirement.name} {version}, 필요 {requirement.specifier}"
-                )
-        except importlib.metadata.PackageNotFoundError:
-            errors.append(f"패키지 미설치: {requirement.name}")
+    errors.extend(dependency_errors(dependency_profile))
     try:
         import torch
         import transformers
@@ -74,6 +89,12 @@ def preflight(config_path, provider=None, receiver=None):
     except ImportError as error:
         errors.append(str(error))
         return result
+    result["torch_cuda"] = torch.version.cuda
+    if torch.version.cuda != result["expected_torch_cuda"]:
+        errors.append(
+            f"PyTorch CUDA 빌드 불일치: {torch.version.cuda}, "
+            f"프로필 {dependency_profile}에는 {result['expected_torch_cuda']} 필요"
+        )
     if not torch.cuda.is_available():
         errors.append("CUDA 사용 불가. 드라이버와 CUDA용 PyTorch 설치를 확인하세요")
     else:
@@ -117,7 +138,25 @@ def preflight(config_path, provider=None, receiver=None):
             tokenizer = AutoTokenizer.from_pretrained(
                 spec.repo, revision=spec.revision, trust_remote_code=False
             )
-            result["models"].append(check_template(spec, tokenizer))
+            model_check = check_template(spec, tokenizer)
+            if config.get("answer_policy") == "finite":
+                from .contracts import FiniteAnswerGrammar
+
+                max_tokens = []
+                for domain in (
+                    {"kind": "choice", "labels": list("ABCDEFGHIJ")},
+                    {"kind": "integer_range", "minimum": 0, "maximum": 999},
+                ):
+                    grammar = FiniteAnswerGrammar(
+                        tokenizer, domain, 0,
+                        tokenizer.encode(spec.closing, add_special_tokens=False), False,
+                    )
+                    max_tokens.append(grammar.max_answer_tokens)
+                model_check["finite_answer_roundtrip"] = True
+                model_check["max_finite_answer_tokens"] = max(max_tokens)
+                if config["receiver_max_new_tokens"] < max(max_tokens):
+                    errors.append(f"{key}: 수신 예산이 답변 문법 길이보다 작습니다")
+            result["models"].append(model_check)
         except Exception as error:
             errors.append(f"{key}: {type(error).__name__}: {error}")
     result["warnings"].append(
