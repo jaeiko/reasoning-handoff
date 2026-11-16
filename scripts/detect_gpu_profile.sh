@@ -77,11 +77,12 @@ if [[ "$mode" == --hardware ]]; then
 fi
 
 cuda_ver="$(python - <<'PY'
+import sys
 try:
     import torch
     print(torch.version.cuda or "")
-except ImportError:
-    pass
+except Exception as error:  # broken CUDA libraries raise OSError etc., not only ImportError
+    print(f"torch import 실패: {type(error).__name__}: {error}", file=sys.stderr)
 PY
 )"
 

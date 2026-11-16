@@ -61,7 +61,7 @@ def wait_for_run(pid):
                 if time.monotonic() - last_notice >= 30:
                     print(f"PID {pid} 실행 중 — 새 GPU 작업은 대기 중입니다.", flush=True)
                     last_notice = time.monotonic()
-                time.sleep(0.05)
+                time.sleep(0.5)
     finally:
         if descriptor is not None:
             os.close(descriptor)

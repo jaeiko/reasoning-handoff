@@ -14,25 +14,35 @@ if [[ -n "$task_wait" && ! "$task_wait" =~ ^[1-9][0-9]*$ ]]; then
   printf 'The wait PID must be a positive integer.\n' >&2
   exit 2
 fi
-# Virtual environment: HANDOFF_VENV, else the one matching the driver's CUDA, else .venv / .venv-cu128.
-# run_backendai_smoke_v2.sh re-checks that the venv's torch build fits this driver.
+# Python environment (venv or conda prefix): HANDOFF_VENV, else the one named for the
+# driver's CUDA, else .venv / .venv-cu128. A candidate is used only if its torch is a CUDA
+# build this driver can run (detect_gpu_profile.sh), so a CPU-only or torch-less env is skipped.
+task_detect="$task_repo/scripts/detect_gpu_profile.sh"
 if [[ -n "${HANDOFF_VENV:-}" ]]; then
   task_venv_candidates=("$HANDOFF_VENV")
 else
   task_venv_candidates=()
-  task_detect="$task_repo/scripts/detect_gpu_profile.sh"
   if [[ -f "$task_detect" ]] && task_hw_profile="$(bash "$task_detect" --hardware 2>/dev/null)"; then
     task_hw_url="$(bash "$task_detect" --index-url "$task_hw_profile")"
     task_venv_candidates+=("$task_repo/.venv-${task_hw_url##*/}")
   fi
   task_venv_candidates+=("$task_repo/.venv" "$task_repo/.venv-cu128")
 fi
+task_env_usable() {
+  [[ -x "$1/bin/python" ]] || return 1
+  if [[ -f "$task_detect" ]]; then
+    PATH="$1/bin:$PATH" bash "$task_detect" >/dev/null 2>&1
+  else
+    "$1/bin/python" -c 'import sys, torch; sys.exit(0 if torch.version.cuda else 1)' \
+      >/dev/null 2>&1
+  fi
+}
 task_venv=""
 for candidate in "${task_venv_candidates[@]}"; do
-  if [[ -x "$candidate/bin/python" ]]; then task_venv="$candidate"; break; fi
+  if task_env_usable "$candidate"; then task_venv="$candidate"; break; fi
 done
 if [[ -z "$task_venv" ]]; then
-  printf 'No CUDA virtual environment found (tried: %s). Set HANDOFF_VENV.\n' \
+  printf 'No environment with a driver-compatible CUDA torch (tried: %s). Set HANDOFF_VENV.\n' \
     "${task_venv_candidates[*]}" >&2
   exit 2
 fi
@@ -51,7 +61,11 @@ if [[ "$(git -C "$task_checkout" rev-parse HEAD)" != "$task_commit" ||
   printf 'Preserving a changed worktree; refusing to use it: %s\n' "$task_checkout" >&2
   exit 2
 fi
-source "$task_venv/bin/activate"
+if [[ -f "$task_venv/bin/activate" ]]; then
+  source "$task_venv/bin/activate"
+else
+  export PATH="$task_venv/bin:$PATH"  # conda prefix without a venv-style activate script
+fi
 export HF_HOME="${HF_HOME:-$(dirname "$task_repo")/hf-cache}"
 export PYTHONUNBUFFERED=1
 export PYTHONPATH="$task_checkout/src${PYTHONPATH:+:$PYTHONPATH}"

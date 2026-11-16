@@ -69,6 +69,7 @@ def test_launcher_uses_a_pinned_worktree_and_new_sources_without_changing_active
         '#!/bin/bash\nmkdir -p "$1"\nprintf "%s\\n%s\\n%s\\n%s\\n" '
         '"$PYTHONPATH" "$HANDOFF_WAIT_PID" "$2" "$3" > "$1/route.txt"\n'
         'python -c "import handoff; print(handoff.__file__)" > "$1/module-path.txt"\n'
+        'command -v python > "$1/python-path.txt"\n'
         'touch "$1/ready"\nwhile [ ! -f "$1/release" ]; do sleep 0.02; done\n'
     )
     (repo / "src/handoff").mkdir(parents=True)
@@ -78,6 +79,11 @@ def test_launcher_uses_a_pinned_worktree_and_new_sources_without_changing_active
     new = git("rev-parse", "HEAD")
     git("update-ref", "refs/remotes/origin/main", new)
     git("checkout", "--detach", old)
+    # A torch-less .venv comes first in the search order and must be skipped.
+    torchless = repo / ".venv/bin"
+    torchless.mkdir(parents=True)
+    (torchless / "python").write_text("#!/bin/sh\nexit 1\n")
+    (torchless / "python").chmod(0o755)
     binaries = repo / ".venv-cu128/bin"
     binaries.mkdir(parents=True)
     (binaries / "python").symlink_to(sys.executable)
@@ -98,6 +104,7 @@ def test_launcher_uses_a_pinned_worktree_and_new_sources_without_changing_active
         assert (checkout / "marker").read_text() == "new"
         assert route[0].split(os.pathsep)[0] == str(checkout / "src")
         assert route[3] == "all"
+        assert (output / "python-path.txt").read_text().strip() == str(binaries / "python")
         assert (output / "module-path.txt").read_text().strip() == str(
             checkout / "src/handoff/__init__.py"
         )
