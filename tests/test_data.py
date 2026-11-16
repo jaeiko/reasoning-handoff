@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from handoff.core import evaluate_output
 from handoff.data import load_items, prepare
 
 
@@ -17,7 +18,7 @@ def zebra_source(monkeypatch):
             "puzzle": f"Puzzle {puzzle}: the same clues.".replace(" ", " " * (question + 1)),
             "question": f"Question {question}?",
             "choices": ["First", "Second"],
-            "answer": "A",
+            "answer": "Second",
         }
         for puzzle in range(100)
         for question in range(3)
@@ -67,6 +68,30 @@ def test_zebra_rejects_limit_larger_than_its_partition_without_writing(tmp_path,
     path = tmp_path / "oversize.jsonl"
     with pytest.raises(ValueError, match="가용 문항"):
         prepare("zebralogic", path, len(source), 17, "pilot")
+    assert not path.exists()
+
+
+def test_zebra_grades_the_label_for_the_original_choice_text(tmp_path, zebra_source):
+    path = tmp_path / "zebra.jsonl"
+    prepare("zebralogic", path, 1, 17, "pilot")
+    item, = load_items(path)
+    assert item["question"].splitlines()[-2:] == ["(A) First", "(B) Second"]
+    assert item["answer"] == "B"
+    for label, correct in [("B", True), ("A", False)]:
+        text = f"<answer>{label}</answer>"
+        result = evaluate_output({"text": text, "raw_text": text}, item, strict=True)
+        assert result["correct"] is correct
+    metadata = json.loads(path.with_suffix(".jsonl.meta.json").read_text())
+    assert metadata["source"]["answer_preprocessing"] == "choice_text_to_label_v1"
+
+
+@pytest.mark.parametrize("choices", [["First", "Other"], ["Second", "First", "Second"]])
+def test_zebra_requires_one_matching_choice(tmp_path, zebra_source, choices):
+    rows, _ = zebra_source
+    rows[0]["choices"] = choices
+    path = tmp_path / "invalid.jsonl"
+    with pytest.raises(ValueError, match="일치하는 보기는 1개"):
+        prepare("zebralogic", path, 1, 17, "pilot")
     assert not path.exists()
 
 

@@ -28,6 +28,8 @@ MMLU-Pro 준비 단계는 공식 평가 코드와 같이 `N/A` 자리표시자�
 
 ZebraLogic은 공백을 정규화한 `puzzle` 문자열의 SHA-256 정수를 5로 나눈 나머지로 그룹을 고정한다. 버킷 0(대략 20%)은 pilot, 나머지는 evaluation이다. 같은 퍼즐의 여러 질문은 함께 배정된다. 정확한 비율은 데이터에 따라 달라지며 selection seed와 limit은 분할 배정을 바꾸지 않는다. 이후 각 풀 안에서만 seed로 섞어 limit만큼 선택한다. `.meta.json`에 `puzzle_sha256_mod5_v1`, 원본/분할 가용 수와 선택 ID를 저장한다.
 
+ZebraLogic의 원본 정답은 보기 문구다. `prepare`는 정확히 일치하는 보기의 글자를 정답으로 저장하고, 입력 메타데이터의 `source.answer_preprocessing`에 이 변환을 기록한다. 보기 문구를 정답으로 저장한 기존 문항 파일은 `prepare --dataset zebralogic`으로 새로 만든다. `scripts/run_pilot.sh`는 ZebraLogic에서 글자 정답을 담은 새 입력 파일 경로를 사용한다.
+
 이 분리 방식이 없는 구버전 ZebraLogic 파일을 본 평가 holdout으로 재사용하지 않는다. 새 파일명으로 준비하고, 이전에 열어 본 파일럿 문항은 필요하면 별도로 제외한다. 이번 CPU 검사는 분할 로직의 fixture 검사이며, 현재 HF 배포본의 다운로드·스키마 검사를 대신하지 않는다.
 
 ## 라이선스·분할 기록

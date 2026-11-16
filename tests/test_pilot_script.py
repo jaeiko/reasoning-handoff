@@ -13,6 +13,10 @@ ROOT = Path(__file__).parents[1]
 def test_pilot_helper_passes_selected_dataset_and_preserves_default_paths(tmp_path, dataset):
     project = tmp_path / "project"
     (project / "scripts").mkdir(parents=True)
+    if dataset == "zebralogic":
+        legacy = project / "data/pilot_zebralogic_2.jsonl"
+        legacy.parent.mkdir()
+        legacy.write_text("Legacy file with text answers\n")
     shutil.copyfile(ROOT / "scripts/run_pilot.sh", project / "scripts/run_pilot.sh")
     shutil.copyfile(ROOT / "scripts/detect_gpu_profile.sh",
                     project / "scripts/detect_gpu_profile.sh")
@@ -42,8 +46,11 @@ def test_pilot_helper_passes_selected_dataset_and_preserves_default_paths(tmp_pa
     commands = [shlex.split(line) for line in calls.read_text().splitlines()]
     prepare = next(c for c in commands if c[:3] == ["-m", "handoff.cli", "prepare"])
     run = next(c for c in commands if c[:3] == ["-m", "handoff.cli", "run"])
+    suffix = "_choice_labels" if selected == "zebralogic" else ""
+    data_path = f"data/pilot_{selected}_2{suffix}.jsonl"
     assert prepare[prepare.index("--dataset") + 1] == selected
-    assert run[run.index("--data") + 1] == f"data/pilot_{selected}_2.jsonl"
+    assert prepare[prepare.index("--output") + 1] == data_path
+    assert run[run.index("--data") + 1] == data_path
     assert run[run.index("--output") + 1] == f"runs/pilot_{selected}_smoke"
 
 

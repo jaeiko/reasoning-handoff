@@ -30,7 +30,7 @@ from .core import (
     question_prompt,
     read_json,
 )
-from .contracts import answer_domain
+from .contracts import answer_domain, answer_value_valid
 from .data import load_items
 from .exposure import exposure_audit
 from .plan import planned_cases
@@ -725,8 +725,16 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
     elif provider or receiver or both_directions or (stage == "all" and model):
         raise ValueError("--provider/--receiver는 online 전용, --model은 solo/handoff 전용입니다")
     items = load_items(data_path)
-    if config.get("answer_policy") == "finite":
-        for item in items:
+    for item in items:
+        if (
+            item["dataset"] == "zebralogic" and item["kind"] == "choice"
+            and not answer_value_valid(item["answer"], item)
+        ):
+            raise ValueError(
+                f"ZebraLogic 문항 {item['id']}의 정답은 보기 글자여야 합니다. "
+                "prepare --dataset zebralogic으로 문항 파일을 다시 만드세요"
+            )
+        if config.get("answer_policy") == "finite":
             answer_domain(item)  # Validate from task inputs before loading weights.
     if backend == "mock" and any(r["dataset"] != "synthetic" for r in items):
         raise ValueError(

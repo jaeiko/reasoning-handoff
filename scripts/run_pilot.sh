@@ -24,7 +24,9 @@ suffix=offline
 if [[ "$mode" == smoke ]]; then limit=2; suffix=smoke; fi
 if [[ "$mode" == online ]]; then suffix=online; fi
 output="runs/${label}_${dataset}_${suffix}"
-data="data/pilot_${dataset}_${limit}.jsonl"
+data="data/pilot_${dataset}_${limit}"
+if [[ "$dataset" == zebralogic ]]; then data+="_choice_labels"; fi
+data+=".jsonl"
 mkdir -p "$output/logs"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 exec > >(tee -a "$output/logs/${mode}-${stamp}.log") 2>&1

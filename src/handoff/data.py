@@ -115,14 +115,20 @@ def prepare(name, output, limit, seed, partition):
                 answer, kind = d["answer"].split("####")[-1].strip(), "number"
             elif name == "zebralogic":
                 # mc_mode: puzzle(지문) + question + choices
+                choices = d["choices"]
+                matching = [k for k, choice in enumerate(choices) if choice == d["answer"]]
+                if len(matching) != 1:
+                    raise ValueError(
+                        f"ZebraLogic 문항 {d.get('id', i)}의 정답과 일치하는 보기는 1개여야 합니다"
+                    )
                 question = (
                     d["puzzle"]
                     + "\n\n"
                     + d["question"]
                     + "\n"
-                    + "\n".join(f"({chr(65 + k)}) {opt}" for k, opt in enumerate(d["choices"]))
+                    + "\n".join(f"({chr(65 + k)}) {opt}" for k, opt in enumerate(choices))
                 )
-                answer, kind = d["answer"], "choice"
+                answer, kind = chr(65 + matching[0]), "choice"
                 # All questions about the same puzzle stay in one partition.
                 # Assignment is independent of the selection seed and limit.
                 extra = {"puzzle_group_id": digest(" ".join(d["puzzle"].split()))}
@@ -170,6 +176,7 @@ def prepare(name, output, limit, seed, partition):
             row for row in rows
             if (int(row["puzzle_group_id"], 16) % 5 == 0) == (partition == "pilot")
         ]
+        source["answer_preprocessing"] = "choice_text_to_label_v1"
         source["partitioning"] = {
             "version": "puzzle_sha256_mod5_v1",
             "group_key": "sha256_of_whitespace_normalized_puzzle",

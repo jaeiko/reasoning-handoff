@@ -148,6 +148,23 @@ def test_duplicate_ids_and_config_typos_rejected(tmp_path):
 
 
 
+def test_legacy_zebra_text_answers_fail_before_creating_run(tmp_path):
+    item = {
+        "id": "zebralogic/test/legacy",
+        "dataset": "zebralogic",
+        "question": "Which person?\n(A) Alice\n(B) Bob",
+        "answer": "Bob",
+        "kind": "choice",
+    }
+    data = tmp_path / "old_zebra.jsonl"
+    data.write_text(json.dumps(item) + "\n")
+    output = tmp_path / "run"
+    with pytest.raises(ValueError, match="prepare --dataset zebralogic"):
+        run(ROOT / "configs/pilot_qwen3_4b_8b_v2.json", data, output, "transformers", "all")
+    assert not output.exists()
+    assert load_items(data) == [item]
+
+
 def test_rethinking_not_hidden_by_special_token_removal():
     output = {"text": "<answer>A</answer>", "raw_text": "<think>hidden</think><answer>A</answer>"}
     result = evaluation(output, {"answer": "A", "kind": "choice"})
