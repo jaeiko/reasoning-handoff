@@ -53,7 +53,7 @@ def wait_for_run(pid):
             while True:
                 try:
                     fields = (process / "stat").read_text().rsplit(")", 1)[1].split()
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     break
                 # A zombie has exited; a different start time means the PID was reused.
                 if fields[0] == "Z" or fields[19] != before:

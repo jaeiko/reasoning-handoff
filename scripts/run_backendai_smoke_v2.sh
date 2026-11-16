@@ -19,7 +19,6 @@ if [[ -e "$task_output" || -e "$task_output.zip" ]]; then
   exit 2
 fi
 mkdir -p "$task_output/logs" "$task_output/inputs"
-dep_profile=$(bash "$(dirname "$0")/detect_gpu_profile.sh")
 
 archive_evidence() {
   task_status=$?
@@ -34,6 +33,15 @@ archive_evidence() {
   exit "$task_status"
 }
 trap archive_evidence EXIT
+
+# After the trap, so a detection failure still leaves run_status.json and the evidence ZIP.
+if ! dep_profile="$(bash "$(dirname "$0")/detect_gpu_profile.sh" \
+    2>"$task_output/logs/gpu-profile.log")"; then
+  cat "$task_output/logs/gpu-profile.log" >&2
+  exit 1
+fi
+cat "$task_output/logs/gpu-profile.log" >&2
+printf 'Dependency profile: %s\n' "$dep_profile" | tee -a "$task_output/logs/gpu-profile.log"
 
 cp configs/pilot_qwen3_4b_8b_v2.json "$task_output/run_config.json"
 if [[ -n "${HANDOFF_WAIT_PID:-}" ]]; then

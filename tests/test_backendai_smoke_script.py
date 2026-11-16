@@ -59,3 +59,18 @@ def test_backendai_helper_routes_stage_and_preserves_the_controlled_config(tmp_p
     config = json.loads((output / "run_config.json").read_text())
     assert config["models"] == ["qwen3_4b", "qwen3_8b"]
     assert config["model_pair_policy"] == "same_family"
+
+
+def test_gpu_profile_failure_still_archives_evidence(tmp_path):
+    # Detection runs after the EXIT trap, so its failure must leave run_status and the ZIP.
+    output = tmp_path / "pilot"
+    env = dict(os.environ, PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+               HANDOFF_DEP_PROFILE="not-a-profile")
+    result = subprocess.run([
+        "bash", str(ROOT / "scripts/run_backendai_smoke_v2.sh"), str(output),
+        str(ROOT / "tests/fixtures/synthetic.jsonl"), "solo",
+    ], env=env, capture_output=True, text=True)
+    assert result.returncode == 1
+    with zipfile.ZipFile(Path(str(output) + ".zip")) as z:
+        assert json.loads(z.read("pilot/run_status.json"))["exit_code"] == 1
+        assert "HANDOFF_DEP_PROFILE" in z.read("pilot/logs/gpu-profile.log").decode()

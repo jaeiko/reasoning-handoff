@@ -32,8 +32,8 @@ die() { printf '오류: %s\n' "$*" >&2; exit 1; }
 
 # "13.0" → 1300
 version_num() {
-  local major="${1%%.*}" minor="${1#*.}"
-  minor="${minor%%.*}"
+  local major="${1%%.*}" minor=0
+  if [[ "$1" == *.* ]]; then minor="${1#*.}"; minor="${minor%%.*}"; fi
   echo $(( 10#$major * 100 + 10#${minor:-0} ))
 }
 

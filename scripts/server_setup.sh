@@ -39,6 +39,9 @@ if len(pins) != 1:
     raise SystemExit("pyproject.toml의 " + sys.argv[1] + " 프로필에 torch== 고정이 정확히 하나 있어야 합니다")
 print(pins[0])
 ' "$dep_profile")"
+# 로컬 빌드 태그까지 고정(예: torch==2.14.1+cu130). 같은 버전의 CPU/다른 CUDA 빌드가
+# 이미 설치돼 있어도 "이미 만족"으로 넘어가지 않고 교체되게 한다.
+torch_pin="${torch_pin}+${index_url##*/}"
 printf '선택된 프로필: %s (%s, %s)\n' "$dep_profile" "$torch_pin" "$index_url"
 
 # 프로필에 맞는 패키지 설치. torch는 CUDA 빌드가 보장되는 PyTorch 인덱스에서 먼저 설치한다.
