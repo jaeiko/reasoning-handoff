@@ -22,7 +22,8 @@ def main(argv=None):
     check.add_argument("--receiver", choices=MODELS)
     check.add_argument("--output", default="runs/environment/preflight.json")
     check.add_argument("--dependency-profile", choices=DEPENDENCY_PROFILES, default="gpu",
-                       help="gpu: 서하 CUDA 13, gpu-cu128: A5000 CUDA 12.8")
+                       help="gpu: CUDA 13 (torch 2.14.1), gpu-cu128: CUDA 12.8 (torch 2.11.0); "
+                            "scripts/detect_gpu_profile.sh 으로 자동 감지 가능")
     data = sub.add_parser("prepare", help="자료 다운로드 및 문항 ID 고정")
     data.add_argument("--dataset", choices=["logiqa", *HF_DATA], required=True)
     data.add_argument("--partition", choices=["pilot", "evaluation"], required=True)

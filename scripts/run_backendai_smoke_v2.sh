@@ -14,6 +14,7 @@ if [[ -e "$task_output" || -e "$task_output.zip" ]]; then
   exit 2
 fi
 mkdir -p "$task_output/logs" "$task_output/inputs"
+dep_profile=$(bash "$(dirname "$0")/detect_gpu_profile.sh")
 
 archive_evidence() {
   task_status=$?
@@ -46,7 +47,7 @@ else
 fi
 
 python -m handoff.cli preflight --config "$task_output/run_config.json" \
-  --dependency-profile gpu-cu128 --output "$task_output/preflight.json" \
+  --dependency-profile "$dep_profile" --output "$task_output/preflight.json" \
   2>&1 | tee "$task_output/logs/preflight.log"
 python -m handoff.cli run --config "$task_output/run_config.json" \
   --data "$task_output/inputs/items.jsonl" --output "$task_output" --stage solo \

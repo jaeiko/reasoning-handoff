@@ -20,6 +20,7 @@ if [[ "${CONDA_DEFAULT_ENV:-}" != "urp" && "${CONDA_DEFAULT_ENV:-}" != */urp ]];
   exit 1
 fi
 export PYTHONUNBUFFERED=1
+dep_profile=$(bash "$(dirname "$0")/detect_gpu_profile.sh")
 limit=10
 suffix=offline
 if [[ "$mode" == smoke ]]; then limit=2; suffix=smoke; fi
@@ -48,13 +49,14 @@ PY
   )"
   read -r small large <<< "$pair"
   python -m handoff.cli preflight --config "$config" --provider "$small" --receiver "$large" \
-    --output "$output/logs/preflight-${stamp}.json"
+    --dependency-profile "$dep_profile" --output "$output/logs/preflight-${stamp}.json"
   python -m handoff.cli run --config "$config" --data "$data" --output "$output" \
     --stage online --provider "$small" --receiver "$large"
   python -m handoff.cli run --config "$config" --data "$data" --output "$output" \
     --stage online --provider "$large" --receiver "$small"
 else
-  python -m handoff.cli preflight --config "$config" --output "$output/logs/preflight-${stamp}.json"
+  python -m handoff.cli preflight --config "$config" \
+    --dependency-profile "$dep_profile" --output "$output/logs/preflight-${stamp}.json"
   stage="$mode"
   if [[ "$mode" == smoke ]]; then stage=all; fi
   python -m handoff.cli run --config "$config" --data "$data" --output "$output" --stage "$stage"
