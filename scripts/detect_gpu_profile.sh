@@ -8,7 +8,7 @@
 #   detect_gpu_profile.sh --index-url PROFILE
 #                                      프로필에 맞는 PyTorch wheel 인덱스 URL을 출력한다.
 #
-# HANDOFF_DEP_PROFILE을 지정하면 감지를 건너뛰고 그 값을 쓴다(검증만 수행).
+# HANDOFF_DEP_PROFILE은 설치 대상을 지정한다. 실행 시에는 실제 torch/driver도 검증한다.
 # 실패하면 종료 코드 1.
 set -euo pipefail
 
@@ -45,6 +45,7 @@ driver_cuda() {
 }
 
 mode="${1:-torch}"
+requested_profile="${HANDOFF_DEP_PROFILE:-}"
 case "$mode" in
   --index-url)
     [[ $# -eq 2 ]] || die '사용법: detect_gpu_profile.sh --index-url PROFILE'
@@ -52,21 +53,27 @@ case "$mode" in
     echo "https://download.pytorch.org/whl/${tag}"
     exit 0
     ;;
-  --hardware|torch) ;;
+  gpu|gpu-cu128) requested_profile="$mode"; mode=torch ;;
+  --hardware|torch|auto) ;;
   *) die "알 수 없는 옵션: $mode" ;;
 esac
 
-if [[ -n "${HANDOFF_DEP_PROFILE:-}" ]]; then
-  profile_cuda "$HANDOFF_DEP_PROFILE" >/dev/null \
-    || die "HANDOFF_DEP_PROFILE 값이 올바르지 않습니다: $HANDOFF_DEP_PROFILE"
-  printf '참고: HANDOFF_DEP_PROFILE=%s 를 사용합니다(자동 감지 생략).\n' "$HANDOFF_DEP_PROFILE" >&2
-  echo "$HANDOFF_DEP_PROFILE"
-  exit 0
+if [[ -n "$requested_profile" ]]; then
+  profile_cuda "$requested_profile" >/dev/null \
+    || die "HANDOFF_DEP_PROFILE 값이 올바르지 않습니다: $requested_profile"
 fi
 
 driver="$(driver_cuda)"
 
 if [[ "$mode" == --hardware ]]; then
+  if [[ -n "$requested_profile" ]]; then
+    target_cuda="$(profile_cuda "$requested_profile")"
+    if [[ -n "$driver" ]] && (( $(version_num "$target_cuda") > $(version_num "$driver") )); then
+      die "선택한 $requested_profile CUDA $target_cuda 는 드라이버 지원 $driver 보다 높습니다."
+    fi
+    echo "$requested_profile"
+    exit 0
+  fi
   [[ -n "$driver" ]] || die 'nvidia-smi로 드라이버 CUDA 버전을 읽지 못했습니다. HANDOFF_DEP_PROFILE로 직접 지정하세요.'
   d="$(version_num "$driver")"
   if (( d >= 1300 )); then echo "gpu"
@@ -92,6 +99,10 @@ case "$cuda_ver" in
   "") die 'torch가 설치되지 않았거나 CUDA 빌드가 아닙니다. bash scripts/server_setup.sh 로 설치하세요.' ;;
   *) die "지원하지 않는 torch CUDA 빌드입니다: $cuda_ver" ;;
 esac
+
+if [[ -n "$requested_profile" && "$requested_profile" != "$profile" ]]; then
+  die "HANDOFF_DEP_PROFILE=$requested_profile 이지만 실제 torch는 $profile 입니다. 설치 환경을 확인하세요."
+fi
 
 if [[ -z "$driver" ]]; then
   printf '경고: nvidia-smi가 없어 드라이버 호환성을 확인하지 못했습니다.\n' >&2

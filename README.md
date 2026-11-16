@@ -17,6 +17,7 @@
 - [전달·원문 채점 검수와 로그 확인](docs/auditing.md)
 - [답 형식·OFF 출력·노출 탐지 수정과 v2 재실행](docs/smoke-v2.md)
 - [같은 출시군 4B·8B 선정, 동시 푸시 검토와 안전한 재실행](docs/model-pair-selection.md)
+- [GPU/CUDA 자동 감지와 개인 환경의 Git 제외 범위](docs/environment-profiles.md)
 - [구현 범위·검증 상태](docs/validation.md)
 
 ## GPU 없이 실행 경로 확인
@@ -51,7 +52,7 @@ bash scripts/run_pilot.sh smoke
 
 도우미의 네 번째 인수는 데이터셋입니다(생략하면 `logiqa`). 예: `bash scripts/run_pilot.sh smoke configs/pilot_qwen3_4b_8b_v2.json qwen3_4b_8b_v2 mmlupro`. 실행 이름만 바꾸면 데이터셋은 바뀌지 않습니다. Conda가 없는 이미지에서는 [Backend.AI 안내](docs/backend-ai.md)의 venv와 일반 CLI 경로를 사용합니다.
 
-CUDA 12.8/드라이버 570 서버는 별도 `gpu-cu128` extra(PyTorch 2.11.0)를 사용합니다. 기존 `gpu` extra는 서하 서버의 PyTorch 2.14.1/CUDA 13.0용입니다. 한 venv에 두 extra를 함께 설치하지 않습니다. 사전 점검에는 `--dependency-profile gpu-cu128`을 명시합니다. [A5000 설치 절차](docs/backend-ai.md)를 따르고 실제 CUDA 연산·모델 생성을 검증합니다.
+run/setup 도우미는 [GPU 프로필을 자동 선택](docs/environment-profiles.md)합니다. CUDA 12.8은 `gpu-cu128`(PyTorch 2.11.0), CUDA 13.0은 `gpu`(PyTorch 2.14.1) 프로필을 사용합니다. 한 venv에 두 extra를 함께 설치하지 않습니다. 직접 preflight CLI를 쓸 때는 해당 `--dependency-profile`을 명시합니다. 개인 환경과 실험 로그는 이미 Git ignore 대상이며, 공통 지원 프로필은 재현성을 위해 공유합니다.
 
 ## 구현한 비교
 

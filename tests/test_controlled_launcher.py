@@ -60,11 +60,15 @@ def test_launcher_uses_a_pinned_worktree_and_new_sources_without_changing_active
     git("config", "user.name", "fixture")
     git("config", "user.email", "fixture@example.invalid")
     (repo / "marker").write_text("old")
-    git("add", "marker")
+    (repo / "scripts").mkdir()
+    (repo / "scripts/detect_gpu_profile.sh").write_text("#!/bin/bash\nprintf 'gpu\\n'\n")
+    git("add", "marker", "scripts")
     git("commit", "-m", "active experiment version")
     old = git("rev-parse", "HEAD")
     (repo / "marker").write_text("new")
-    (repo / "scripts").mkdir()
+    (repo / "scripts/detect_gpu_profile.sh").write_text(
+        (ROOT / "scripts/detect_gpu_profile.sh").read_text()
+    )
     (repo / "scripts/run_backendai_smoke_v2.sh").write_text(
         '#!/bin/bash\nmkdir -p "$1"\nprintf "%s\\n%s\\n%s\\n%s\\n" '
         '"$PYTHONPATH" "$HANDOFF_WAIT_PID" "$2" "$3" > "$1/route.txt"\n'
@@ -95,12 +99,18 @@ def test_launcher_uses_a_pinned_worktree_and_new_sources_without_changing_active
         + shlex.quote(sys.executable) + ' "$@"\n'
     )
     (binaries / "python").chmod(0o755)
+    smi = binaries / "nvidia-smi"
+    smi.write_text("#!/bin/sh\nprintf 'CUDA Version: 13.0\\n'\n")
+    smi.chmod(0o755)
     (binaries / "activate").write_text(
         "export PATH=" + shlex.quote(str(binaries)) + ':"$PATH"\n'
     )
+    launch_env = dict(os.environ)
+    for key in ("VIRTUAL_ENV", "CONDA_PREFIX", "HANDOFF_VENV", "HANDOFF_DEP_PROFILE"):
+        launch_env.pop(key, None)
     result = subprocess.run([
         "bash", str(ROOT / "scripts/launch_qwen3_pilot.sh"), "", new,
-    ], cwd=repo, env=dict(os.environ), check=True, capture_output=True, text=True)
+    ], cwd=repo, env=launch_env, check=True, capture_output=True, text=True)
     output = Path(re.search(r"^Results: (.+)$", result.stdout, re.M).group(1))
     deadline = time.monotonic() + 5
     while not (output / "ready").exists() and time.monotonic() < deadline:
@@ -118,7 +128,7 @@ def test_launcher_uses_a_pinned_worktree_and_new_sources_without_changing_active
         )
         repeat = subprocess.run([
             "bash", str(ROOT / "scripts/launch_qwen3_pilot.sh"), "", new,
-        ], cwd=repo, capture_output=True, text=True)
+        ], cwd=repo, env=launch_env, capture_output=True, text=True)
         assert repeat.returncode == 2 and "already queued or running" in repeat.stderr
     finally:
         (output / "release").touch()

@@ -14,14 +14,33 @@ if [[ -n "$task_wait" && ! "$task_wait" =~ ^[1-9][0-9]*$ ]]; then
   printf 'The wait PID must be a positive integer.\n' >&2
   exit 2
 fi
+mkdir -p "$task_repo/runs"
+# The queued shell inherits descriptor 9, holding the lock until it exits.
+exec 9>"$task_repo/runs/.controlled-pilot.lock"
+if ! flock -n 9; then
+  printf 'A controlled pilot is already queued or running in this repository.\n' >&2
+  exit 2
+fi
+if [[ ! -e "$task_checkout" ]]; then
+  git -C "$task_repo" worktree add --detach "$task_checkout" "$task_commit"
+fi
+if [[ "$(git -C "$task_checkout" rev-parse HEAD)" != "$task_commit" ||
+      -n "$(git -C "$task_checkout" status --porcelain --untracked-files=normal)" ]]; then
+  printf 'Preserving a changed worktree; refusing to use it: %s\n' "$task_checkout" >&2
+  exit 2
+fi
 # Python environment (venv or conda prefix): HANDOFF_VENV, else the one named for the
 # driver's CUDA, else .venv / .venv-cu128. A candidate is used only if its torch is a CUDA
 # build this driver can run (detect_gpu_profile.sh), so a CPU-only or torch-less env is skipped.
-task_detect="$task_repo/scripts/detect_gpu_profile.sh"
+task_detect="$task_checkout/scripts/detect_gpu_profile.sh"
 if [[ -n "${HANDOFF_VENV:-}" ]]; then
   task_venv_candidates=("$HANDOFF_VENV")
 else
   task_venv_candidates=()
+  if [[ -n "${VIRTUAL_ENV:-}" ]]; then task_venv_candidates+=("$VIRTUAL_ENV"); fi
+  if [[ -n "${CONDA_DEFAULT_ENV:-}" && "${CONDA_DEFAULT_ENV:-}" != base && -n "${CONDA_PREFIX:-}" ]]; then
+    task_venv_candidates+=("$CONDA_PREFIX")
+  fi
   if [[ -f "$task_detect" ]] && task_hw_profile="$(bash "$task_detect" --hardware 2>/dev/null)"; then
     task_hw_url="$(bash "$task_detect" --index-url "$task_hw_profile")"
     task_venv_candidates+=("$task_repo/.venv-${task_hw_url##*/}")
@@ -44,21 +63,6 @@ done
 if [[ -z "$task_venv" ]]; then
   printf 'No environment with a driver-compatible CUDA torch (tried: %s). Set HANDOFF_VENV.\n' \
     "${task_venv_candidates[*]}" >&2
-  exit 2
-fi
-mkdir -p "$task_repo/runs"
-# The queued shell inherits descriptor 9, holding the lock until it exits.
-exec 9>"$task_repo/runs/.controlled-pilot.lock"
-if ! flock -n 9; then
-  printf 'A controlled pilot is already queued or running in this repository.\n' >&2
-  exit 2
-fi
-if [[ ! -e "$task_checkout" ]]; then
-  git -C "$task_repo" worktree add --detach "$task_checkout" "$task_commit"
-fi
-if [[ "$(git -C "$task_checkout" rev-parse HEAD)" != "$task_commit" ||
-      -n "$(git -C "$task_checkout" status --porcelain --untracked-files=normal)" ]]; then
-  printf 'Preserving a changed worktree; refusing to use it: %s\n' "$task_checkout" >&2
   exit 2
 fi
 if [[ -f "$task_venv/bin/activate" ]]; then

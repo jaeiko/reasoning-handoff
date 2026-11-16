@@ -62,6 +62,7 @@ if ! dep_profile="$(bash "$(dirname "$0")/detect_gpu_profile.sh" \
 fi
 cat "$task_output/logs/gpu-profile.log" >&2
 printf 'Dependency profile: %s\n' "$dep_profile" | tee -a "$task_output/logs/gpu-profile.log"
+printf '{"dependency_profile": "%s"}\n' "$dep_profile" > "$task_output/environment_profile.json"
 
 python -m handoff.cli preflight --config "$task_output/run_config.json" \
   --dependency-profile "$dep_profile" --output "$task_output/preflight.json" \

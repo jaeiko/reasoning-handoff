@@ -14,13 +14,11 @@ if [[ ! "$dataset" =~ ^(logiqa|mmlupro|zebralogic|aime2024|aime2025|arc|gsm8k)$ 
   printf '%s\n' '지원하는 파일럿 데이터: logiqa mmlupro zebralogic aime2024 aime2025 arc gsm8k' >&2
   exit 2
 fi
-# Conda 환경 'urp' 활성화 확인 (이름 또는 경로)
-if [[ "${CONDA_DEFAULT_ENV:-}" != "urp" && "${CONDA_DEFAULT_ENV:-}" != */urp ]]; then
-  printf '%s\n' '오류: Conda 환경 urp가 활성화되어 있지 않습니다. 먼저 conda activate urp를 실행하세요.' >&2
+if [[ -z "${VIRTUAL_ENV:-}" && ( -z "${CONDA_DEFAULT_ENV:-}" || "${CONDA_DEFAULT_ENV:-}" == base ) ]]; then
+  printf '%s\n' 'Conda 프로젝트 환경 또는 전용 venv를 먼저 활성화하세요.' >&2
   exit 1
 fi
 export PYTHONUNBUFFERED=1
-dep_profile=$(bash "$(dirname "$0")/detect_gpu_profile.sh")
 limit=10
 suffix=offline
 if [[ "$mode" == smoke ]]; then limit=2; suffix=smoke; fi
@@ -31,6 +29,7 @@ mkdir -p "$output/logs"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 exec > >(tee -a "$output/logs/${mode}-${stamp}.log") 2>&1
 printf '%s\n' "데이터셋: ${dataset}; 설정: ${config}; 실행 이름: ${label}"
+dep_profile=$(bash "$(dirname "$0")/detect_gpu_profile.sh")
 if [[ ! -f "$data" ]]; then
   python -m handoff.cli prepare --dataset "$dataset" \
     --partition pilot --seed 20261022 --limit "$limit" --output "$data"

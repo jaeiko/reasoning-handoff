@@ -19,8 +19,12 @@ def test_pilot_helper_passes_selected_dataset_and_preserves_default_paths(tmp_pa
     binaries = tmp_path / "bin"
     binaries.mkdir()
     python = binaries / "python"
-    python.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$TEST_CALLS"\n')
+    python.write_text('#!/bin/sh\nif [ "$1" = "-" ]; then printf "13.0\\n"; exit 0; fi\n'
+                      'printf "%s\\n" "$*" >> "$TEST_CALLS"\n')
     python.chmod(0o755)
+    smi = binaries / "nvidia-smi"
+    smi.write_text("#!/bin/sh\nprintf 'CUDA Version: 13.0\\n'\n")
+    smi.chmod(0o755)
     calls = tmp_path / "calls.txt"
     # A fake interpreter tests shell argument routing, not a real Conda/GPU setup.
     env = dict(

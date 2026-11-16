@@ -42,9 +42,13 @@ def test_backendai_helper_routes_stage_and_preserves_the_controlled_config(tmp_p
     python.write_text(
         '#!/bin/sh\nif [ "$2" = "zipfile" ]; then exec '
         + shlex.quote(sys.executable) + ' "$@"; fi\n'
+        + 'if [ "$1" = "-" ]; then printf "13.0\\n"; exit 0; fi\n'
         + 'printf "%s\\n" "$*" >> "$TEST_CALLS"\n'
     )
     python.chmod(0o755)
+    smi = binaries / "nvidia-smi"
+    smi.write_text("#!/bin/sh\nprintf 'CUDA Version: 13.0\\n'\n")
+    smi.chmod(0o755)
     output = tmp_path / "routed"
     calls = tmp_path / "calls.log"
     env = dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ["PATH"],
