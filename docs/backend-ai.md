@@ -2,6 +2,8 @@ Sirius / Backend.AI에서 일반 GPU 실행하기
 
 사용자 화면의 `urp-trade-off`가 `READY`, 사용 방식 `general`, 읽기 및 쓰기라면 작업용 스토리지 폴더 생성 단계는 완료된 것이다. `sp1:nfs`는 저장소 위치다. `최대 크기 ∞`나 가용량 설정 미지원 표시는 물리 디스크가 무한하거나 GPU가 준비됐다는 뜻이 아니다.
 
+사용자 확인 사례에서는 교외에서 학교 VPN을 연결해야 `siriuscluster.skku.edu:10200`의 앱 프록시에 접속할 수 있었다. VPN 연결 전에는 세션이 RUNNING이어도 Terminal/JupyterLab이 `커널을 소켓 큐에 추가합니다...`에서 멈췄다. Mac에서 Whale의 붙여넣기가 동작하지 않았지만 Chrome에서는 동작했다. Chrome의 터미널에 포커스를 둔 뒤 `Command+V`를 사용한다. `set -g mouse off`는 Bash 명령이 아니며 붙여넣기를 위해 반드시 실행할 필요는 없다. tmux가 실행 중이고 설정이 필요할 때만 Bash에서 `tmux set -g mouse off`를 쓴다.
+
 **스토리지에서 GPU 세션으로**
 
 1. 시작 → Interactive 세션 생성 또는 세션 → 새 세션으로 이동한다.
@@ -28,7 +30,70 @@ if torch.cuda.is_available():
 PY
 ```
 
-드라이버가 CUDA 13.0을 지원하면 이미지가 CUDA 12.8이어도 별도 venv에서 아래 cu130 wheel을 설치·검증하는 경로를 사용할 수 있다. 드라이버가 12.x까지만 지원하면 현재 저장소의 cu130 조합을 그대로 실행한다고 가정하지 않는다. 관리자에게 CUDA 13 지원 노드/드라이버를 확인하거나, 팀에서 다른 PyTorch/CUDA 조합을 별도로 검증하고 고정해야 한다. 공식 wheel 확인 당시 cu130에는 `2.14.1+cu130`이 있었고 cu128에는 같은 버전이 없었다. 따라서 존재를 확인하지 않고 `torch==2.14.1+cu128`을 안내하거나 고정 의존성을 PyTorch 2.7로 임의 낮추지 않는다.
+드라이버가 CUDA 13.0을 지원하면 이미지가 CUDA 12.8이어도 별도 venv에서 아래 cu130 wheel을 설치·검증하는 경로를 사용할 수 있다. 공식 wheel 확인 당시 cu130에는 `2.14.1+cu130`이 있었고 cu128에는 같은 버전이 없었다. 따라서 존재를 확인하지 않고 `torch==2.14.1+cu128`을 안내하거나 이미지의 PyTorch 2.7을 그대로 사용하지 않는다.
+
+**확인된 A5000 / CUDA 12.8 경로**
+
+사용자 세션은 RTX A5000 24GB, NVIDIA 드라이버 570.169, CUDA 지원 상한 12.8, Python 3.12.3, BF16 지원이었다. 이 서버에는 `gpu-cu128` extra를 선택한다. 이 프로필은 PyTorch 2.11.0, Transformers 5.20.2, Accelerate 1.15.0, Datasets 5.1.0을 고정한다. 서하 서버의 기존 `gpu` extra와 모델/생성 설정은 바꾸지 않는다. 드라이버를 바꾸거나 cu130을 강제로 설치하지 않는다.
+
+아직 실험을 실행하지 않은 checkout에서 아래를 순서대로 진행한다. 각 명령이 실패하면 다음 단계로 넘어가지 않고 해당 오류를 확인한다.
+
+```bash
+cd /home/work/urp-trade-off/reasoning-handoff
+git status --short
+git pull --ff-only
+python3 -m venv .venv-cu128
+source .venv-cu128/bin/activate
+export HF_HOME=/home/work/urp-trade-off/hf-cache
+export PIP_CACHE_DIR=/home/work/urp-trade-off/pip-cache
+export PYTHONUNBUFFERED=1
+python -m pip install 'torch==2.11.0+cu128' --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -e '.[gpu-cu128,dev]'
+python -m pip check
+python -m pytest -q -ra
+```
+
+설치 후 다음 CUDA 연산을 확인한다.
+
+```bash
+python - <<'PY'
+import torch
+print('PyTorch:', torch.__version__, 'CUDA:', torch.version.cuda)
+assert torch.__version__.startswith('2.11.0') and torch.version.cuda == '12.8'
+assert torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+x = torch.randn((1024, 1024), device='cuda:0', dtype=torch.bfloat16)
+y = x @ x
+torch.cuda.synchronize()
+assert torch.isfinite(y).all().item()
+print('CUDA BF16 matmul passed:', torch.cuda.get_device_name(0))
+PY
+```
+
+실제 모델 실행 전에는 다음 순서로 진행한다.
+
+```bash
+cfg=configs/pilot_qwen35_r2048.json
+python -m handoff.cli prepare --dataset mmlupro --partition pilot --limit 2 --seed 20261022 --output data/mmlupro_a5000_smoke2.jsonl
+python -m handoff.cli preflight --config "$cfg" --dependency-profile gpu-cu128 --output runs/environment/preflight-cu128.json
+python -m handoff.cli run --config "$cfg" --data data/mmlupro_a5000_smoke2.jsonl --output runs/mmlupro_a5000_smoke2 --backend transformers --stage solo
+python -m handoff.cli audit runs/mmlupro_a5000_smoke2 --allow-incomplete
+python -m handoff.cli summarize runs/mmlupro_a5000_smoke2
+```
+
+solo 단계는 2문항 × 2모델 × ON/OFF = 8개 기록이며 handoff 20개는 아직 미실행이다. 이 시점에 `all_planned_records_present=false`는 예상된 상태다. 원문·형식·추론 종료·OFF 준수·메모리 사용을 검토한 뒤 **같은 자료/config/환경과 출력 폴더**에서 `--stage handoff`를 실행하고 엄격한 audit를 한다.
+
+```bash
+python -m handoff.cli run --config "$cfg" --data data/mmlupro_a5000_smoke2.jsonl --output runs/mmlupro_a5000_smoke2 --backend transformers --stage handoff
+python -m handoff.cli audit runs/mmlupro_a5000_smoke2
+python -m handoff.cli summarize runs/mmlupro_a5000_smoke2
+python -m handoff.cli export-review runs/mmlupro_a5000_smoke2
+```
+
+24GB에서는 우선 오프라인만 검증한다. 기본 온라인은 두 모델을 같은 GPU에 함께 적재하므로 자동으로 이어 실행하지 않는다. 8B가 CPU로 자동 offload되거나 양자화되는 설정은 아니다.
+
+두 PyTorch 버전에서 작은 무작위 모델의 CPU 생성 API와 회귀 검사를 수행하는 CI를 추가했다. CPU 검사 통과는 A5000 CUDA 생성 성공을 뜻하지 않는다. 실제 가중치·토크나이저·데이터 다운로드와 GPU 생성은 위 서버 단계에서 확인한다. 두 환경의 절대 실행 시간을 직접 합쳐 비교하지 말고, 각 환경의 패키지·GPU·데이터 manifest를 보존한다. 아래 최초 설치의 cu130 명령은 CUDA 13 지원 서버용이며 이 A5000 절차와 섞지 않는다.
+
+두 프로필의 PyTorch 버전도 다르므로 같은 개발 문항 일부를 겹쳐 종료/형식/채점을 대조한다. 동일 seed가 동일 생성 토큰을 보장하지 않는다. 각 데이터셋의 모든 기준선과 전달 조건은 같은 환경에서 완결하고, 본 평가의 공통 소프트웨어 조건은 팀에서 확정한다.
 
 **가져오기 & 실행 메뉴를 사용할 때**
 

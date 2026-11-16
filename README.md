@@ -47,6 +47,8 @@ bash scripts/run_pilot.sh smoke
 
 도우미의 네 번째 인수는 데이터셋입니다(생략하면 `logiqa`). 예: `bash scripts/run_pilot.sh smoke configs/pilot_qwen35_r2048.json qwen35_r2048 mmlupro`. 실행 이름만 바꾸면 데이터셋은 바뀌지 않습니다. Conda가 없는 이미지에서는 [Backend.AI 안내](docs/backend-ai.md)의 venv와 일반 CLI 경로를 사용합니다.
 
+CUDA 12.8/드라이버 570 서버는 별도 `gpu-cu128` extra(PyTorch 2.11.0)를 사용합니다. 기존 `gpu` extra는 서하 서버의 PyTorch 2.14.1/CUDA 13.0용입니다. 한 venv에 두 extra를 함께 설치하지 않습니다. 사전 점검에는 `--dependency-profile gpu-cu128`을 명시합니다. [A5000 설치 절차](docs/backend-ai.md)를 따르고 실제 CUDA 연산·모델 생성을 검증합니다.
+
 ## 구현한 비교
 
 | 조건 | 제공 모델 | 수신 모델 | 목적 |

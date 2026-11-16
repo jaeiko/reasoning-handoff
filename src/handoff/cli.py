@@ -5,7 +5,7 @@ import json
 from .audit import audit_run
 from .core import MODELS, atomic_json
 from .data import HF_DATA, prepare
-from .preflight import preflight
+from .preflight import DEPENDENCY_PROFILES, preflight
 from .report import export_review, summarize
 from .runner import doctor, run
 
@@ -20,6 +20,8 @@ def main(argv=None):
     check.add_argument("--provider", choices=MODELS)
     check.add_argument("--receiver", choices=MODELS)
     check.add_argument("--output", default="runs/environment/preflight.json")
+    check.add_argument("--dependency-profile", choices=DEPENDENCY_PROFILES, default="gpu",
+                       help="gpu: 서하 CUDA 13, gpu-cu128: A5000 CUDA 12.8")
     data = sub.add_parser("prepare", help="자료 다운로드 및 문항 ID 고정")
     data.add_argument("--dataset", choices=["logiqa", *HF_DATA], required=True)
     data.add_argument("--partition", choices=["pilot", "evaluation"], required=True)
@@ -49,7 +51,7 @@ def main(argv=None):
     if args.command == "doctor":
         result = doctor()
     elif args.command == "preflight":
-        result = preflight(args.config, args.provider, args.receiver)
+        result = preflight(args.config, args.provider, args.receiver, args.dependency_profile)
         atomic_json(args.output, result)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if not result["ready"]:

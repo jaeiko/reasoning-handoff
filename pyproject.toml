@@ -11,6 +11,7 @@ dependencies = ["jinja2==3.1.6"]
 
 [project.optional-dependencies]
 gpu = ["torch==2.14.1", "transformers==5.20.2", "accelerate==1.15.0", "datasets==5.1.0"]
+gpu-cu128 = ["torch==2.11.0", "transformers==5.20.2", "accelerate==1.15.0", "datasets==5.1.0"]
 data = ["datasets==5.1.0"]
 tokenizers = ["transformers==5.20.2"]
 dev = ["pytest==9.1.1", "ruff==0.14.2"]
