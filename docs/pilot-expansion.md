@@ -52,6 +52,23 @@ bash /tmp/launch-qwen3-pilot10.sh "" "$task_revision" 10
 
 오프라인은 전체 제공 trace를 먼저 생성한 뒤 절단하므로 25% 전달을 75%의 계산 시간 절약으로 해석하지 않는다. 반복을 포함한 실제 생성 비용도 기록하고, 이번 단계는 전달 품질·실패·노출을 확인하는 데 사용한다. 반복 처리와 온라인 비용 비교의 범위는 [프로토콜의 해석 규칙](protocol.md#8-반복-신호의-취급과-파일럿의-해석-범위)을 따른다.
 
+## 자동 진행 확인
+
+제어 실행기의 `Watch:` 뒤 명령을 별도 터미널에서 실행한다. 아래 명령의 `RUN`은 실행기가 출력한 `Results:` 전체 경로다. `checkout`은 실행기의 `Code:` 전체 경로이고 `HANDOFF_VENV`에는 해당 장비의 Python 환경 경로를 사용한다.
+
+```bash
+PYTHONPATH="$checkout/src" "$HANDOFF_VENV/bin/python" -m handoff.progress watch "$RUN"
+```
+
+기본 10초마다 실행 단계와 조건별 계획 대비 저장 수, 마지막 요청·저장 시각을 표시한다. `--interval 5`로 간격을 바꾸고 `--once`로 한 번만 확인한다. 진행 상태는 `$RUN.progress.txt`와 `$RUN.progress.json`에 갱신된다. 두 파일은 실행 결과와 같은 상위 폴더에 저장되므로 실행 시작 전에 감시를 켤 수 있다. Ctrl+C는 별도 감시 프로세스만 종료한다.
+
+- `running`은 Linux에서 동일한 실행기 프로세스의 생존을 확인했다는 뜻이다. `waiting_for_launch`는 시작 기록을 기다리는 상태다.
+- `completed`는 종료코드 0, 감사 통과, 계획의 기록 파일 전부, 발행된 ZIP의 CRC와 증거 파일의 일치를 확인했을 때 표시된다.
+- `failed`는 비정상 종료나 새 실행기의 ZIP 실패 상태다. `incomplete`는 감사 또는 계획 충족 조건을 확인하지 못한 상태다. `solo`만 수행한 실행은 전체 계획의 일부만 생성한다.
+- `exit_unrecorded`는 최종 상태를 확인할 수 없다는 뜻이다. 예전 실행은 `run_status.json`과 검증된 ZIP으로 완료를 확인할 수 있다. 실행기가 중단되어 최종 상태를 남기지 못하면 로그의 마지막 이벤트를 함께 표시한다.
+
+같은 제어 실행기로 [온라인 MMLU-Pro 파일럿](online-pilot.md)을 실행할 수 있다.
+
 ## 결과 파일
 
 결과는 기존 원본 저장소의 아래 위치에 저장된다. `<UTC>` 부분은 실제 실행 시각이다.

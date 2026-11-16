@@ -16,7 +16,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .backend import create_backend
+from .backend import create_backend, cuda_memory_snapshot
 from .core import (
     MAX_MODEL_PARAMETERS,
     MODELS,
@@ -279,14 +279,15 @@ class Store:
         )
         self.event("case_saved", key=key, status=value["status"])
 
-    def register_plan(self, provider=None, receiver=None):
+    def register_plan(self, pairs=()):
         path = self.path / "plan.json"
         previous = (
             read_json(path) if path.exists() else {"fingerprint": self.fingerprint, "cases": {}}
         )
         if previous["fingerprint"] != self.fingerprint:
             raise ValueError("실행 계획의 해시가 일치하지 않습니다")
-        previous["cases"].update(planned_cases(self.config, self.items, provider, receiver))
+        for provider, receiver in pairs or [(None, None)]:
+            previous["cases"].update(planned_cases(self.config, self.items, provider, receiver))
         atomic_json(path, previous)
 
 
@@ -302,16 +303,24 @@ def locked(directory):
         yield
 
 
-def initialize_model(store, key):
+def warm_backend(model, key, config):
+    prompt = make_prompt(model.tokenizer, MODELS[key], "Reply with <answer>A</answer>.", False)
+    model.generate(prompt, 16, 0, config["sampling"]["off"])
+
+
+def initialize_model(store, key, *, warmup=True):
     store.event("model_loading", model=key)
     model = create_backend(
         store.backend, MODELS[key], store.config["devices"][key], store.config["dtype"]
     )
-    # 측정 전 1회 워밍업. 별도 저장하여 평가 문항과 구분한다.
-    prompt = make_prompt(model.tokenizer, MODELS[key], "Reply with <answer>A</answer>.", False)
-    model.generate(prompt, 16, 0, store.config["sampling"]["off"])
-    atomic_json(store.path / "environment" / (key + ".json"), model.metadata)
-    store.event("model_ready", model=key)
+    try:
+        atomic_json(store.path / "environment" / (key + ".json"), model.metadata)
+        if warmup:
+            warm_backend(model, key, store.config)
+            store.event("model_ready", model=key)
+    except BaseException:
+        model.close()
+        raise
     return model
 
 
@@ -515,159 +524,205 @@ def offline_handoffs(store, selected=None):
             model.close()
 
 
-def online_pair(store, provider, receiver):
-    if provider == receiver:
-        raise ValueError("온라인은 서로 다른 모델 쌍을 지정하세요. SELF는 오프라인에서 실행합니다")
-    if all(
-        store.get(r["key"])
-        for r in planned_cases(store.config, store.items, provider, receiver).values()
-    ):
+def _run_online_pairs(store, pairs):
+    pending = [
+        (provider, receiver) for provider, receiver in pairs
+        if any(store.get(row["key"]) is None for row in planned_cases(
+            store.config, store.items, provider, receiver
+        ).values())
+    ]
+    if not pending:
         return
-    # 실제 단일 요청의 전체 경과 시간. 두 모델 상주 조건이며 CPU offload는 사용하지 않는다.
-    source = initialize_model(store, provider)
-    target = None
-    try:
-        target = initialize_model(store, receiver)
-        for item in store.items:
-            for seed in store.config["seeds"]:
-                jobs = [("solo_on", None), ("solo_off", None)] + [
-                    ("handoff", n) for n in store.config["online_provider_budgets"]
-                ]
-                random.Random(case_seed(seed, item["id"], provider + receiver)).shuffle(jobs)
-                for condition, budget in jobs:
-                    identity = ["online", condition, item["id"], provider, receiver, seed, budget]
-                    if store.get(identity):
-                        continue
-                    # Durable logging stays outside the measured request interval.
-                    store.event("request_started", key=identity)
-                    started = time.perf_counter()
-                    common = {
-                        "item_id": item["id"],
-                        "dataset": item["dataset"],
-                        "condition": "online_" + condition,
-                        "provider": provider,
-                        "receiver": receiver,
-                        "seed": seed,
-                        "budget": budget,
-                        "timing_regime": "two_models_resident_warm",
-                        "initial_load_included": False,
-                    }
-                    donor = None
-                    trace = None  # handoff 분기에서만 할당되므로 명시적으로 초기화
-                    prompt_source = None
-                    if condition == "handoff":
-                        prompt_source = make_prompt(
-                            source.tokenizer, MODELS[provider], store.question(item), True
-                        )
-                        donor = source.generate(
-                            prompt_source,
-                            budget,
-                            case_seed(seed, item["id"], provider),
-                            store.config["sampling"]["on"],
-                            stop_think=True,
-                        )
-                        trace = parse_trace(
-                            donor["ids"],
-                            source.tokenizer,
-                            MODELS[provider],
-                            prompt_source,
-                            allow_partial=True,
-                        )
-                        try:
-                            prefix = cut_trace(trace["ids"], source.tokenizer, 1.0, "token")
-                        except ValueError as error:
-                            store.save(
-                                identity,
-                                {
-                                    **common,
-                                    "status": "invalid_source",
-                                    "donor_generation": donor,
-                                    "evaluation": {
-                                        "correct": None if item["kind"] == "olympiad" else False
-                                    },
-                                    "donor_prompt": prompt_source,
-                                    "reason": str(error),
-                                    "online_end_to_end_seconds": None
-                                    if store.backend == "mock"
-                                    else time.perf_counter() - started,
+    keys = list(dict.fromkeys(key for pair in pending for key in pair))
+    with contextlib.ExitStack() as stack:
+        models = {}
+        for key in keys:
+            models[key] = initialize_model(store, key, warmup=False)
+            stack.callback(models[key].close)
+        devices = [store.config["devices"][key] for key in keys]
+        memory = None
+        if store.backend != "mock":
+            name = "bidirectional" if len(pairs) > 1 else "__".join(pairs[0])
+            memory_path = store.path / "environment" / f"online-memory-{name}.json"
+            memory = {"models": keys, "after_load": cuda_memory_snapshot(devices), "warmups": []}
+            atomic_json(memory_path, memory)
+        for key, model in models.items():
+            warm_backend(model, key, store.config)
+            store.event("model_ready", model=key)
+            if memory is not None:
+                memory["warmups"].append({"model": key, "devices": cuda_memory_snapshot(devices)})
+                atomic_json(memory_path, memory)
+        for provider, receiver in pending:
+            store.event("online_direction_started", provider=provider, receiver=receiver)
+            online_pair(store, provider, receiver, models[provider], models[receiver])
+
+
+def online_pair(store, provider, receiver, source, target):
+    for item in store.items:
+        for seed in store.config["seeds"]:
+            jobs = [("solo_on", None), ("solo_off", None)] + [
+                ("handoff", n) for n in store.config["online_provider_budgets"]
+            ]
+            random.Random(case_seed(seed, item["id"], provider + receiver)).shuffle(jobs)
+            for condition, budget in jobs:
+                identity = ["online", condition, item["id"], provider, receiver, seed, budget]
+                if store.get(identity):
+                    continue
+                # Durable logging stays outside the measured request interval.
+                store.event("request_started", key=identity)
+                started = time.perf_counter()
+                common = {
+                    "item_id": item["id"],
+                    "dataset": item["dataset"],
+                    "condition": "online_" + condition,
+                    "provider": provider,
+                    "receiver": receiver,
+                    "seed": seed,
+                    "budget": budget,
+                    "timing_regime": "two_models_resident_warm",
+                    "initial_load_included": False,
+                }
+                donor = None
+                trace = None  # handoff 분기에서만 할당되므로 명시적으로 초기화
+                prompt_source = None
+                donor_finished = None
+                if condition == "handoff":
+                    prompt_source = make_prompt(
+                        source.tokenizer, MODELS[provider], store.question(item), True
+                    )
+                    donor = source.generate(
+                        prompt_source,
+                        budget,
+                        case_seed(seed, item["id"], provider),
+                        store.config["sampling"]["on"],
+                        stop_think=True,
+                    )
+                    donor_finished = time.perf_counter()
+                    trace = parse_trace(
+                        donor["ids"],
+                        source.tokenizer,
+                        MODELS[provider],
+                        prompt_source,
+                        allow_partial=True,
+                    )
+                    try:
+                        prefix = cut_trace(trace["ids"], source.tokenizer, 1.0, "token")
+                    except ValueError as error:
+                        failed_at = time.perf_counter()
+                        store.save(
+                            identity,
+                            {
+                                **common,
+                                "status": "invalid_source",
+                                "donor_generation": donor,
+                                "donor_trace_status": trace["status"],
+                                "evaluation": {
+                                    "correct": None if item["kind"] == "olympiad" else False
                                 },
-                            )
-                            continue
-                        prompt = make_prompt(
-                            target.tokenizer,
-                            MODELS[receiver],
-                            store.question(item),
-                            False,
-                            prefix["text"],
+                                "donor_prompt": prompt_source,
+                                "reason": str(error),
+                                "online_end_to_end_seconds": None
+                                if store.backend == "mock"
+                                else failed_at - started,
+                                "online_timing": None if store.backend == "mock" else {
+                                    "donor_request_seconds": donor_finished - started,
+                                    "handoff_processing_seconds": failed_at - donor_finished,
+                                    "receiver_request_seconds": None,
+                                    "solo_prompt_seconds": None,
+                                },
+                            },
                         )
-                        thinking = False
-                    else:
-                        thinking = condition == "solo_on"
-                        prefix = None
-                        prompt = make_prompt(
-                            target.tokenizer, MODELS[receiver], store.question(item), thinking
-                        )
-                    output = target.generate(
-                        prompt,
-                        store.config["provider_max_new_tokens"]
-                        if thinking
-                        else store.config["receiver_max_new_tokens"],
-                        case_seed(seed, item["id"], receiver),
-                        store.config["sampling"]["on" if thinking else "off"],
-                        **store.answer_kwargs(item, thinking),
+                        continue
+                    prompt = make_prompt(
+                        target.tokenizer,
+                        MODELS[receiver],
+                        store.question(item),
+                        False,
+                        prefix["text"],
                     )
-                    elapsed = time.perf_counter() - started
-                    scored_output = dict(output)
-                    if thinking:
-                        parsed = parse_trace(
-                            output["ids"], target.tokenizer, MODELS[receiver], prompt
-                        )
-                        scored_output["text"] = parsed["answer_text"]
-                        scored_output["answer_raw_text"] = parsed.get("answer_raw_text", "")
-                    store.save(
-                        identity,
-                        {
-                            **common,
-                            "status": "completed",
-                            "receiver_thinking": thinking,
-                            "prompt": prompt,
-                            "prefix": prefix,
-                            "donor_generation": donor,
-                            "donor_prompt": prompt_source,
-                            "donor_trace_status": trace["status"] if donor else None,
-                            "generation": output,
-                            "evaluation": evaluation(scored_output, item, not thinking, store.strict),
-                            "online_end_to_end_seconds": None
-                            if store.backend == "mock"
-                            else elapsed,
-                            "gold_surface_match": exposure_flag(
-                                prefix["text"], item["answer"], item["kind"]
-                            )
-                            if prefix
-                            else None,
-                            **({"exposure": exposure_audit(
-                                prefix["text"], item["answer"], item["kind"]
-                            )} if prefix and store.strict else {}),
-                            "human_trace_error": None,
-                            "human_answer_exposure": None,
+                    thinking = False
+                else:
+                    thinking = condition == "solo_on"
+                    prefix = None
+                    prompt = make_prompt(
+                        target.tokenizer, MODELS[receiver], store.question(item), thinking
+                    )
+                receiver_started = time.perf_counter()
+                output = target.generate(
+                    prompt,
+                    store.config["provider_max_new_tokens"]
+                    if thinking
+                    else store.config["receiver_max_new_tokens"],
+                    case_seed(seed, item["id"], receiver),
+                    store.config["sampling"]["on" if thinking else "off"],
+                    **store.answer_kwargs(item, thinking),
+                )
+                finished = time.perf_counter()
+                scored_output = dict(output)
+                if thinking:
+                    parsed = parse_trace(
+                        output["ids"], target.tokenizer, MODELS[receiver], prompt
+                    )
+                    scored_output["text"] = parsed["answer_text"]
+                    scored_output["answer_raw_text"] = parsed.get("answer_raw_text", "")
+                store.save(
+                    identity,
+                    {
+                        **common,
+                        "status": "completed",
+                        "receiver_thinking": thinking,
+                        "prompt": prompt,
+                        "prefix": prefix,
+                        "donor_generation": donor,
+                        "donor_prompt": prompt_source,
+                        "donor_trace_status": trace["status"] if donor else None,
+                        "generation": output,
+                        "evaluation": evaluation(scored_output, item, not thinking, store.strict),
+                        "online_end_to_end_seconds": None
+                        if store.backend == "mock"
+                        else finished - started,
+                        "online_timing": None if store.backend == "mock" else {
+                            "donor_request_seconds": donor_finished - started
+                            if donor_finished is not None else None,
+                            "handoff_processing_seconds": receiver_started - donor_finished
+                            if donor_finished is not None else None,
+                            "receiver_request_seconds": finished - receiver_started,
+                            "solo_prompt_seconds": receiver_started - started
+                            if donor_finished is None else None,
                         },
-                    )
-    finally:
-        if target is not None:
-            target.close()
-        source.close()
+                        "gold_surface_match": exposure_flag(
+                            prefix["text"], item["answer"], item["kind"]
+                        )
+                        if prefix
+                        else None,
+                        **({"exposure": exposure_audit(
+                            prefix["text"], item["answer"], item["kind"]
+                        )} if prefix and store.strict else {}),
+                        "human_trace_error": None,
+                        "human_answer_exposure": None,
+                    },
+                )
 
 
-def run(config_path, data_path, output, backend, stage, model=None, provider=None, receiver=None):
+def run(config_path, data_path, output, backend, stage, model=None, provider=None, receiver=None,
+        *, both_directions=False):
     config = validate_config(read_json(config_path))
     if backend not in ("mock", "transformers") or stage not in ("all", "solo", "handoff", "online"):
         raise ValueError("지원하지 않는 backend 또는 stage")
+    pairs = ()
     if stage == "online":
-        if model or not provider or not receiver or provider == receiver:
+        if both_directions:
+            if model or provider or receiver or len(config["models"]) != 2:
+                raise ValueError("--both-directions에는 설정에 두 모델만 필요합니다")
+            first, second = config["models"]
+            pairs = ((first, second), (second, first))
+        elif model or not provider or not receiver or provider == receiver:
             raise ValueError("온라인에는 서로 다른 --provider/--receiver만 지정하세요")
+        else:
+            pairs = ((provider, receiver),)
         if not config["online_provider_budgets"]:
             raise ValueError("온라인 전달 예산이 비었습니다")
-    elif provider or receiver or (stage == "all" and model):
+    elif provider or receiver or both_directions or (stage == "all" and model):
         raise ValueError("--provider/--receiver는 online 전용, --model은 solo/handoff 전용입니다")
     items = load_items(data_path)
     if config.get("answer_policy") == "finite":
@@ -692,9 +747,7 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
         store = Store(output, config, items, backend, metadata)
         store.event("stage_started", stage=stage, model=model, provider=provider, receiver=receiver)
         try:
-            store.register_plan(
-                provider if stage == "online" else None, receiver if stage == "online" else None
-            )
+            store.register_plan(pairs)
             if stage in ("solo", "all"):
                 offline_solos(store, [model] if model else None)
             if store.strict and stage in ("solo", "handoff", "all"):
@@ -706,7 +759,7 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
             if stage in ("handoff", "all"):
                 offline_handoffs(store, [model] if model else None)
             if stage == "online":
-                online_pair(store, provider, receiver)
+                _run_online_pairs(store, pairs)
             from .audit import audit_run
 
             audit = audit_run(output, require_complete=False)

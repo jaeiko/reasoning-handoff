@@ -40,6 +40,36 @@ def test_audit_and_durable_events_cover_offline_online_and_resume(saved_run):
     assert all(e["timestamp_utc"] and e["fingerprint"] and e["pid"] for e in events)
 
 
+def test_bidirectional_online_plans_every_case_before_loading_and_counts_completed_on(
+    tmp_path, monkeypatch,
+):
+    from handoff.backend import create_backend
+
+    loads = []
+
+    def check_plan_at_load(name, spec, device, dtype):
+        plan = json.loads((tmp_path / "plan.json").read_text())["cases"]
+        assert len(plan) == 20
+        loads.append(spec.key)
+        return create_backend(name, spec, device, dtype)
+
+    monkeypatch.setattr("handoff.runner.create_backend", check_plan_at_load)
+    config = ROOT / "configs/pilot_qwen3_4b_8b_v2.json"
+    for _ in range(2):
+        main([
+            "run", "--config", str(config), "--data", str(DATA), "--output", str(tmp_path),
+            "--backend", "mock", "--stage", "online", "--both-directions",
+        ])
+    assert loads == ["qwen3_4b", "qwen3_8b"]
+    audit = audit_run(tmp_path)
+    assert audit["ok"] and audit["expected_records"] == audit["actual_records"] == 20
+    summarize(tmp_path, allow_synthetic=True)
+    groups = json.loads((tmp_path / "summary.json").read_text())["groups"]
+    on = [g for g in groups if g["condition"] == "online_solo_on"]
+    assert len(on) == 2
+    assert all(g["trace_complete_count"] == 2 and g["mean_seconds"] is None for g in on)
+
+
 @pytest.mark.parametrize(
     "mutation,expected_code",
     [

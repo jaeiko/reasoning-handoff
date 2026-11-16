@@ -1,11 +1,13 @@
 """가중치 적재 전 서버·공식 템플릿 점검. GPU 생성 성공을 보장하지 않는다."""
 
+from contextlib import ExitStack
 import importlib.metadata
 import os
 import shutil
 
+from .backend import create_backend, cuda_memory_snapshot
 from .core import MODELS, make_prompt, parse_trace, read_json
-from .runner import runtime_info, validate_config
+from .runner import runtime_info, validate_config, warm_backend
 
 
 DEPENDENCY_PROFILES = {"gpu": "13.0", "gpu-cu128": "12.8"}
@@ -58,18 +60,22 @@ def check_template(spec, tokenizer):
     }
 
 
-def preflight(config_path, provider=None, receiver=None, dependency_profile="gpu"):
+def preflight(config_path, provider=None, receiver=None, dependency_profile="gpu",
+              *, verify_residency=False):
     if dependency_profile not in DEPENDENCY_PROFILES:
         raise ValueError(f"지원하지 않는 의존성 프로필: {dependency_profile}")
     config = validate_config(read_json(config_path))
     if bool(provider) != bool(receiver) or (provider and provider == receiver):
         raise ValueError("온라인 점검에는 서로 다른 provider/receiver 쌍이 필요합니다")
+    if verify_residency and not provider:
+        raise ValueError("--verify-residency에는 온라인 모델 쌍을 지정하세요")
     selected = [provider, receiver] if provider else config["models"]
     if any(k not in config["models"] for k in selected):
         raise ValueError("설정에 없는 모델")
     result = {
         "ready": False,
-        "scope": "preflight_no_weights_no_generation",
+        "scope": "preflight_residency_and_short_warmup" if verify_residency
+        else "preflight_no_weights_no_generation",
         "dependency_profile": dependency_profile,
         "expected_torch_cuda": DEPENDENCY_PROFILES[dependency_profile],
         "mode": "online_two_models_resident" if provider else "offline_one_model_at_a_time",
@@ -160,7 +166,26 @@ def preflight(config_path, provider=None, receiver=None, dependency_profile="gpu
         except Exception as error:
             errors.append(f"{key}: {type(error).__name__}: {error}")
     result["warnings"].append(
-        "가중치 추정치는 KV 캐시·활성값·워크스페이스를 제외합니다. 실제 적재/생성/시간 검증은 GPU 파일럿에서 수행하세요"
+        "가중치 추정치는 KV 캐시·활성값·워크스페이스를 제외합니다. 짧은 워밍업과 긴 요청의 메모리 요구량은 다릅니다"
     )
+    if verify_residency and not errors:
+        devices = [config["devices"][key] for key in selected]
+        probe = result["residency"] = {"models": [], "warmups": []}
+        try:
+            with ExitStack() as stack:
+                models = {}
+                for key in selected:
+                    model = create_backend(
+                        "transformers", MODELS[key], config["devices"][key], config["dtype"]
+                    )
+                    stack.callback(model.close)
+                    models[key] = model
+                    probe["models"].append(model.metadata)
+                probe["after_load"] = cuda_memory_snapshot(devices)
+                for key, model in models.items():
+                    warm_backend(model, key, config)
+                    probe["warmups"].append({"model": key, "devices": cuda_memory_snapshot(devices)})
+        except (RuntimeError, OSError, ValueError) as error:
+            errors.append(f"두 모델 상주 점검 실패: {type(error).__name__}: {error}")
     result["ready"] = not errors
     return result

@@ -20,6 +20,10 @@ def test_failed_smoke_preserves_exit_status_archives_evidence_and_never_overwrit
     env = dict(os.environ, PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
     result = subprocess.run(command, env=env, capture_output=True, text=True)
     assert result.returncode == 2
+    status = json.loads(Path(str(output) + ".launch.json").read_text())
+    assert status["phase"] == "finished" and status["exit_code"] == 2
+    assert status["archive_published"] is True
+    assert not Path(str(output) + ".zip.part").exists()
     archive = Path(str(output) + ".zip")
     with zipfile.ZipFile(archive) as z:
         assert z.testzip() is None
@@ -33,7 +37,7 @@ def test_failed_smoke_preserves_exit_status_archives_evidence_and_never_overwrit
     assert hashlib.sha256(archive.read_bytes()).digest() == before
 
 
-@pytest.mark.parametrize("stage", ["solo", "all"])
+@pytest.mark.parametrize("stage", ["solo", "all", "online"])
 @pytest.mark.parametrize("item_count", [None, 10])
 def test_backendai_helper_routes_stage_and_preserves_the_controlled_config(tmp_path, stage, item_count):
     # Only shell routing is mocked; model correctness is tested separately.
@@ -41,7 +45,7 @@ def test_backendai_helper_routes_stage_and_preserves_the_controlled_config(tmp_p
     binaries.mkdir()
     python = binaries / "python"
     python.write_text(
-        '#!/bin/sh\nif [ "$2" = "zipfile" ]; then exec '
+        '#!/bin/sh\nif [ "$2" = "zipfile" ] || [ "$2" = "handoff.progress" ]; then exec '
         + shlex.quote(sys.executable) + ' "$@"; fi\n'
         + 'if [ "$1" = "-" ]; then printf "13.0\\n"; exit 0; fi\n'
         + 'printf "%s\\n" "$*" >> "$TEST_CALLS"\n'
@@ -64,6 +68,13 @@ def test_backendai_helper_routes_stage_and_preserves_the_controlled_config(tmp_p
     commands = [shlex.split(line) for line in calls.read_text().splitlines()]
     invocation = next(c for c in commands if c[:3] == ["-m", "handoff.cli", "run"])
     assert invocation[invocation.index("--stage") + 1] == stage
+    assert ("--both-directions" in invocation) == (stage == "online")
+    has_command = {c[2] for c in commands if c[:2] == ["-m", "handoff.cli"]}
+    assert ("check-solo" in has_command) == (stage != "online")
+    assert ("audit" in has_command) == (stage != "solo")
+    status = json.loads(Path(str(output) + ".launch.json").read_text())
+    assert status["exit_code"] == 0 and status["archive_published"] is True
+    assert not Path(str(output) + ".zip.part").exists()
     if item_count is not None:
         prepare = next(c for c in commands if c[:3] == ["-m", "handoff.cli", "prepare"])
         assert prepare[prepare.index("--limit") + 1] == str(item_count)

@@ -264,3 +264,19 @@ class TransformersBackend:
 
 def create_backend(name, spec, device, dtype):
     return (MockBackend if name == "mock" else TransformersBackend)(spec, device, dtype)
+
+
+def cuda_memory_snapshot(devices):
+    import torch
+
+    result = []
+    for device in sorted(set(devices)):
+        torch.cuda.synchronize(device)
+        free, total = torch.cuda.mem_get_info(device)
+        result.append({
+            "device": device, "free_bytes": free, "total_bytes": total,
+            "allocated_bytes": torch.cuda.memory_allocated(device),
+            "reserved_bytes": torch.cuda.memory_reserved(device),
+            "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+        })
+    return result

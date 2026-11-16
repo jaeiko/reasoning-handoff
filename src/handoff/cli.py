@@ -20,6 +20,7 @@ def main(argv=None):
     check.add_argument("--config", required=True)
     check.add_argument("--provider", choices=MODELS)
     check.add_argument("--receiver", choices=MODELS)
+    check.add_argument("--verify-residency", action="store_true", help="두 모델 적재·짧은 워밍업")
     check.add_argument("--output", default="runs/environment/preflight.json")
     check.add_argument("--dependency-profile", choices=DEPENDENCY_PROFILES, default="gpu",
                        help="gpu: CUDA 13 (torch 2.14.1), gpu-cu128: CUDA 12.8 (torch 2.11.0); "
@@ -39,6 +40,8 @@ def main(argv=None):
     execution.add_argument("--model", choices=MODELS)
     execution.add_argument("--provider", choices=MODELS)
     execution.add_argument("--receiver", choices=MODELS)
+    execution.add_argument("--both-directions", action="store_true",
+                           help="설정의 두 모델을 함께 적재하고 양방향을 같은 프로세스에서 실행")
     report = sub.add_parser("summarize", help="문제 단위 대응 비교")
     report.add_argument("directory")
     report.add_argument("--allow-synthetic", action="store_true")
@@ -56,7 +59,8 @@ def main(argv=None):
     if args.command == "doctor":
         result = doctor()
     elif args.command == "preflight":
-        result = preflight(args.config, args.provider, args.receiver, args.dependency_profile)
+        result = preflight(args.config, args.provider, args.receiver, args.dependency_profile,
+                           verify_residency=args.verify_residency)
         atomic_json(args.output, result)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if not result["ready"]:
@@ -78,6 +82,7 @@ def main(argv=None):
             args.model,
             args.provider,
             args.receiver,
+            both_directions=args.both_directions,
         )
     elif args.command == "summarize":
         result = summarize(args.directory, args.allow_synthetic)

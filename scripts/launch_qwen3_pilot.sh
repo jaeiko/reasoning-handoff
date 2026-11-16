@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Source this file from git show after fetching; the current checkout stays intact.
 set -euo pipefail
-if (( $# > 3 )); then
-  printf 'Usage: bash launch_qwen3_pilot.sh [old-experiment-PID] [revision] [pilot-items=2]\n' >&2
+if (( $# > 4 )); then
+  printf 'Usage: bash launch_qwen3_pilot.sh [old-experiment-PID] [revision] [pilot-items=2] [all|online]\n' >&2
+  exit 2
+fi
+task_stage="${4:-all}"
+if [[ "$task_stage" != all && "$task_stage" != online ]]; then
+  printf 'Stage must be all or online: %s\n' "$task_stage" >&2
   exit 2
 fi
 task_items="${3:-2}"
@@ -80,7 +85,9 @@ export PYTHONUNBUFFERED=1
 export PYTHONPATH="$task_checkout/src${PYTHONPATH:+:$PYTHONPATH}"
 task_label=mmlupro_qwen3_4b_8b_v2
 task_data=-
-if [[ "$task_items" == 2 ]]; then
+if [[ "$task_stage" == online ]]; then
+  task_label+="_online_pilot${task_items}"
+elif [[ "$task_items" == 2 ]]; then
   if [[ -f "$task_repo/data/mmlupro_a5000_smoke2.jsonl" ]]; then
     task_data="$task_repo/data/mmlupro_a5000_smoke2.jsonl"
   fi
@@ -89,13 +96,18 @@ else
 fi
 task_output="$task_repo/runs/${task_label}_$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$task_repo/runs"
-if [[ -e "$task_output" || -e "$task_output.launch.log" || -e "$task_output.zip" ]]; then
+if [[ -e "$task_output" || -e "$task_output.launch.log" || -e "$task_output.zip" ||
+      -e "$task_output.launch.json" ]]; then
   printf 'Output already exists: %s\n' "$task_output" >&2
   exit 2
 fi
 HANDOFF_WAIT_PID="$task_wait" nohup bash "$task_checkout/scripts/run_backendai_smoke_v2.sh" \
-  "$task_output" "$task_data" all "$task_items" >"$task_output.launch.log" 2>&1 < /dev/null &
+  "$task_output" "$task_data" "$task_stage" "$task_items" >"$task_output.launch.log" 2>&1 < /dev/null &
 printf 'PID: %s\nCommit: %s\nCode: %s\nResults: %s\nWait for PID: %s\n' \
   "$!" "$task_commit" "$task_checkout" "$task_output" "${task_wait:-none}"
-printf 'Models: Qwen3-4B <-> Qwen3-8B; MMLU-Pro pilot; solo + gated handoff/SELF.\n'
+printf 'Models: Qwen3-4B <-> Qwen3-8B; MMLU-Pro pilot; stage: %s.\n' "$task_stage"
 printf 'Items: %s (fixed validation split and selection seed 20261022).\n' "$task_items"
+if [[ -f "$task_checkout/src/handoff/progress.py" ]]; then
+  printf 'Watch: PYTHONPATH=%q %q -m handoff.progress watch %q\n' \
+    "$task_checkout/src" "$task_venv/bin/python" "$task_output"
+fi
