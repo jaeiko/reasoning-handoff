@@ -210,6 +210,13 @@ def test_on_repetition_uses_full_generation_without_changing_answer_scoring(
     assert all(r["evaluation"]["repetition_detected"] for r in on)
     assert all(r["evaluation"]["answer_format_valid"] == closed for r in on)
     assert all(r["evaluation"]["correct"] == (closed and r["item_id"] == "synthetic/1") for r in on)
+    summarize(tmp_path, True)
+    groups = json.loads((tmp_path / "summary.json").read_text())["groups"]
+    on_groups = [g for g in groups if g["condition"] == on[0]["condition"]]
+    # Online ON outputs have no saved `trace` object: count closure from their raw
+    # generation, while preserving zero for truly unclosed reasoning.
+    assert sum(g["trace_complete_count"] for g in on_groups) == (len(on) if closed else 0)
+    assert sum(g["trace_completion_n"] for g in on_groups) == len(on)
 
 
 @pytest.mark.parametrize("online", [False, True])

@@ -7,8 +7,8 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
-from .audit import audit_run
-from .core import atomic_json, digest, read_json
+from .audit import audit_run, trace_from_raw
+from .core import ModelSpec, atomic_json, digest, read_json
 from .plan import planned_cases
 
 
@@ -175,6 +175,21 @@ def summarize(directory, allow_synthetic=False):
         n_exposed = len(exposed_item_ids)
         filtered_records = [r for r in records if r["item_id"] not in exposed_item_ids]
         ungraded_filtered = sum(r["evaluation"]["correct"] is None for r in filtered_records)
+        # Online solo ON saves its raw generation but not an offline `trace`
+        # object. Parse both ON regimes so missing metadata cannot masquerade as
+        # unfinished thinking. Donor budget-limited prefixes are a separate scope.
+        thinking_records = [
+            r for r in records
+            if r["condition"] in ("solo_on", "online_solo_on")
+            and r["status"] == "completed" and r.get("generation")
+        ]
+        complete_traces = sum(
+            trace_from_raw(
+                r["generation"]["raw_text"], r["prompt"],
+                ModelSpec(**manifest["models"][r["receiver"]]),
+            )[1] is not None
+            for r in thinking_records
+        )
         # Primary accuracy retains invalid_source failures and all selected items.
         accuracy_unfiltered = (
             None
@@ -253,9 +268,8 @@ def summarize(directory, allow_synthetic=False):
             "generation_length_limit_count": sum(
                 r.get("generation", {}).get("finish_reason") == "length" for r in records
             ),
-            "trace_complete_count": sum(
-                r.get("trace", {}).get("status") == "complete" for r in records if r.get("trace")
-            ),
+            "trace_complete_count": complete_traces,
+            "trace_completion_n": len(thinking_records),
             # 1,000 토큰 초과 (완료 기록만 집계)
             "over_1000_tokens_count": sum(
                 r["evaluation"].get("over_1000_tokens", False)
