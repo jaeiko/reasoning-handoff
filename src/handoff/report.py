@@ -15,6 +15,15 @@ def paired_bootstrap(differences, repetitions=5000, seed=1729):
     """이미 문제별로 seed 평균을 낸 차이를 재표집한다."""
     if not differences:
         return None
+    # 질문이 1개이면 재표집 CI는 무의미하다. mean·n_questions는 반환한다.
+    if len(differences) < 2:
+        return {
+            "mean": statistics.mean(differences),
+            "ci95": None,
+            "n_questions": len(differences),
+            "resampling_unit": "question",
+            "repetitions": repetitions,
+        }
     rng = random.Random(seed)
     values = sorted(
         statistics.mean(rng.choices(differences, k=len(differences))) for _ in range(repetitions)
@@ -197,10 +206,13 @@ def summarize(directory, allow_synthetic=False):
             "accuracy": accuracy_unfiltered,
             "accuracy_unfiltered": accuracy_unfiltered,
             "accuracy_excluding_gold_surface_match": accuracy_filtered,
+            # 완료 기록만 집계. invalid_source 기록은 생성이 없으므로 율 계산에서 제외한다.
             "strict_answer_only_rate": statistics.mean(
-                r["evaluation"].get("strict_answer_only", False) for r in records
+                r["evaluation"].get("strict_answer_only", False)
+                for r in records
+                if r["status"] == "completed"
             )
-            if records
+            if any(r["status"] == "completed" for r in records)
             else None,
             "reasoning_marker_generated_count": sum(
                 r["evaluation"].get("reasoning_marker_generated", False) for r in records

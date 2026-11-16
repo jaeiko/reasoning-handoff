@@ -70,7 +70,7 @@ def test_partial_control_token_is_invalid():
         "<think>\n",
         allow_partial=True,
     )
-    assert parsed["status"] == "invalid_trace" and parsed["ids"] == []
+    assert parsed["status"] == "partial_invalid" and parsed["ids"] == []
 
 
 @pytest.mark.parametrize(

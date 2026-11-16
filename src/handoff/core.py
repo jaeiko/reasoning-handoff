@@ -202,7 +202,9 @@ def parse_trace(ids, tokenizer, spec, prompt, allow_partial=False):
         if allow_partial and (
             not partial_text.strip() or any(x in partial_text for x in CONTROL_MARKERS)
         ):
-            return {"status": "invalid_trace", "ids": [], "text": partial_text, "answer_text": ""}
+            # 미완결 partial 중 비어 있거나 제어 토큰이 있는 경우는 완결 후 발견되는
+            # invalid_trace와 명확히 구분한다. runner/audit에서 원인 추적에 활용.
+            return {"status": "partial_invalid", "ids": [], "text": partial_text, "answer_text": ""}
         return {
             "status": "partial" if allow_partial else "unclosed",
             "ids": trace_ids,
@@ -309,7 +311,7 @@ def detect_repetition(text, min_span=20, min_count=3):
         if span_len * min_count > n:
             continue
         step = max(1, span_len // 2)
-        for i in range(0, n - span_len, step):
+        for i in range(0, n - span_len + 1, step):
             cand = text[i : i + span_len]
             count, pos = 0, 0
             while True:

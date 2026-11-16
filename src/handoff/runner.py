@@ -102,7 +102,7 @@ def validate_config(config):
         params = config["sampling"][mode]
         if set(params) != {"temperature", "top_p", "top_k", "presence_penalty"}:
             raise ValueError("sampling 키 불일치")
-        if any(not isinstance(v, (int, float)) or not math.isfinite(v) for v in params.values()):
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in params.values()):
             raise ValueError("sampling 값은 유한한 숫자여야 합니다")
         if (
             params["temperature"] <= 0
@@ -153,7 +153,7 @@ def runtime_info():
 
 
 def code_hash():
-    return digest({p.name: p.read_text() for p in sorted(Path(__file__).parent.glob("*.py"))})
+    return digest({p.name: p.read_text(encoding="utf-8") for p in sorted(Path(__file__).parent.glob("*.py"))})
 
 
 def case_seed(seed, item_id, model):
@@ -295,7 +295,7 @@ def evaluation(output, item, thinking_off=True):
     ):
         audit["reasoning_marker_generated"] = True
         audit["strict_answer_only"] = False
-    output_tokens = output.get("output_tokens") or 0
+    output_tokens = output.get("output_tokens", 0)
     finish_reason = output.get("finish_reason")
     return {
         **audit,
@@ -401,7 +401,8 @@ def offline_handoffs(store, selected=None):
                 for seed in store.config["seeds"]:
                     if store.get(solo_key(item, provider, seed, True)) is None:
                         raise ValueError(
-                            f"제공 trace가 없습니다. 먼저 모든 모델의 solo 단계를 실행하세요: {provider}, {item['id']}"
+                            f"제공 trace 누락: solo 단계를 먼저 모든 모델에 대해 완료하세요 "
+                            f"(provider={provider!r}, item={item['id']!r}, seed={seed})"
                         )
         model = initialize_model(store, receiver)
         try:
@@ -414,7 +415,8 @@ def offline_handoffs(store, selected=None):
                         source = store.get(solo_key(item, provider, seed, True))
                         if source is None:
                             raise ValueError(
-                                f"제공 trace가 없습니다. 먼저 solo 단계를 실행하세요: {provider}, {item['id']}"
+                                f"제공 trace 누락: solo 단계를 먼저 모든 모델에 대해 완료하세요 "
+                                f"(provider={provider!r}, item={item['id']!r}, seed={seed})"
                             )
                         for ratio in ratios:
                             condition = "self" if provider == receiver else "handoff"
@@ -530,6 +532,7 @@ def online_pair(store, provider, receiver):
                         "initial_load_included": False,
                     }
                     donor = None
+                    trace = None  # handoff 분기에서만 할당되므로 명시적으로 초기화
                     prompt_source = None
                     if condition == "handoff":
                         prompt_source = make_prompt(
