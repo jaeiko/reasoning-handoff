@@ -9,14 +9,31 @@ task_repo="$(git rev-parse --show-toplevel)"
 task_revision="${2:-origin/main}"
 task_commit="$(git -C "$task_repo" rev-parse --verify --end-of-options "$task_revision^{commit}")"
 task_checkout="$(dirname "$task_repo")/reasoning-handoff-qwen3-${task_commit:0:12}"
-task_venv="$task_repo/.venv-cu128"
 task_wait="${1:-}"
 if [[ -n "$task_wait" && ! "$task_wait" =~ ^[1-9][0-9]*$ ]]; then
   printf 'The wait PID must be a positive integer.\n' >&2
   exit 2
 fi
-if [[ ! -x "$task_venv/bin/python" ]]; then
-  printf 'CUDA 12.8 virtual environment is missing: %s\n' "$task_venv" >&2
+# Virtual environment: HANDOFF_VENV, else the one matching the driver's CUDA, else .venv / .venv-cu128.
+# run_backendai_smoke_v2.sh re-checks that the venv's torch build fits this driver.
+if [[ -n "${HANDOFF_VENV:-}" ]]; then
+  task_venv_candidates=("$HANDOFF_VENV")
+else
+  task_venv_candidates=()
+  task_detect="$task_repo/scripts/detect_gpu_profile.sh"
+  if [[ -f "$task_detect" ]] && task_hw_profile="$(bash "$task_detect" --hardware 2>/dev/null)"; then
+    task_hw_url="$(bash "$task_detect" --index-url "$task_hw_profile")"
+    task_venv_candidates+=("$task_repo/.venv-${task_hw_url##*/}")
+  fi
+  task_venv_candidates+=("$task_repo/.venv" "$task_repo/.venv-cu128")
+fi
+task_venv=""
+for candidate in "${task_venv_candidates[@]}"; do
+  if [[ -x "$candidate/bin/python" ]]; then task_venv="$candidate"; break; fi
+done
+if [[ -z "$task_venv" ]]; then
+  printf 'No CUDA virtual environment found (tried: %s). Set HANDOFF_VENV.\n' \
+    "${task_venv_candidates[*]}" >&2
   exit 2
 fi
 mkdir -p "$task_repo/runs"

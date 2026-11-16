@@ -48,7 +48,7 @@ def test_backendai_helper_routes_stage_and_preserves_the_controlled_config(tmp_p
     output = tmp_path / "routed"
     calls = tmp_path / "calls.log"
     env = dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ["PATH"],
-               TEST_CALLS=str(calls))
+               TEST_CALLS=str(calls), HANDOFF_DEP_PROFILE="gpu")
     subprocess.run([
         "bash", str(ROOT / "scripts/run_backendai_smoke_v2.sh"), str(output),
         str(ROOT / "tests/fixtures/synthetic.jsonl"), stage,

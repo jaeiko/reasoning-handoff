@@ -1,20 +1,101 @@
 #!/usr/bin/env bash
-# CUDA 빌드 버전을 감지해 의존성 프로필 이름을 출력한다.
-# 성공 시 종료 코드 0, torch 미설치/미지원 버전은 종료 코드 1.
+# GPU/CUDA 환경에 맞는 의존성 프로필 이름을 stdout으로 출력한다.
+#
+#   detect_gpu_profile.sh              설치된 torch의 CUDA 빌드로 프로필을 정하고,
+#                                      드라이버가 그 빌드를 실행할 수 있는지 확인한다.
+#   detect_gpu_profile.sh --hardware   torch와 무관하게 드라이버가 지원하는 최대 CUDA
+#                                      버전(nvidia-smi 헤더)으로 설치할 프로필을 고른다.
+#   detect_gpu_profile.sh --index-url PROFILE
+#                                      프로필에 맞는 PyTorch wheel 인덱스 URL을 출력한다.
+#
+# HANDOFF_DEP_PROFILE을 지정하면 감지를 건너뛰고 그 값을 쓴다(검증만 수행).
+# 실패하면 종료 코드 1.
 set -euo pipefail
 
-cuda_ver=$(python - <<'PY'
+# 프로필 ↔ torch CUDA 빌드 ↔ wheel 태그. src/handoff/preflight.py의 DEPENDENCY_PROFILES와 일치해야 한다.
+profile_cuda() {
+  case "$1" in
+    gpu) echo "13.0" ;;
+    gpu-cu128) echo "12.8" ;;
+    *) return 1 ;;
+  esac
+}
+profile_tag() {
+  case "$1" in
+    gpu) echo "cu130" ;;
+    gpu-cu128) echo "cu128" ;;
+    *) return 1 ;;
+  esac
+}
+
+die() { printf '오류: %s\n' "$*" >&2; exit 1; }
+
+# "13.0" → 1300
+version_num() {
+  local major="${1%%.*}" minor="${1#*.}"
+  minor="${minor%%.*}"
+  echo $(( 10#$major * 100 + 10#${minor:-0} ))
+}
+
+# 드라이버가 지원하는 최대 CUDA 버전. nvidia-smi가 없거나 파싱에 실패하면 빈 문자열.
+driver_cuda() {
+  command -v nvidia-smi &>/dev/null || return 0
+  nvidia-smi 2>/dev/null | grep -oE 'CUDA Version: *[0-9]+\.[0-9]+' \
+    | grep -oE '[0-9]+\.[0-9]+' | head -1 || true
+}
+
+mode="${1:-torch}"
+case "$mode" in
+  --index-url)
+    [[ $# -eq 2 ]] || die '사용법: detect_gpu_profile.sh --index-url PROFILE'
+    tag="$(profile_tag "$2")" || die "지원하지 않는 의존성 프로필: $2"
+    echo "https://download.pytorch.org/whl/${tag}"
+    exit 0
+    ;;
+  --hardware|torch) ;;
+  *) die "알 수 없는 옵션: $mode" ;;
+esac
+
+if [[ -n "${HANDOFF_DEP_PROFILE:-}" ]]; then
+  profile_cuda "$HANDOFF_DEP_PROFILE" >/dev/null \
+    || die "HANDOFF_DEP_PROFILE 값이 올바르지 않습니다: $HANDOFF_DEP_PROFILE"
+  printf '참고: HANDOFF_DEP_PROFILE=%s 를 사용합니다(자동 감지 생략).\n' "$HANDOFF_DEP_PROFILE" >&2
+  echo "$HANDOFF_DEP_PROFILE"
+  exit 0
+fi
+
+driver="$(driver_cuda)"
+
+if [[ "$mode" == --hardware ]]; then
+  [[ -n "$driver" ]] || die 'nvidia-smi로 드라이버 CUDA 버전을 읽지 못했습니다. HANDOFF_DEP_PROFILE로 직접 지정하세요.'
+  d="$(version_num "$driver")"
+  if (( d >= 1300 )); then echo "gpu"
+  elif (( d >= 1208 )); then echo "gpu-cu128"
+  else die "드라이버 CUDA ${driver}는 지원 범위(12.8 이상) 밖입니다. 드라이버를 업데이트하세요."
+  fi
+  exit 0
+fi
+
+cuda_ver="$(python - <<'PY'
 try:
     import torch
     print(torch.version.cuda or "")
 except ImportError:
     pass
 PY
-)
+)"
 
 case "$cuda_ver" in
-  13.*)   echo "gpu" ;;
-  12.8*)  echo "gpu-cu128" ;;
-  "")     printf '오류: torch가 설치되지 않았거나 CUDA 빌드가 아닙니다.\n' >&2; exit 1 ;;
-  *)      printf '오류: 지원하지 않는 CUDA 버전입니다: %s\n' "$cuda_ver" >&2; exit 1 ;;
+  13.*) profile="gpu" ;;
+  12.8*) profile="gpu-cu128" ;;
+  "") die 'torch가 설치되지 않았거나 CUDA 빌드가 아닙니다. bash scripts/server_setup.sh 로 설치하세요.' ;;
+  *) die "지원하지 않는 torch CUDA 빌드입니다: $cuda_ver" ;;
 esac
+
+if [[ -z "$driver" ]]; then
+  printf '경고: nvidia-smi가 없어 드라이버 호환성을 확인하지 못했습니다.\n' >&2
+elif (( $(version_num "$cuda_ver") > $(version_num "$driver") )); then
+  die "torch CUDA 빌드 ${cuda_ver}가 드라이버 지원 버전 ${driver}보다 높습니다. bash scripts/server_setup.sh 로 맞는 torch를 다시 설치하세요."
+fi
+
+echo "$profile"

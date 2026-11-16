@@ -7,6 +7,11 @@ import os
 from pathlib import Path
 import select
 import sys
+import time
+
+
+def _start_time(process):
+    return (process / "stat").read_text().rsplit(")", 1)[1].split()[19]
 
 
 def wait_for_run(pid):
@@ -27,22 +32,39 @@ def wait_for_run(pid):
             or ("handoff.cli" in command and " run " in " " + command + " ")
         ):
             raise ValueError("해당 PID는 handoff 실험 프로세스가 아닙니다")
-        descriptor = os.pidfd_open(pid)
+        # pidfd_open is missing on some Python builds; fall back to polling /proc.
+        descriptor = os.pidfd_open(pid) if hasattr(os, "pidfd_open") else None
     except (FileNotFoundError, ProcessLookupError):
         print(f"이전 PID {pid}는 이미 종료됐습니다.", flush=True)
         return
     try:
         try:
-            after = (process / "stat").read_text().rsplit(")", 1)[1].split()[19]
+            after = _start_time(process)
         except FileNotFoundError:
             return
         if before != after:
             raise ValueError("대상 PID가 재사용됐습니다. 새 GPU 실행을 시작하지 않습니다")
         print(f"이전 실험 PID {pid} 종료 대기: {command}", flush=True)
-        while not select.select([descriptor], [], [], 30)[0]:
-            print(f"PID {pid} 실행 중 — 새 GPU 작업은 대기 중입니다.", flush=True)
+        if descriptor is not None:
+            while not select.select([descriptor], [], [], 30)[0]:
+                print(f"PID {pid} 실행 중 — 새 GPU 작업은 대기 중입니다.", flush=True)
+        else:
+            last_notice = time.monotonic()
+            while True:
+                try:
+                    fields = (process / "stat").read_text().rsplit(")", 1)[1].split()
+                except FileNotFoundError:
+                    break
+                # A zombie has exited; a different start time means the PID was reused.
+                if fields[0] == "Z" or fields[19] != before:
+                    break
+                if time.monotonic() - last_notice >= 30:
+                    print(f"PID {pid} 실행 중 — 새 GPU 작업은 대기 중입니다.", flush=True)
+                    last_notice = time.monotonic()
+                time.sleep(0.05)
     finally:
-        os.close(descriptor)
+        if descriptor is not None:
+            os.close(descriptor)
     print(f"이전 실험 PID {pid} 종료 확인. 새 실험을 시작합니다.", flush=True)
 
 

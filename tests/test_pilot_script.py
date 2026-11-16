@@ -14,6 +14,8 @@ def test_pilot_helper_passes_selected_dataset_and_preserves_default_paths(tmp_pa
     project = tmp_path / "project"
     (project / "scripts").mkdir(parents=True)
     shutil.copyfile(ROOT / "scripts/run_pilot.sh", project / "scripts/run_pilot.sh")
+    shutil.copyfile(ROOT / "scripts/detect_gpu_profile.sh",
+                    project / "scripts/detect_gpu_profile.sh")
     binaries = tmp_path / "bin"
     binaries.mkdir()
     python = binaries / "python"
@@ -26,6 +28,7 @@ def test_pilot_helper_passes_selected_dataset_and_preserves_default_paths(tmp_pa
         PATH=str(binaries) + os.pathsep + os.environ["PATH"],
         CONDA_DEFAULT_ENV="urp",
         TEST_CALLS=str(calls),
+        HANDOFF_DEP_PROFILE="gpu",
     )
     command = ["bash", str(project / "scripts/run_pilot.sh"), "smoke", "config.json", "pilot"]
     if dataset is not None:

@@ -25,48 +25,36 @@ else
 fi
 
 # CUDA 빌드 버전 감지 → 의존성 프로필 선택
-printf '\n=== CUDA 빌드 감지 ===\n'
+printf '\n=== CUDA 프로필 선택 ===\n'
 
-# torch가 아직 없을 수 있으므로 nvcc/nvidia-smi로 먼저 CUDA 버전 파악
-raw_cuda=""
-if command -v nvidia-smi &>/dev/null; then
-  raw_cuda=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 || true)
-fi
+# 이미 설치된 torch가 아니라 드라이버가 지원하는 CUDA 버전(nvidia-smi)으로 프로필을 고른다.
+# 감지 실패 시 중단한다. 수동 지정: HANDOFF_DEP_PROFILE=gpu|gpu-cu128
+dep_profile="$(bash scripts/detect_gpu_profile.sh --hardware)"
+index_url="$(bash scripts/detect_gpu_profile.sh --index-url "$dep_profile")"
+torch_pin="$(python -c '
+import sys, tomllib
+extras = tomllib.load(open("pyproject.toml", "rb"))["project"]["optional-dependencies"]
+pins = [r.replace(" ", "") for r in extras[sys.argv[1]] if r.replace(" ", "").startswith("torch==")]
+if len(pins) != 1:
+    raise SystemExit("pyproject.toml의 " + sys.argv[1] + " 프로필에 torch== 고정이 정확히 하나 있어야 합니다")
+print(pins[0])
+' "$dep_profile")"
+printf '선택된 프로필: %s (%s, %s)\n' "$dep_profile" "$torch_pin" "$index_url"
 
-# torch가 이미 설치돼 있으면 torch.version.cuda로 확정
-if python -c "import torch" 2>/dev/null; then
-  cuda_ver=$(python -c "import torch; print(torch.version.cuda or '')")
-else
-  # torch 미설치 → nvcc로 버전 추정
-  if command -v nvcc &>/dev/null; then
-    cuda_ver=$(nvcc --version | grep -oP 'release \K[0-9]+\.[0-9]+' | head -1 || true)
-  else
-    cuda_ver=""
-  fi
-fi
-
-printf 'CUDA 버전: %s\n' "${cuda_ver:-알 수 없음}"
-
-case "$cuda_ver" in
-  13.*) dep_profile="gpu" ;;
-  12.8*) dep_profile="gpu-cu128" ;;
-  "")
-    printf '경고: CUDA 버전을 감지하지 못했습니다. 기본값 gpu 프로필을 사용합니다.\n' >&2
-    dep_profile="gpu"
-    ;;
-  *)
-    printf '경고: 지원하지 않는 CUDA 버전(%s). 기본값 gpu 프로필을 사용합니다.\n' "$cuda_ver" >&2
-    dep_profile="gpu"
-    ;;
-esac
-
-printf '선택된 프로필: %s\n' "$dep_profile"
-
-# 프로필에 맞는 패키지 설치
+# 프로필에 맞는 패키지 설치. torch는 CUDA 빌드가 보장되는 PyTorch 인덱스에서 먼저 설치한다.
 printf '\n=== 패키지 설치 ===\n'
 python -m pip install --upgrade pip
+python -m pip install "$torch_pin" --index-url "$index_url"
 python -m pip install -e ".[${dep_profile},dev]"
 python -m pip check
+
+# 설치된 torch의 CUDA 빌드가 선택한 프로필·드라이버와 맞는지 확인
+installed_profile="$(bash scripts/detect_gpu_profile.sh)"
+if [[ "$installed_profile" != "$dep_profile" ]]; then
+  printf '오류: 설치된 torch가 %s 프로필로 감지되었습니다(기대: %s).\n' "$installed_profile" "$dep_profile" >&2
+  exit 1
+fi
+cuda_ver="$(python -c 'import torch; print(torch.version.cuda)')"
 
 # 테스트
 printf '\n=== 테스트 실행 ===\n'
