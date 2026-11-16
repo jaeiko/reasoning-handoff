@@ -3,8 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mode="${1:-}"
-config="${2:-configs/pilot_qwen35_v2.json}"
-label="${3:-qwen35_v2}"
+config="${2:-configs/pilot_qwen3_4b_8b_v2.json}"
+label="${3:-qwen3_4b_8b_v2}"
 dataset="${4:-logiqa}"
 if [[ ! "$mode" =~ ^(smoke|solo|handoff|online)$ || ! "$label" =~ ^[a-zA-Z0-9_-]+$ ]]; then
   printf '%s\n' '사용법: bash scripts/run_pilot.sh smoke|solo|handoff|online [config.json] [새 실행 이름] [dataset=logiqa]'

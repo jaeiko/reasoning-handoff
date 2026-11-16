@@ -119,7 +119,12 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                 continue
             if row["fingerprint"] != manifest["fingerprint"]:
                 issue("record_fingerprint", "다른 실행의 기록이 섞였습니다", path)
-            if row.get("synthetic") != manifest["synthetic"]:
+            # JSON booleans must remain booleans: False == 0 and True == 1.
+            if (
+                not isinstance(row.get("synthetic"), bool)
+                or not isinstance(manifest["synthetic"], bool)
+                or row["synthetic"] is not manifest["synthetic"]
+            ):
                 issue("synthetic_mismatch", "모의 실행 여부가 manifest와 다릅니다", path)
             fields = (
                 "item_id",

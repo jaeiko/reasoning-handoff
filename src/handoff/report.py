@@ -215,6 +215,7 @@ def summarize(directory, allow_synthetic=False):
             )
             if any(r["status"] == "completed" for r in records)
             else None,
+            "strict_answer_only_n": sum(r["status"] == "completed" for r in records),
             "reasoning_marker_generated_count": sum(
                 r["evaluation"].get("reasoning_marker_generated", False) for r in records
             ),

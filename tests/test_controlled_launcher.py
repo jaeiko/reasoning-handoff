@@ -1,0 +1,110 @@
+import importlib.util
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+import pytest
+
+
+ROOT = Path(__file__).parents[1]
+spec = importlib.util.spec_from_file_location("wait_for_run", ROOT / "scripts/wait_for_run.py")
+wait_module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wait_module)
+
+
+def test_waiter_waits_for_the_identified_run_without_terminating_it():
+    process = subprocess.Popen([
+        sys.executable, "-c", "import time; time.sleep(0.2)", "handoff.cli", "run",
+    ])
+    wait_module.wait_for_run(process.pid)
+    assert process.wait(timeout=2) == 0
+
+
+def test_waiter_rejects_an_unrelated_live_process():
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        with pytest.raises(ValueError, match="실험 프로세스"):
+            wait_module.wait_for_run(process.pid)
+        assert process.poll() is None
+    finally:
+        process.terminate()
+        process.wait(timeout=2)
+
+
+def test_waiter_accepts_a_run_that_already_exited():
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait(timeout=2)
+    wait_module.wait_for_run(process.pid)
+
+
+@pytest.mark.parametrize("pid", [0, 1, True, -1])
+def test_waiter_rejects_invalid_pid(pid):
+    with pytest.raises(ValueError):
+        wait_module.wait_for_run(pid)
+
+
+def test_launcher_uses_a_pinned_worktree_and_new_sources_without_changing_active_checkout(tmp_path):
+    # This fixture tests source isolation and environment routing, not GPU inference.
+    repo = tmp_path / "active"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    git("init")
+    git("config", "user.name", "fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    (repo / "marker").write_text("old")
+    git("add", "marker")
+    git("commit", "-m", "active experiment version")
+    old = git("rev-parse", "HEAD")
+    (repo / "marker").write_text("new")
+    (repo / "scripts").mkdir()
+    (repo / "scripts/run_backendai_smoke_v2.sh").write_text(
+        '#!/bin/bash\nmkdir -p "$1"\nprintf "%s\\n%s\\n%s\\n%s\\n" '
+        '"$PYTHONPATH" "$HANDOFF_WAIT_PID" "$2" "$3" > "$1/route.txt"\n'
+        'python -c "import handoff; print(handoff.__file__)" > "$1/module-path.txt"\n'
+        'touch "$1/ready"\nwhile [ ! -f "$1/release" ]; do sleep 0.02; done\n'
+    )
+    (repo / "src/handoff").mkdir(parents=True)
+    (repo / "src/handoff/__init__.py").write_text('VERSION = "new"\n')
+    git("add", "marker", "scripts", "src")
+    git("commit", "-m", "controlled experiment version")
+    new = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/main", new)
+    git("checkout", "--detach", old)
+    binaries = repo / ".venv-cu128/bin"
+    binaries.mkdir(parents=True)
+    (binaries / "python").symlink_to(sys.executable)
+    (binaries / "activate").write_text(
+        "export PATH=" + shlex.quote(str(binaries)) + ':"$PATH"\n'
+    )
+    result = subprocess.run([
+        "bash", str(ROOT / "scripts/launch_qwen3_pilot.sh"), "", new,
+    ], cwd=repo, env=dict(os.environ), check=True, capture_output=True, text=True)
+    output = Path(re.search(r"^Results: (.+)$", result.stdout, re.M).group(1))
+    deadline = time.monotonic() + 5
+    while not (output / "ready").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    try:
+        route = (output / "route.txt").read_text().splitlines()
+        checkout = tmp_path / ("reasoning-handoff-qwen3-" + new[:12])
+        assert git("rev-parse", "HEAD") == old and (repo / "marker").read_text() == "old"
+        assert (checkout / "marker").read_text() == "new"
+        assert route[0].split(os.pathsep)[0] == str(checkout / "src")
+        assert route[3] == "all"
+        assert (output / "module-path.txt").read_text().strip() == str(
+            checkout / "src/handoff/__init__.py"
+        )
+        repeat = subprocess.run([
+            "bash", str(ROOT / "scripts/launch_qwen3_pilot.sh"), "", new,
+        ], cwd=repo, capture_output=True, text=True)
+        assert repeat.returncode == 2 and "already queued or running" in repeat.stderr
+    finally:
+        (output / "release").touch()
+        wait_module.wait_for_run(int(re.search(r"^PID: (\d+)", result.stdout, re.M).group(1)))

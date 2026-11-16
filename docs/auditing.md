@@ -59,6 +59,8 @@ handoff audit runs/<실행 이름> --output runs/<실행 이름>/audit-final.jso
 
 export-review는 단독 생성과 제공 cut도 포함한다. 새 노출 탐지기의 `unresolved`/`absence_proven=false`는 의미상 노출이 없다는 판정이 아니다. 단순 보기 언급과 답 선택 후보의 근거를 구분하며 수동 판정 칸은 비워 둔다. 스키마 3의 audit는 새 답변 계약과 노출 근거도 재계산한다. v1 프롬프트·채점은 당시 규약으로 검수한다. 자세한 정책과 실패 후 재실행은 [v2 안내](smoke-v2.md)를 따른다.
 
+`strict_answer_only_rate`는 생성이 완료된 기록을 분모로 하고 그 수는 `strict_answer_only_n`이다. 무효 제공 trace는 생성 준수율의 분모에 넣지 않지만 전체 정확도에서는 시스템 실패로 계속 포함한다. `synthetic`은 JSON 불리언이어야 하며 숫자 0/1로 대체할 수 없다.
+
 업데이트 전 결과를 보존하는 방법:
 
 - 기존 GPU 프로세스가 돌고 있는 checkout에서 코드를 갱신하지 않는다. 기존 실행이 끝나거나 안전하게 중단된 뒤 새 커밋·새 출력 폴더로 진행한다.

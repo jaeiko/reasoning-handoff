@@ -1,15 +1,15 @@
 # 모델 선정
 
-조사 기준일 2026-10-22, 모델 조합 2026-11-15 업데이트. 주 파일럿 조합은 Qwen3.5-4B(S)·Qwen3-8B(L)다. ‘최신’은 이 조사 시점과 크기 조건 안에서의 선택이며 앞으로의 모델 공개를 보장하지 않는다.
+모델 조합 2026-11-16 업데이트. 주 파일럿은 같은 원본 출시군(Qwen3-2504)의 **Qwen3-4B(S)·Qwen3-8B(L)**다. 공식 Qwen3 공개 목록은 이 출시군의 4B·8B 및 thinking ON/OFF를 지원한다. 확인한 최신 Qwen3.5 소형 목록은 0.8B/2B/4B/9B로 정확한 8B 짝이 없고, Qwen3-2507의 4B 변형에는 대응하는 동일 출시군 8B가 없으며 ON/OFF도 분리되어 있다. ‘가장 최신’보다 **정확한 크기 쌍·출시군 일치·ON/OFF 지원**을 함께 만족시키는 구성을 택했다. [선정 근거](model-pair-selection.md).
 
 | 키 | 공식 모델 | Hub 저장 텐서 수 | 추론 제어 | 위치 |
 |---|---|---:|---|---|
-| qwen35_4b | [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) | 4,659,865,088 | enable_thinking True/False | 주 파일럿 (S) |
+| qwen35_4b | [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) | 4,659,865,088 | enable_thinking True/False | 교차 세대 보조/이전 실행 |
 | qwen3_8b | [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) | 8,190,735,360 | enable_thinking True/False | 주 파일럿 (L) |
 | gemma4_e2b | [Gemma 4 E2B](https://huggingface.co/google/gemma-4-E2B-it) | 5,123,178,051 | enable_thinking True/False | 2차 |
 | gemma4_e4b | [Gemma 4 E4B](https://huggingface.co/google/gemma-4-E4B-it) | 7,996,156,490 | enable_thinking True/False | 2차 |
 | qwen3_1_7b | [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) | 2,031,739,904 | enable_thinking True/False | 기존 설계 호환 |
-| qwen3_4b | [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) | 4,022,468,096 | enable_thinking True/False | 기존 설계 호환 |
+| qwen3_4b | [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) | 4,022,468,096 | enable_thinking True/False | 주 파일럿 (S) |
 
 수치는 [HF 모델 API](https://huggingface.co/docs/hub/api)의 각 저장소 `safetensors.total`을 확인한 값이며, 고정 revision은 `handoff models`로 확인한다. 모델 명칭, 유효 매개변수 수, 저장 텐서 수, 공유 가중치를 한 번만 세는 적재 매개변수 수는 구분한다. GPU 실행 시 `sum(p.numel())`도 기록한다. 명목상 8B인 Qwen3-8B를 허용하도록 등록 크기와 실제 적재 크기 모두 `MAX_MODEL_PARAMETERS = 9,000,000,000`의 동일 안전 한도로 검사한다. 표의 저장 텐서 수를 실제 계산량 또는 텍스트 전용 유효 매개변수로 해석하지 않는다.
 
