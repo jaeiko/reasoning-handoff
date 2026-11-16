@@ -3,13 +3,18 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-if (( $# > 3 )); then
-  printf 'Usage: %s [new-output-directory] [existing-items.jsonl|-] [solo|all]\n' "$0" >&2
+if (( $# > 4 )); then
+  printf 'Usage: %s [new-output-directory] [existing-items.jsonl|-] [solo|all] [pilot-items=2]\n' "$0" >&2
   exit 2
 fi
 task_output="${1:-runs/mmlupro_qwen3_4b_8b_v2_$(date -u +%Y%m%dT%H%M%SZ)}"
 task_data="${2:-data/mmlupro_a5000_smoke2.jsonl}"
 task_stage="${3:-solo}"
+task_items="${4:-2}"
+if [[ ! "$task_items" =~ ^[1-9][0-9]*$ ]]; then
+  printf 'Pilot item count must be a positive integer: %s\n' "$task_items" >&2
+  exit 2
+fi
 if [[ "$task_stage" != solo && "$task_stage" != all ]]; then
   printf 'Stage must be solo or all: %s\n' "$task_stage" >&2
   exit 2
@@ -49,9 +54,24 @@ elif (( $# >= 2 )) && [[ "${2:-}" != "-" ]]; then
     | tee "$task_output/logs/input-error.log" >&2
   exit 2
 else
-  python -m handoff.cli prepare --dataset mmlupro --partition pilot --limit 2 \
+  python -m handoff.cli prepare --dataset mmlupro --partition pilot --limit "$task_items" \
     --seed 20261022 --output "$task_output/inputs/items.jsonl" \
     2>&1 | tee "$task_output/logs/prepare.log"
+fi
+
+# An explicit item count must never silently reuse a smaller smoke input.
+# Older three-argument calls continue to accept their supplied input as before.
+if (( $# >= 4 )); then
+  python - "$task_output/inputs/items.jsonl" "$task_items" <<'PY' 2>&1 | tee "$task_output/logs/input-count.log"
+import sys
+from handoff.data import load_items
+actual = len(load_items(sys.argv[1]))
+expected = int(sys.argv[2])
+if actual != expected:
+    print(f'Input count mismatch: requested {expected}, found {actual}. No GPU run started.')
+    raise SystemExit(2)
+print(f'Input count verified: {actual}')
+PY
 fi
 
 # Inside the EXIT trap, so a detection failure still leaves run_status.json and the evidence ZIP.

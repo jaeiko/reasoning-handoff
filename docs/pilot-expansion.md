@@ -1,0 +1,62 @@
+# Backend.AI: 두 문항 확인 뒤 MMLU-Pro 10문항으로 확대하기
+
+같은 출시군 Qwen3-4B·Qwen3-8B의 두 문항 offline 파일럿에서 단독/전달/SELF 28개 기록이 저장되고 원문·prefix 대조를 통과했다. 이 단계는 실행 경로 확인이며 본실험의 성능 비교를 대신하지 않는다. 다음 파일럿은 문항 수만 늘린다.
+
+## 고정하는 조건
+
+- 모델·revision, BF16, 생성 seed 17, ON/OFF 샘플링, 생성 상한, 답변 제약 정책, 전달 비율은 기존 `configs/pilot_qwen3_4b_8b_v2.json`을 유지한다.
+- MMLU-Pro의 고정 revision validation 분할과 문항 선정 seed 20261022를 유지한다. 동일한 선정 순서에서 처음 10개를 사용하므로 기존 두 문항이 포함되고 8개가 추가된다. test 분할은 이 개발용 파일럿에 사용하지 않는다.
+- 두 모델을 순차 적재하는 offline 비교다. 동시 상주 online 비교는 별도 자원 검증이 필요하다.
+- 반복·정답 결론 노출은 검토 신호로 보존한다. 플래그만으로 오답을 제외하거나 반복 패널티를 사후 변경하지 않는다.
+
+## 실행
+
+현재 실행이 끝난 뒤 Backend.AI 웹 터미널에서 수행한다. 우선 인증이 필요한 fetch를 완료한다.
+
+```bash
+cd /home/work/urp-trade-off/reasoning-handoff
+git fetch origin main
+```
+
+다음 블록은 fetch한 커밋의 별도 worktree에서 실행하며 기존 checkout과 결과를 보존한다. 가상환경·모델 캐시는 재사용하고 패키지를 재설치하지 않는다.
+
+```bash
+(
+set -euo pipefail
+export HANDOFF_VENV="$PWD/.venv-cu128"
+export HF_HOME=/home/work/urp-trade-off/hf-cache
+task_revision="$(git rev-parse origin/main)"
+git show "${task_revision}:scripts/launch_qwen3_pilot.sh" > /tmp/launch-qwen3-pilot10.sh
+bash /tmp/launch-qwen3-pilot10.sh "" "$task_revision" 10
+)
+```
+
+세 번째 인수 `10`이 문항 수다. 생략하면 기존 두 문항 동작을 유지한다. `20`도 같은 방식으로 지정할 수 있지만 이번 단계는 10문항으로 정의한다. 첫 번째 빈 인수는 대기할 기존 실행이 없다는 뜻이다. 진행 중인 이전 handoff 실험을 기다려야 하면 해당 실행기의 PID를 넣는다. 동일 저장소의 제어 파일럿 잠금으로 중복 예약을 막는다.
+
+10문항에서는 옛 두 문항 파일을 재사용하지 않는다. 새 실행 폴더 안에 문항과 metadata를 준비하고 문항 수를 검사한 다음 모델을 적재한다. 문항 수가 다르면 GPU 실행 전에 중단하고 증거 ZIP을 남긴다. 실제 데이터 다운로드와 GPU 생성은 사용자의 Backend.AI 세션에서 이 명령을 실행할 때 수행된다.
+
+## 예정 기록 수와 확인할 내용
+
+| 단계 | 기록 수 |
+|---|---:|
+| 4B·8B 각각 풀이 ON/OFF | 40 |
+| 4B→8B·8B→4B 각각 25/50/75/100% 전달 | 80 |
+| 각 모델의 자기 풀이 50% 재입력(SELF) | 20 |
+| 합계 | 140 |
+
+단독 완결·형식 검사를 통과해야 전달을 수행한다. 실패하면 실패 원문·로그를 보존하고 전달을 중단한다. 따라서 ZIP이 만들어졌다는 사실만으로 140건 성공을 판정하지 않는다. 원래 두 문항의 28건은 새 실행에 이어 붙이지 않는다.
+
+`logs/prepare.log`와 `logs/input-count.log`에서 10문항을 확인하고, `manifest.json`·`data_snapshot.json`에서 실제 ID/분할/seed를 확인한다. `request_started`는 요청 시작, `case_saved`는 개별 저장, `stage_completed`와 `run_status.json` exit_code=0은 실행 종료 증거다.
+
+조건별 정답 수, 출력 길이·완결 여부, 반복된 원문의 문맥, 정답 결론이 prefix에 이미 적혔는지, 잘못된 추론을 받은 뒤 답이 어떻게 달라졌는지를 함께 본다. 10문항·seed 1개는 확장 파일럿이고 최종 본실험이 아니다. 반응이 좋아 보인 비율만 결과를 본 뒤 주 조건으로 바꾸지 않는다.
+
+## 결과 파일
+
+결과는 기존 원본 저장소의 아래 위치에 저장된다. `<UTC>` 부분은 실제 실행 시각이다.
+
+```text
+/home/work/urp-trade-off/reasoning-handoff/runs/mmlupro_qwen3_4b_8b_v2_pilot10_<UTC>.zip
+/home/work/urp-trade-off/reasoning-handoff/runs/mmlupro_qwen3_4b_8b_v2_pilot10_<UTC>.launch.log
+```
+
+파일 브라우저에서는 `urp-trade-off → reasoning-handoff → runs`로 이동한다. 위 두 파일을 보내면 설정·문항·원문·전달 대조·채점·반복을 함께 검토할 수 있다. 진행 중 ZIP이 없으면 `.launch.log`와 해당 실행 폴더의 `logs/events.jsonl`을 먼저 확인한다. 실제 결과 파일·가상환경·캐시는 Git ignore 대상이다.

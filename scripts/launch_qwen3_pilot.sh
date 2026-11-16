@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Source this file from git show after fetching; the current checkout stays intact.
 set -euo pipefail
-if (( $# > 2 )); then
-  printf 'Usage: bash launch_qwen3_pilot.sh [old-experiment-PID] [revision]\n' >&2
+if (( $# > 3 )); then
+  printf 'Usage: bash launch_qwen3_pilot.sh [old-experiment-PID] [revision] [pilot-items=2]\n' >&2
+  exit 2
+fi
+task_items="${3:-2}"
+if [[ ! "$task_items" =~ ^[1-9][0-9]*$ ]]; then
+  printf 'Pilot item count must be a positive integer.\n' >&2
   exit 2
 fi
 task_repo="$(git rev-parse --show-toplevel)"
@@ -73,16 +78,24 @@ fi
 export HF_HOME="${HF_HOME:-$(dirname "$task_repo")/hf-cache}"
 export PYTHONUNBUFFERED=1
 export PYTHONPATH="$task_checkout/src${PYTHONPATH:+:$PYTHONPATH}"
-task_output="$task_repo/runs/mmlupro_qwen3_4b_8b_v2_$(date -u +%Y%m%dT%H%M%SZ)"
-task_data="$task_repo/data/mmlupro_a5000_smoke2.jsonl"
-if [[ ! -f "$task_data" ]]; then task_data=-; fi
+task_label=mmlupro_qwen3_4b_8b_v2
+task_data=-
+if [[ "$task_items" == 2 ]]; then
+  if [[ -f "$task_repo/data/mmlupro_a5000_smoke2.jsonl" ]]; then
+    task_data="$task_repo/data/mmlupro_a5000_smoke2.jsonl"
+  fi
+else
+  task_label+="_pilot${task_items}"
+fi
+task_output="$task_repo/runs/${task_label}_$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$task_repo/runs"
 if [[ -e "$task_output" || -e "$task_output.launch.log" || -e "$task_output.zip" ]]; then
   printf 'Output already exists: %s\n' "$task_output" >&2
   exit 2
 fi
 HANDOFF_WAIT_PID="$task_wait" nohup bash "$task_checkout/scripts/run_backendai_smoke_v2.sh" \
-  "$task_output" "$task_data" all >"$task_output.launch.log" 2>&1 < /dev/null &
+  "$task_output" "$task_data" all "$task_items" >"$task_output.launch.log" 2>&1 < /dev/null &
 printf 'PID: %s\nCommit: %s\nCode: %s\nResults: %s\nWait for PID: %s\n' \
   "$!" "$task_commit" "$task_checkout" "$task_output" "${task_wait:-none}"
 printf 'Models: Qwen3-4B <-> Qwen3-8B; MMLU-Pro pilot; solo + gated handoff/SELF.\n'
+printf 'Items: %s (fixed validation split and selection seed 20261022).\n' "$task_items"

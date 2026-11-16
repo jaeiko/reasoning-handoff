@@ -57,3 +57,5 @@ bash /tmp/launch-qwen3-pilot.sh 1446 "$task_revision"
 출력된 PID는 예약된 실행기의 PID다. 실제 GPU 계산 여부는 새 `.launch.log`의 `request_started`와 `nvidia-smi`로 확인한다. 대기 중에는 `.launch.log`와 `logs/wait.log`에 상태가 남는다. PID 대기는 학교의 세션 회수 정책을 막지 않는다.
 
 새 worktree 폴더와 run_config/commit을 실험 기록으로 보존한다. 새 실험 중에는 해당 worktree의 소스도 갱신하지 않는다. A5000에서 Qwen3-4B를 처음 쓰면 약 4B 모델의 가중치를 추가 다운로드할 수 있다. 8B 캐시는 재사용한다. 실제 GPU 완결률·정확도·시간은 새 결과로 확인해야 한다.
+
+두 문항 결과를 확인한 뒤에는 [10문항 확대 안내](pilot-expansion.md)를 따른다. 실행기의 세 번째 인수로 `10`을 지정하며, 기존 두 문항 파일을 다시 쓰는 대신 동일 validation 분할·선정 seed의 처음 10문항을 새 실행에 준비한다. 모델·생성 조건은 유지하고 결과 이름은 `mmlupro_qwen3_4b_8b_v2_pilot10_<UTC>`로 구분한다.

@@ -84,3 +84,28 @@ def test_prepare_rejects_unknown_partition_before_network_or_output(tmp_path, mo
     with pytest.raises(ValueError, match="partition"):
         prepare("zebralogic", path, 1, 17, "typo")
     assert not path.exists()
+
+
+def test_mmlupro_pilot_expansion_preserves_smoke_prefix_and_validation_holdout(tmp_path, monkeypatch):
+    source = [
+        {"question_id": i, "question": f"Question {i}?", "options": ["First", "Second"],
+         "answer": "A", "category": "synthetic-routing-fixture"}
+        for i in range(70)
+    ]
+    calls = []
+
+    def load_dataset(repo, subset, *, split, revision):
+        calls.append((repo, split, revision))
+        return source
+
+    monkeypatch.setitem(sys.modules, "datasets", SimpleNamespace(load_dataset=load_dataset))
+    small, expanded, evaluation = (tmp_path / name for name in ("two.jsonl", "ten.jsonl", "test.jsonl"))
+    prepare("mmlupro", small, 2, 20261022, "pilot")
+    prepare("mmlupro", expanded, 10, 20261022, "pilot")
+    prepare("mmlupro", evaluation, 10, 20261022, "evaluation")
+    assert load_items(expanded)[:2] == load_items(small)
+    assert len(load_items(expanded)) == 10
+    assert all('/validation/' in r['id'] for r in load_items(expanded))
+    assert not {r['id'] for r in load_items(expanded)} & {r['id'] for r in load_items(evaluation)}
+    assert [call[1] for call in calls] == ["validation", "validation", "test"]
+    assert len({call[2] for call in calls}) == 1
