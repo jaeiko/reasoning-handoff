@@ -2,7 +2,7 @@ Sirius / Backend.AI에서 일반 GPU 실행하기
 
 사용자 화면의 `urp-trade-off`가 `READY`, 사용 방식 `general`, 읽기 및 쓰기라면 작업용 스토리지 폴더 생성 단계는 완료된 것이다. `sp1:nfs`는 저장소 위치다. `최대 크기 ∞`나 가용량 설정 미지원 표시는 물리 디스크가 무한하거나 GPU가 준비됐다는 뜻이 아니다.
 
-사용자 확인 사례에서는 교외에서 학교 VPN을 연결해야 `siriuscluster.skku.edu:10200`의 앱 프록시에 접속할 수 있었다. VPN 연결 전에는 세션이 RUNNING이어도 Terminal/JupyterLab이 `커널을 소켓 큐에 추가합니다...`에서 멈췄다. Mac에서 Whale의 붙여넣기가 동작하지 않았지만 Chrome에서는 동작했다. Chrome의 터미널에 포커스를 둔 뒤 `Command+V`를 사용한다. `set -g mouse off`는 Bash 명령이 아니며 붙여넣기를 위해 반드시 실행할 필요는 없다. tmux가 실행 중이고 설정이 필요할 때만 Bash에서 `tmux set -g mouse off`를 쓴다.
+사용자 확인 사례에서는 교외에서 학교 VPN을 연결해야 `siriuscluster.skku.edu:10200`의 앱 프록시에 접속할 수 있었다. VPN 연결 전에는 세션이 RUNNING이어도 Terminal/JupyterLab이 `커널을 소켓 큐에 추가합니다...`에서 멈췄다. Mac에서 Whale의 붙여넣기가 동작하지 않았지만 Chrome에서는 동작했다. Chrome의 터미널에 포커스를 둔 뒤 `Command+V`를 사용한다. `set -g mouse off`는 Bash 명령이 아니며 붙여넣기를 위해 반드시 실행할 필요는 없다. tmux에서 드래그 선택이 풀릴 때 Bash에서 `tmux set -g mouse off`를 실행한 뒤 드래그하고 `Command+C`로 복사한다. 웹터미널이 마우스를 계속 가로채면 Shift를 누른 채 드래그하는 방법도 시도한다. `Control+C`는 실행 중인 명령을 중단하므로 복사 단축키와 구분한다.
 
 **스토리지에서 GPU 세션으로**
 
@@ -47,11 +47,21 @@ source .venv-cu128/bin/activate
 export HF_HOME=/home/work/urp-trade-off/hf-cache
 export PIP_CACHE_DIR=/home/work/urp-trade-off/pip-cache
 export PYTHONUNBUFFERED=1
-python -m pip install 'torch==2.11.0+cu128' --index-url https://download.pytorch.org/whl/cu128
-python -m pip install -e '.[gpu-cu128,dev]'
-python -m pip check
-python -m pytest -q -ra
+bash scripts/install_cu128.sh
 ```
+
+NGC 25.03은 pip 제약을 venv에도 상속시킬 수 있다. 사용자 서버에서는 설치 요구 `torch==2.11.0+cu128`과 이미지의 제약 `torch==2.7.0a0+7c8ec84dab.nv25.3`이 충돌했다. 설치 스크립트는 자기 프로세스와 자식 프로세스에서만 `PIP_CONSTRAINT=/dev/null`, `PIP_BUILD_CONSTRAINT=/dev/null`을 지정한다. 이미지의 제약 파일은 변경하지 않는다. 저장소의 고정 버전·의존성 해석·pip check·TLS/패키지 검증은 유지한다. 설치 단계가 실패하면 즉시 종료하고 이후 단계를 성공으로 표시하지 않는다. 로그는 `runs/environment/install-cu128-<UTC시각>.log`에 저장된다.
+
+기존 명령에서 두 pip 설치가 실패한 뒤 `pip check`가 `No broken requirements found`를 출력해도 설치 성공이 아니다. 설치된 패키지만 검사한 결과이며, 바로 뒤의 `No module named pytest`도 개발 의존성이 설치되지 않았음을 보여준다. 현재 venv를 삭제하거나 이미지의 torch 제약 파일을 지울 필요 없이 위 스크립트로 다시 설치할 수 있다.
+
+수동으로 설치해야 한다면 두 설치 명령 각각에 프로세스 범위의 빈 제약을 지정한다.
+
+```bash
+PIP_CONSTRAINT=/dev/null PIP_BUILD_CONSTRAINT=/dev/null python -m pip install 'torch==2.11.0+cu128' --index-url https://download.pytorch.org/whl/cu128
+PIP_CONSTRAINT=/dev/null PIP_BUILD_CONSTRAINT=/dev/null python -m pip install -e '.[gpu-cu128,dev]'
+```
+
+스크립트 종료 후 현재 터미널에서도 `source .venv-cu128/bin/activate`를 실행한다. 부모 셸의 활성화 상태는 자식 스크립트가 바꿀 수 없다. 복사가 어려우면 파일브라우저에서 `reasoning-handoff/runs/environment/`의 로그 파일을 열거나 내려받는다.
 
 설치 후 다음 CUDA 연산을 확인한다.
 
