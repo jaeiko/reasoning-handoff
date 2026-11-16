@@ -50,7 +50,7 @@ def validate_config(config):
         "sampling",
         "devices",
     }
-    optional = {"prompt_version", "answer_policy"}
+    optional = {"prompt_version", "answer_policy", "model_pair_policy"}
     if not required <= set(config) or set(config) - required - optional:
         raise ValueError(
             f"설정 키 불일치: 누락 {required - set(config)}, 추가 {set(config) - required - optional}"
@@ -62,6 +62,8 @@ def validate_config(config):
         raise ValueError("answer_policy는 prompt 또는 finite")
     if config.get("answer_policy") == "finite" and version != 2:
         raise ValueError("finite 답변 정책에는 prompt_version=2가 필요합니다")
+    if config.get("model_pair_policy", "any") not in ("any", "same_family"):
+        raise ValueError("model_pair_policy는 any 또는 same_family")
     if (
         not isinstance(config["models"], list)
         or not config["models"]
@@ -82,6 +84,10 @@ def validate_config(config):
             r"cuda:\d+", config["devices"][key]
         ):
             raise ValueError("명시적인 CUDA 장치를 지정하세요")
+    if config.get("model_pair_policy") == "same_family":
+        families = {(MODELS[key].family, MODELS[key].architecture) for key in config["models"]}
+        if len(config["models"]) != 2 or len(families) != 1:
+            raise ValueError("same_family 비교에는 같은 계열·구조의 두 등록 모델이 필요합니다")
     if not config["seeds"] or len(set(config["seeds"])) != len(config["seeds"]):
         raise ValueError("중복 없는 seed가 필요합니다")
     if any(isinstance(s, bool) or not isinstance(s, int) or not 0 <= s < 2**32 for s in config["seeds"]):

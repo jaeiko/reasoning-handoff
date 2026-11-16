@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Wait for one identified Backend.AI experiment process without sending signals."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import select
+import sys
+
+
+def wait_for_run(pid):
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        raise ValueError("대기 PID는 1보다 큰 정수여야 합니다")
+    process = Path("/proc") / str(pid)
+    try:
+        fields = (process / "stat").read_text().rsplit(")", 1)[1].split()
+        before = fields[19]
+        if fields[0] == "Z":
+            print(f"이전 PID {pid}는 이미 종료됐습니다.", flush=True)
+            return
+        command = (process / "cmdline").read_bytes().replace(b"\0", b" ").decode()
+        if process.stat().st_uid != os.getuid():
+            raise ValueError("다른 사용자의 프로세스에는 대기하지 않습니다")
+        if not (
+            "run_backendai_smoke_v2.sh" in command
+            or ("handoff.cli" in command and " run " in " " + command + " ")
+        ):
+            raise ValueError("해당 PID는 handoff 실험 프로세스가 아닙니다")
+        descriptor = os.pidfd_open(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        print(f"이전 PID {pid}는 이미 종료됐습니다.", flush=True)
+        return
+    try:
+        try:
+            after = (process / "stat").read_text().rsplit(")", 1)[1].split()[19]
+        except FileNotFoundError:
+            return
+        if before != after:
+            raise ValueError("대상 PID가 재사용됐습니다. 새 GPU 실행을 시작하지 않습니다")
+        print(f"이전 실험 PID {pid} 종료 대기: {command}", flush=True)
+        while not select.select([descriptor], [], [], 30)[0]:
+            print(f"PID {pid} 실행 중 — 새 GPU 작업은 대기 중입니다.", flush=True)
+    finally:
+        os.close(descriptor)
+    print(f"이전 실험 PID {pid} 종료 확인. 새 실험을 시작합니다.", flush=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("사용법: wait_for_run.py PID")
+    wait_for_run(int(sys.argv[1]))

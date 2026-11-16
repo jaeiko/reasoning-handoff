@@ -3,12 +3,17 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-if (( $# > 2 )); then
-  printf 'Usage: %s [new-output-directory] [existing-items.jsonl]\n' "$0" >&2
+if (( $# > 3 )); then
+  printf 'Usage: %s [new-output-directory] [existing-items.jsonl|-] [solo|all]\n' "$0" >&2
   exit 2
 fi
-task_output="${1:-runs/mmlupro_a5000_v2_$(date -u +%Y%m%dT%H%M%SZ)}"
+task_output="${1:-runs/mmlupro_qwen3_4b_8b_v2_$(date -u +%Y%m%dT%H%M%SZ)}"
 task_data="${2:-data/mmlupro_a5000_smoke2.jsonl}"
+task_stage="${3:-solo}"
+if [[ "$task_stage" != solo && "$task_stage" != all ]]; then
+  printf 'Stage must be solo or all: %s\n' "$task_stage" >&2
+  exit 2
+fi
 if [[ -e "$task_output" || -e "$task_output.zip" ]]; then
   printf 'Use a new output directory; preserving existing evidence: %s\n' "$task_output" >&2
   exit 2
@@ -30,13 +35,17 @@ archive_evidence() {
 }
 trap archive_evidence EXIT
 
-cp configs/pilot_qwen35_v2.json "$task_output/run_config.json"
+cp configs/pilot_qwen3_4b_8b_v2.json "$task_output/run_config.json"
+if [[ -n "${HANDOFF_WAIT_PID:-}" ]]; then
+  python scripts/wait_for_run.py "$HANDOFF_WAIT_PID" \
+    2>&1 | tee "$task_output/logs/wait.log"
+fi
 if [[ -f "$task_data" ]]; then
   cp "$task_data" "$task_output/inputs/items.jsonl"
   if [[ -f "$task_data.meta.json" ]]; then
     cp "$task_data.meta.json" "$task_output/inputs/items.jsonl.meta.json"
   fi
-elif (( $# >= 2 )); then
+elif (( $# >= 2 )) && [[ "${2:-}" != "-" ]]; then
   printf 'Requested input file does not exist: %s\n' "$task_data" \
     | tee "$task_output/logs/input-error.log" >&2
   exit 2
@@ -50,7 +59,7 @@ python -m handoff.cli preflight --config "$task_output/run_config.json" \
   --dependency-profile "$dep_profile" --output "$task_output/preflight.json" \
   2>&1 | tee "$task_output/logs/preflight.log"
 python -m handoff.cli run --config "$task_output/run_config.json" \
-  --data "$task_output/inputs/items.jsonl" --output "$task_output" --stage solo \
+  --data "$task_output/inputs/items.jsonl" --output "$task_output" --stage "$task_stage" \
   2>&1 | tee "$task_output/logs/solo-console.log"
 python -m handoff.cli summarize "$task_output" \
   2>&1 | tee "$task_output/logs/summary.log"

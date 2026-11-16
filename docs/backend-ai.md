@@ -82,7 +82,7 @@ PY
 실제 모델 실행 전에는 다음 순서로 진행한다.
 
 ```bash
-cfg=configs/pilot_qwen35_r2048.json
+cfg=configs/pilot_qwen3_4b_8b_v2.json
 python -m handoff.cli prepare --dataset mmlupro --partition pilot --limit 2 --seed 20261022 --output data/mmlupro_a5000_smoke2.jsonl
 python -m handoff.cli preflight --config "$cfg" --dependency-profile gpu-cu128 --output runs/environment/preflight-cu128.json
 python -m handoff.cli run --config "$cfg" --data data/mmlupro_a5000_smoke2.jsonl --output runs/mmlupro_a5000_smoke2 --backend transformers --stage solo
@@ -173,14 +173,14 @@ git rev-parse HEAD > "runs/environment/git-commit-${stamp}.txt"
 
 서하와 같은 GPU일 필요는 없지만 정확도 비교에 사용하는 코드/문항/설정은 맞춘다. 시간은 같은 GPU·전력 제한·공유 부하 조건의 기준선과 비교한다. 사진상 서하 GPU 1의 75W 전력 제한과 GPU 0의 600W는 같은 시간 조건이 아니다. 직접 바꾸지 말고 사용한 조건을 기록한다.
 
-**MMLU-Pro부터 실제 2문항 smoke — 출력 제약 v2**
+**MMLU-Pro부터 실제 2문항 smoke — Qwen3-4B·8B, 출력 제약 v2**
 
 A5000에서는 [v2 재실행 안내](smoke-v2.md)의 `scripts/run_backendai_smoke_v2.sh`를 권장한다. 제공 상한은 32,768이고 OFF/최종 답은 선택지 라벨만 생성하도록 제한한다. 기존 8,192토큰 실행과 출력 정책이 다르므로 새 폴더를 사용한다. 스크립트가 preflight, solo, 요약, 원문 검토표, 준비 검사, 실패 시 ZIP 저장을 처리한다.
 
 일반 CLI를 직접 쓸 때의 A5000 예시:
 
 ```bash
-cfg=configs/pilot_qwen35_v2.json
+cfg=configs/pilot_qwen3_4b_8b_v2.json
 python -m handoff.cli preflight --config "$cfg" --dependency-profile gpu-cu128 --output runs/environment/preflight-v2.json
 python -m handoff.cli prepare --dataset mmlupro --partition pilot --limit 2 --seed 20261022 --output data/mmlupro_val_v2.jsonl
 python -m handoff.cli run --config "$cfg" --data data/mmlupro_val_v2.jsonl --output runs/mmlupro_val_v2 --backend transformers --stage solo

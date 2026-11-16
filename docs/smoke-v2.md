@@ -4,7 +4,7 @@
 
 ## 변경한 실행 규약
 
-`configs/pilot_qwen35_v2.json`을 새 출력 폴더에서 사용한다.
+주 비교는 `configs/pilot_qwen3_4b_8b_v2.json`(Qwen3-4B·Qwen3-8B)이다. 기존 혼합 세대의 `pilot_qwen35_v2.json`은 이전 실행을 재현하기 위해 보존한다. [선정 근거와 진행 중 작업을 기다리는 실행기](model-pair-selection.md)를 참조한다.
 
 | 항목 | v2 |
 |---|---|
@@ -15,7 +15,7 @@
 | 기록/요약 스키마 | 3 |
 | 다음 단계 준비 검사 | `solo_readiness.json`, `check-solo` |
 
-샘플링 값·모델 revision·문항 선택 seed·생성 seed는 이전 r2048 설정에서 유지했다. 여러 변경을 적용한 복구 파일럿이므로 이전 실행과의 점수 차이를 특정 변경 하나의 효과로 해석하지 않는다.
+샘플링 값·모델 revision·문항 선택 seed·생성 seed는 이전 v2 설정에서 유지했다. 모델 쌍만 같은 출시군으로 교체하고, 주 설정의 `model_pair_policy=same_family`가 계열·모델 클래스 혼합을 차단한다. 여러 변경을 적용한 복구 파일럿이므로 이전 실행과의 점수 차이를 특정 변경 하나의 효과로 해석하지 않는다.
 
 최종 답변은 **토큰 생성 중에** 허용된 문법으로 제한한다. 선택지 문제는 질문에 표시된 라벨만 허용하고, AIME는 과제의 공개 정의인 정수 0~999를 허용한다. 범위를 구성할 때 정답·해설을 참조하지 않는다. 모델의 로짓에서 답을 선택하며 정답 라벨을 강제로 넣지 않는다. 태그·라벨만 강제하므로 틀린 선택지를 내면 그대로 오답이다.
 
@@ -65,7 +65,7 @@ git pull --ff-only
   source .venv-cu128/bin/activate
   export HF_HOME=/home/work/urp-trade-off/hf-cache
   export PYTHONUNBUFFERED=1
-  task_run="runs/mmlupro_a5000_v2_$(date -u +%Y%m%dT%H%M%SZ)"
+  task_run="runs/mmlupro_qwen3_4b_8b_v2_$(date -u +%Y%m%dT%H%M%SZ)"
   mkdir -p runs
   nohup bash scripts/run_backendai_smoke_v2.sh "$task_run" \
     >"${task_run}.launch.log" 2>&1 < /dev/null &
@@ -77,7 +77,7 @@ git pull --ff-only
 
 스크립트는 기존 `data/mmlupro_a5000_smoke2.jsonl`이 있으면 복사해 같은 두 문항을 사용한다. 없으면 같은 고정 revision·validation·seed 20261022로 두 문항을 준비한다. 별도 문항 파일은 두 번째 인수로 지정한다.
 
-스크립트는 preflight → solo → 요약 → 원문 검토 CSV → 준비 검사 순서로 실행한다. 새 출력 폴더와 `run_config.json`, `inputs/`를 사용한다. 기존 폴더/동명 ZIP은 덮어쓰지 않는다. 명령 실패 때도 EXIT 처리로 ZIP을 저장하며 실패 종료 코드를 유지한다. SIGKILL·호스트 장애는 EXIT 처리를 실행하지 못할 수 있으므로 마운트된 폴더의 부분 기록도 보존한다.
+기본 스크립트는 preflight → solo → 요약 → 원문 검토 CSV → 준비 검사 순서로 실행한다. 세 번째 인수를 `all`로 지정하면 단독 준비를 통과한 뒤 전달/SELF까지 총 28건을 수행한다. 두 번째 인수 `-`는 같은 고정 seed로 MMLU-Pro validation 두 문항을 준비한다. 새 출력 폴더와 `run_config.json`, `inputs/`를 사용한다. 기존 폴더/동명 ZIP은 덮어쓰지 않는다. 명령 실패 때도 EXIT 처리로 ZIP을 저장하며 실패 종료 코드를 유지한다. SIGKILL·호스트 장애는 EXIT 처리를 실행하지 못할 수 있으므로 마운트된 폴더의 부분 기록도 보존한다.
 
 파일 브라우저에서 `reasoning-handoff/runs/`의 새 실행 이름과 같은 `.zip`을 내려받는다. 정상 생성한 결과라면 `solo_readiness.json`, `summary.json`, `trace_review.csv`, `records/`, `logs/`를 확인할 수 있다. 준비 검사가 실패해도 ZIP과 원문을 검토하며 무조건 본 실험으로 넘어가지 않는다.
 

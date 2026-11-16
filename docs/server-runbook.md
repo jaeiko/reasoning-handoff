@@ -44,7 +44,7 @@ Conda 환경 `urp`를 먼저 활성화합니다: `conda activate urp`. 환경이
 bash scripts/run_pilot.sh smoke
 ```
 
-LogiQA 개발 풀의 2문항으로 Qwen3.5-4B와 Qwen3-8B의 단독 ON/OFF, 양방향 25/50/75/100%, SELF 50%를 실행합니다. 결과는 `runs/qwen35_v2_logiqa_smoke/`, 예상 기록은 **28개**입니다. 작은 정답률을 성능 결과로 주장하기 위한 실험이 아닙니다.
+LogiQA 개발 풀의 2문항으로 Qwen3-4B와 Qwen3-8B의 단독 ON/OFF, 양방향 25/50/75/100%, SELF 50%를 실행합니다. 결과는 `runs/qwen3_4b_8b_v2_logiqa_smoke/`, 예상 기록은 **28개**입니다. 작은 정답률을 성능 결과로 주장하기 위한 실험이 아닙니다.
 
 `summary.json`과 `records/*.json` 일부를 함께 확인합니다.
 
@@ -72,7 +72,7 @@ bash scripts/run_pilot.sh solo
 bash scripts/run_pilot.sh handoff
 ```
 
-위치는 `runs/qwen35_v2_logiqa_offline/`, 기본 설정에서 총 **140개** 기록입니다. v2는 먼저 단독 준비 검사를 통과해야 합니다. 이전 v1 설정은 무효 제공 trace를 실패 기록으로 남기는 동작을 유지합니다. 한 모델씩 적재합니다. `summary.csv`는 비교표, `summary.json`에는 대응 통계가 있습니다. `trace_review.csv`에는 프롬프트·prefix·생성 답·원본 경로가 있으며 기존 수동 검토표를 덮어쓰지 않습니다.
+위치는 `runs/qwen3_4b_8b_v2_logiqa_offline/`, 기본 설정에서 총 **140개** 기록입니다. v2는 먼저 단독 준비 검사를 통과해야 합니다. 이전 v1 설정은 무효 제공 trace를 실패 기록으로 남기는 동작을 유지합니다. 한 모델씩 적재합니다. `summary.csv`는 비교표, `summary.json`에는 대응 통계가 있습니다. `trace_review.csv`에는 프롬프트·prefix·생성 답·원본 경로가 있으며 기존 수동 검토표를 덮어쓰지 않습니다.
 
 ## 5. 온라인 전체 시간
 
@@ -82,7 +82,7 @@ bash scripts/run_pilot.sh handoff
 bash scripts/run_pilot.sh online
 ```
 
-양방향 각각 제공 새 토큰 예산 256/512/1,024와 같은 두 모델 상주 상태의 수신 solo-ON/OFF를 측정합니다. 기본 10문항·seed 1개에서 총 **100개** 기록, 위치는 `runs/qwen35_v2_logiqa_online/`입니다. 한 방향에서 중단되면 반대 방향이 아직 계획 파일에 없을 수 있으므로 명령 종료 상태와 총 100개를 함께 확인합니다.
+양방향 각각 제공 새 토큰 예산 256/512/1,024와 같은 두 모델 상주 상태의 수신 solo-ON/OFF를 측정합니다. 기본 10문항·seed 1개에서 총 **100개** 기록, 위치는 `runs/qwen3_4b_8b_v2_logiqa_online/`입니다. 한 방향에서 중단되면 반대 방향이 아직 계획 파일에 없을 수 있으므로 명령 종료 상태와 총 100개를 함께 확인합니다.
 
 `online_end_to_end_seconds`는 워밍업 후 제공 생성·전달·수신 처리까지 포함합니다. 최초 다운로드/적재·파일 저장·채점은 제외됩니다. 오프라인 수신 시간으로 온라인 속도 향상을 주장하지 않습니다. `first_forward_seconds`는 순수 prefill 또는 TTFT가 아닙니다. 서로 다른 토크나이저의 토큰 수를 같은 계산 비용으로 보지 않습니다. 메모리는 해당 프로세스의 PyTorch 할당량입니다.
 
@@ -96,9 +96,9 @@ OOM이면 로그를 보존하고 미완료로 기록합니다. 자동 양자화�
 conda activate urp
 handoff prepare --dataset logiqa --partition pilot --limit 10 --output data/pilot_logiqa.jsonl
 handoff prepare --dataset aime2025 --partition pilot --limit 10 --output data/pilot_aime2025.jsonl
-handoff run --config configs/pilot_qwen35.json --data data/pilot_logiqa.jsonl --output runs/qwen35_logiqa --stage all
+handoff run --config configs/pilot_qwen3_4b_8b_v2.json --data data/pilot_logiqa.jsonl --output runs/qwen35_logiqa --stage all
 handoff summarize runs/qwen35_logiqa
-handoff run --config configs/pilot_qwen35.json --data data/pilot_aime2025.jsonl --output runs/qwen35_aime2025 --stage all
+handoff run --config configs/pilot_qwen3_4b_8b_v2.json --data data/pilot_aime2025.jsonl --output runs/qwen35_aime2025 --stage all
 handoff summarize runs/qwen35_aime2025
 ```
 
@@ -118,7 +118,7 @@ Gemma 동시 적재는 더 큰 메모리가 필요하므로 별도 점검합니�
 - `runs/<실행>/logs/`에 출력·오류를 누적 저장합니다. `model_loading`은 적재 시작, `case_saved`는 문항 저장 완료입니다.
 - 같은 코드·설정·문항·패키지·GPU 배정으로 같은 명령을 다시 실행하면 완료 기록을 건너뜁니다. 전체 완료 단계는 모델도 다시 적재하지 않습니다.
 - 실행 도중 `git pull`하지 않습니다. 코드·패키지·GPU 배정/환경 변수를 바꿨다면 새 폴더를 사용합니다.
-- 새 설정 예시: `bash scripts/run_pilot.sh smoke configs/pilot_custom.json qwen35_v2`.
+- 새 설정 예시: `bash scripts/run_pilot.sh smoke configs/pilot_custom.json qwen3_4b_8b_custom`.
 - 오류 메시지를 보존합니다. 설정을 바꾼 뒤 이전 결과와 합치거나 기록을 수동 편집해 해시 검사를 우회하지 않습니다.
 
 팀에 전달할 묶음: `manifest.json`, `plan.json`, `environment/`, `records/`, `logs/`, `summary.json`, `summary.csv`, `trace_review.csv`, 데이터와 `.meta.json`, 설정 JSON. 공통 `runs/environment/`의 설치·점검 로그와 다른 작업과의 GPU 경쟁 여부 메모도 포함합니다. 데이터·원본 trace는 Git에서 제외되므로 팀의 별도 보관 위치로 전달합니다.
