@@ -86,7 +86,15 @@ def test_launcher_uses_a_pinned_worktree_and_new_sources_without_changing_active
     (torchless / "python").chmod(0o755)
     binaries = repo / ".venv-cu128/bin"
     binaries.mkdir(parents=True)
-    (binaries / "python").symlink_to(sys.executable)
+    # CI has no CUDA torch; a stub torch with a CUDA build string passes the launcher's env check.
+    stub = tmp_path / "stub-torch"
+    (stub / "torch").mkdir(parents=True)
+    (stub / "torch/__init__.py").write_text("class version:\n    cuda = '12.8'\n")
+    (binaries / "python").write_text(
+        "#!/bin/sh\nPYTHONPATH=" + shlex.quote(str(stub)) + '${PYTHONPATH:+:$PYTHONPATH} exec '
+        + shlex.quote(sys.executable) + ' "$@"\n'
+    )
+    (binaries / "python").chmod(0o755)
     (binaries / "activate").write_text(
         "export PATH=" + shlex.quote(str(binaries)) + ':"$PATH"\n'
     )

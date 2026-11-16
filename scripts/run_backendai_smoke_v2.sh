@@ -34,15 +34,6 @@ archive_evidence() {
 }
 trap archive_evidence EXIT
 
-# After the trap, so a detection failure still leaves run_status.json and the evidence ZIP.
-if ! dep_profile="$(bash "$(dirname "$0")/detect_gpu_profile.sh" \
-    2>"$task_output/logs/gpu-profile.log")"; then
-  cat "$task_output/logs/gpu-profile.log" >&2
-  exit 1
-fi
-cat "$task_output/logs/gpu-profile.log" >&2
-printf 'Dependency profile: %s\n' "$dep_profile" | tee -a "$task_output/logs/gpu-profile.log"
-
 cp configs/pilot_qwen3_4b_8b_v2.json "$task_output/run_config.json"
 if [[ -n "${HANDOFF_WAIT_PID:-}" ]]; then
   python scripts/wait_for_run.py "$HANDOFF_WAIT_PID" \
@@ -62,6 +53,15 @@ else
     --seed 20261022 --output "$task_output/inputs/items.jsonl" \
     2>&1 | tee "$task_output/logs/prepare.log"
 fi
+
+# Inside the EXIT trap, so a detection failure still leaves run_status.json and the evidence ZIP.
+if ! dep_profile="$(bash "$(dirname "$0")/detect_gpu_profile.sh" \
+    2>"$task_output/logs/gpu-profile.log")"; then
+  cat "$task_output/logs/gpu-profile.log" >&2
+  exit 1
+fi
+cat "$task_output/logs/gpu-profile.log" >&2
+printf 'Dependency profile: %s\n' "$dep_profile" | tee -a "$task_output/logs/gpu-profile.log"
 
 python -m handoff.cli preflight --config "$task_output/run_config.json" \
   --dependency-profile "$dep_profile" --output "$task_output/preflight.json" \
