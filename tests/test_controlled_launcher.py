@@ -47,7 +47,7 @@ def test_waiter_rejects_invalid_pid(pid):
         wait_module.wait_for_run(pid)
 
 
-@pytest.mark.parametrize("item_count", [2, 10])
+@pytest.mark.parametrize("item_count", [2, 10, 70])
 def test_launcher_uses_a_pinned_worktree_and_new_sources_without_changing_active_checkout(
     tmp_path, item_count,
 ):
@@ -128,12 +128,14 @@ def test_launcher_uses_a_pinned_worktree_and_new_sources_without_changing_active
         checkout = tmp_path / ("reasoning-handoff-qwen3-" + new[:12])
         assert git("rev-parse", "HEAD") == old and (repo / "marker").read_text() == "old"
         assert (checkout / "marker").read_text() == "new"
+        launch_log = output.with_name(output.name + ".launch.log")
+        assert launch_log.read_text().splitlines()[:2] == [f"Commit: {new}", f"Code: {checkout}"]
         assert route[0].split(os.pathsep)[0] == str(checkout / "src")
         assert route[3] == "all"
         assert route[4] == str(item_count)
         assert route[2] == (str(old_data) if item_count == 2 else "-")
         assert old_data.read_text() == 'preserve the original two-question evidence\n'
-        assert ("_pilot10_" in output.name) == (item_count == 10)
+        assert (f"_pilot{item_count}_" in output.name) == (item_count != 2)
         assert (output / "python-path.txt").read_text().strip() == str(binaries / "python")
         assert (output / "module-path.txt").read_text().strip() == str(
             checkout / "src/handoff/__init__.py"

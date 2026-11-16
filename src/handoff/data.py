@@ -127,11 +127,20 @@ def prepare(name, output, limit, seed, partition):
                 # Assignment is independent of the selection seed and limit.
                 extra = {"puzzle_group_id": digest(" ".join(d["puzzle"].split()))}
             elif name == "mmlupro":
-                # options는 최대 10개(A–J)
+                # Match the benchmark's real options and preserve the gold option's text.
+                options = {
+                    chr(65 + k): opt for k, opt in enumerate(d["options"]) if opt != "N/A"
+                }
+                original_answer = d["answer"]
+                if original_answer not in options:
+                    raise ValueError(
+                        f"MMLU-Pro 문항 {d.get('question_id', i)}의 정답이 실제 보기에 없습니다"
+                    )
+                answer = chr(65 + list(options).index(original_answer))
                 question += "\n" + "\n".join(
-                    f"({chr(65 + k)}) {opt}" for k, opt in enumerate(d["options"])
+                    f"({chr(65 + k)}) {opt}" for k, opt in enumerate(options.values())
                 )
-                answer, kind = d["answer"], "choice"
+                kind = "choice"
                 extra = {"category": d.get("category")}
             else:
                 answer, kind = d["final_answer"], "olympiad"
@@ -153,6 +162,8 @@ def prepare(name, output, limit, seed, partition):
                 }
             )
         source = {"repo": repo, "revision": revision, "subset": subset, "split": split}
+        if name == "mmlupro":
+            source["option_preprocessing"] = "remove_na_and_remap_answer_v1"
     original_count = len(rows)
     if name == "zebralogic":
         rows = [

@@ -101,8 +101,9 @@ if [[ -e "$task_output" || -e "$task_output.launch.log" || -e "$task_output.zip"
   printf 'Output already exists: %s\n' "$task_output" >&2
   exit 2
 fi
+printf 'Commit: %s\nCode: %s\n' "$task_commit" "$task_checkout" >"$task_output.launch.log"
 HANDOFF_WAIT_PID="$task_wait" nohup bash "$task_checkout/scripts/run_backendai_smoke_v2.sh" \
-  "$task_output" "$task_data" "$task_stage" "$task_items" >"$task_output.launch.log" 2>&1 < /dev/null &
+  "$task_output" "$task_data" "$task_stage" "$task_items" >>"$task_output.launch.log" 2>&1 < /dev/null &
 printf 'PID: %s\nCommit: %s\nCode: %s\nResults: %s\nWait for PID: %s\n' \
   "$!" "$task_commit" "$task_checkout" "$task_output" "${task_wait:-none}"
 printf 'Models: Qwen3-4B <-> Qwen3-8B; MMLU-Pro pilot; stage: %s.\n' "$task_stage"

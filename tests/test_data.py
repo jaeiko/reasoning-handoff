@@ -109,3 +109,30 @@ def test_mmlupro_pilot_expansion_preserves_smoke_prefix_and_validation_holdout(t
     assert not {r['id'] for r in load_items(expanded)} & {r['id'] for r in load_items(evaluation)}
     assert [call[1] for call in calls] == ["validation", "validation", "test"]
     assert len({call[2] for call in calls}) == 1
+
+
+def test_mmlupro_removes_placeholders_and_preserves_the_correct_option(tmp_path, monkeypatch):
+    source = [{
+        "question_id": 10, "question": "Which option is correct?",
+        "options": ["First", "N/A", "Correct", "N/A"], "answer": "C",
+    }]
+    monkeypatch.setitem(sys.modules, "datasets", SimpleNamespace(load_dataset=lambda *a, **k: source))
+    path = tmp_path / "pilot.jsonl"
+    prepare("mmlupro", path, 1, 20261022, "pilot")
+    item, = load_items(path)
+    assert item["question"].splitlines()[1:] == ["(A) First", "(B) Correct"]
+    assert item["answer"] == "B"
+    metadata = json.loads(path.with_suffix(".jsonl.meta.json").read_text())
+    assert metadata["source"]["option_preprocessing"] == "remove_na_and_remap_answer_v1"
+
+
+def test_mmlupro_rejects_a_gold_label_pointing_to_a_placeholder(tmp_path, monkeypatch):
+    source = [{
+        "question_id": 10, "question": "Which option is correct?",
+        "options": ["First", "N/A"], "answer": "B",
+    }]
+    monkeypatch.setitem(sys.modules, "datasets", SimpleNamespace(load_dataset=lambda *a, **k: source))
+    path = tmp_path / "invalid.jsonl"
+    with pytest.raises(ValueError, match="정답이 실제 보기에 없습니다"):
+        prepare("mmlupro", path, 1, 20261022, "pilot")
+    assert not path.exists()

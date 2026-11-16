@@ -24,6 +24,8 @@ AIME + ZebraLogic + MMLU-Pro 조합은 수학 고난도 추론, 단계별 제약
 
 자료는 질문과 정답을 함께 저장하지만, 모델 입력은 `question`만 사용한다. LogiQA·ARC의 선택지 순서는 보존한다. ARC의 숫자 선택지 라벨도 A/B/C/D로 임의 바꾸지 않는다.
 
+MMLU-Pro 준비 단계는 공식 평가 코드와 같이 `N/A` 자리표시자를 뺀다. 남은 보기의 순서를 보존하고, 원래 정답 내용에 새 글자 라벨을 배정한다. 이 방식은 입력 메타데이터의 `source.option_preprocessing`에 기록된다. [공식 평가 코드](https://github.com/TIGER-AI-Lab/MMLU-Pro/blob/f418b116db00b065c2aea046518d8fcf74d39872/evaluate_from_local.py#L51-L61)
+
 ZebraLogic은 공백을 정규화한 `puzzle` 문자열의 SHA-256 정수를 5로 나눈 나머지로 그룹을 고정한다. 버킷 0(대략 20%)은 pilot, 나머지는 evaluation이다. 같은 퍼즐의 여러 질문은 함께 배정된다. 정확한 비율은 데이터에 따라 달라지며 selection seed와 limit은 분할 배정을 바꾸지 않는다. 이후 각 풀 안에서만 seed로 섞어 limit만큼 선택한다. `.meta.json`에 `puzzle_sha256_mod5_v1`, 원본/분할 가용 수와 선택 ID를 저장한다.
 
 이 분리 방식이 없는 구버전 ZebraLogic 파일을 본 평가 holdout으로 재사용하지 않는다. 새 파일명으로 준비하고, 이전에 열어 본 파일럿 문항은 필요하면 별도로 제외한다. 이번 CPU 검사는 분할 로직의 fixture 검사이며, 현재 HF 배포본의 다운로드·스키마 검사를 대신하지 않는다.
