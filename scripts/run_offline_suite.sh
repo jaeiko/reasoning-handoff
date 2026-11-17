@@ -17,7 +17,7 @@ if [[ -n "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits)" 
   printf 'GPU is occupied by another process.\n' >&2
   exit 2
 fi
-export PYTHONUNBUFFERED=1
+export PYTHONUNBUFFERED=1 PYTORCH_ALLOC_CONF=expandable_segments:True
 cp "$task_config" "$task_suite/run_config.json"
 git rev-parse HEAD > "$task_suite/code_commit.txt"
 printf 'dataset\titems\tplanned_records\texit_code\trun\n' > "$task_suite/results.tsv"

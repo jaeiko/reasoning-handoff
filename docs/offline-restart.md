@@ -8,6 +8,8 @@
 
 1,024토큰보다 긴 입력은 Transformers의 `prefill_chunk_size=1024`로 전체 입력을 순서대로 처리한다. `generation_seconds`는 모든 입력 구간의 처리를 포함한다. 긴 입력의 `first_forward_seconds`는 첫 구간의 연산 시간이므로 전체 입력 처리 시간으로 해석하지 않는다.
 
+전체 재실행은 `PYTORCH_ALLOC_CONF=expandable_segments:True`를 사용해 긴 입력의 캐시 증가에서 생기는 GPU 메모리 조각화를 줄인다. 이 환경값을 실행 manifest에 기록한다.
+
 이전 실패한 실행의 폴더·ZIP과 재시작 사유를 보존한다. 고정 커밋의 별도 worktree와 새 결과 폴더를 만들고 학교 GPU의 기존 가상환경과 캐시를 사용한다.
 
 ```bash

@@ -171,6 +171,8 @@ def runtime_info():
         "packages": versions,
         "gpu_inventory": gpu_inventory,
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "pytorch_alloc_conf": os.environ.get("PYTORCH_ALLOC_CONF"),
+        "pytorch_cuda_alloc_conf": os.environ.get("PYTORCH_CUDA_ALLOC_CONF"),
         "all_packages": dict(
             sorted(
                 (d.metadata["Name"], d.version)
