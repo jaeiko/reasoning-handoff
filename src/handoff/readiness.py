@@ -25,6 +25,8 @@ def check_solo(directory, output=None):
         return report
     manifest = read_json(directory / "manifest.json")
     plan = read_json(directory / "plan.json")["cases"]
+    record_failures = manifest["config"].get("source_failure_policy") == "record"
+    sample_failures = []
     items = {x["id"]: x for x in read_json(directory / "data_snapshot.json")["items"]}
     cases = {key: c for key, c in planned_cases(manifest["config"], items.values()).items()
              if c["condition"] in ("solo_on", "solo_off")}
@@ -44,22 +46,28 @@ def check_solo(directory, output=None):
         on = case["condition"] == "solo_on"
         spec = ModelSpec(**manifest["models"][row["receiver"]])
         gen = row["generation"]
-        suffix = trace_from_raw(gen["raw_text"], row["prompt"], spec)[1] if on else gen["raw_text"]
+        suffix = trace_from_raw(
+            gen["raw_text"], row["prompt"], spec, allow_empty=record_failures,
+        )[1] if on else gen["raw_text"]
         result = evaluate_output(
             {**gen, "text": suffix or "", "answer_raw_text": suffix or ""},
             items[row["item_id"]], not on, strict=True,
         )
+        issues = sample_failures if record_failures else blockers
         if on and (suffix is None or row.get("trace", {}).get("status") != "complete"):
-            blockers.append({"code": "unclosed_source", "key": case["key"]})
+            issues.append({
+                "code": "empty_source" if row.get("trace", {}).get("status") == "empty"
+                else "unclosed_source", "key": case["key"],
+            })
         if gen["finish_reason"] == "length":
-            blockers.append({"code": "token_limit", "key": case["key"]})
+            issues.append({"code": "token_limit", "key": case["key"]})
         if not result["output_contract_valid"]:
-            blockers.append({"code": "answer_contract", "key": case["key"]})
+            issues.append({"code": "answer_contract", "key": case["key"]})
         if on:
             for ratio in set(manifest["config"]["ratios"] + manifest["config"]["self_ratios"]):
                 cut = row.get("cuts", {}).get(str(ratio))
                 if not cut or "error" in cut:
-                    blockers.append({"code": "missing_cut", "key": case["key"], "ratio": ratio})
+                    issues.append({"code": "missing_cut", "key": case["key"], "ratio": ratio})
     if not cases:
         blockers.append({"code": "no_solo_plan"})
     report = {
@@ -70,6 +78,8 @@ def check_solo(directory, output=None):
         "expected_solo_records": len(cases),
         "present_solo_records": present,
         "blockers": blockers,
+        "sample_failures": sample_failures,
+        "source_failure_policy": manifest["config"].get("source_failure_policy", "abort"),
         "scope": "record_integrity_source_completion_and_final_answer_contract",
         "note": "정답률·추론의 타당성·의미상 정답 노출은 준비 통과 조건이 아닙니다. 실패 사례는 삭제하지 않습니다.",
     }

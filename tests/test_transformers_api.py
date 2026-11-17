@@ -5,7 +5,7 @@ import pytest
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
-from handoff.backend import MockTokenizer, TransformersBackend  # noqa: E402
+from handoff.backend import ContextBudgetError, MockTokenizer, TransformersBackend  # noqa: E402
 from handoff.core import MODELS  # noqa: E402
 
 
@@ -219,3 +219,32 @@ def test_aime_grammar_stops_at_a_valid_three_digit_answer(monkeypatch):
     )
     assert result["raw_text"] == "<answer>777</answer>"
     assert result["finish_reason"] == "answer_closed"
+
+
+def test_context_budget_uses_remaining_positions_and_records_the_limit(monkeypatch):
+    backend = constrained_backend(monkeypatch, "qwen3_1_7b")
+    backend.model.config.max_position_embeddings = 24
+
+    class Endless(transformers.LogitsProcessor):
+        def __call__(self, input_ids, scores):
+            scores.fill_(float("-inf"))
+            scores[0, ord("R")] = 0
+            return scores
+
+    generate = backend.model.generate
+
+    def endless(**kwargs):
+        kwargs["logits_processor"].insert(0, Endless())
+        return generate(**kwargs)
+
+    monkeypatch.setattr(backend.model, "generate", endless)
+    sampling = {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0}
+    result = backend.generate("Q", 40960, 17, sampling, fit_context=True)
+    assert result["output_tokens"] == 23 and result["finish_reason"] == "length"
+    assert result["token_budget"] == {
+        "requested_new_tokens": 40960, "effective_new_tokens": 23, "context_limit": 24,
+    }
+    with pytest.raises(ContextBudgetError):
+        backend.generate("Q" * 24, 40960, 17, sampling, fit_context=True)
+    with pytest.raises(ContextBudgetError):
+        backend.generate("Q", 40960, 17, sampling)

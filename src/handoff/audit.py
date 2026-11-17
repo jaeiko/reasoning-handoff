@@ -21,7 +21,7 @@ from .data import load_items
 from .exposure import exposure_audit
 
 
-def trace_from_raw(raw, prompt, spec):
+def trace_from_raw(raw, prompt, spec, *, allow_empty=False):
     """Return raw trace and answer suffix; None suffix means no valid closed trace."""
     if prompt.rstrip().endswith(spec.opening.rstrip()):
         body = raw
@@ -32,7 +32,7 @@ def trace_from_raw(raw, prompt, spec):
         body = raw[position + len(spec.opening) :]
     end = body.find(spec.closing)
     trace = body[:end] if end >= 0 else body
-    if not trace.strip() or any(marker in trace for marker in CONTROL_MARKERS):
+    if (not trace.strip() and not allow_empty) or any(marker in trace for marker in CONTROL_MARKERS):
         return None, None
     return trace, body[end + len(spec.closing) :] if end >= 0 else None
 
@@ -164,11 +164,28 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                     issue("question_prompt", "원본 질문이 프롬프트와 다릅니다", path)
                 if len(gen["ids"]) != gen["output_tokens"]:
                     issue("output_tokens", "실제 토큰 ID 개수와 출력 길이가 다릅니다", path)
+                if manifest["config"].get("fit_context") and not manifest["synthetic"]:
+                    budget = gen.get("token_budget", {})
+                    requested = manifest["config"][
+                        "provider_max_new_tokens" if on else "receiver_max_new_tokens"
+                    ]
+                    limit = budget.get("context_limit")
+                    effective = budget.get("effective_new_tokens")
+                    if (
+                        type(limit) is not int or type(effective) is not int
+                        or budget.get("requested_new_tokens") != requested
+                        or effective != min(requested, limit - gen["input_tokens"])
+                        or not 0 < gen["output_tokens"] <= effective
+                    ):
+                        issue("token_budget", "기록된 요청 상한과 실제 컨텍스트 예산이 다릅니다", path)
                 if any(isinstance(token, bool) or not isinstance(token, int) or token < 0 for token in gen["ids"]):
                     issue("token_ids", "유효하지 않은 생성 토큰 ID입니다", path)
                 if manifest["synthetic"] and MockTokenizer().decode(gen["ids"]) != raw:
                     issue("mock_decode", "모의 생성 토큰과 원문이 다릅니다", path)
-                trace, suffix = trace_from_raw(raw, prompt, spec) if on else (None, raw)
+                trace, suffix = trace_from_raw(
+                    raw, prompt, spec,
+                    allow_empty=manifest["config"].get("source_failure_policy") == "record",
+                ) if on else (None, raw)
                 actual_answer = extract_answer(suffix) if suffix is not None else None
                 expected = score(actual_answer, item["answer"], item["kind"])
                 if prompt_version == 2:

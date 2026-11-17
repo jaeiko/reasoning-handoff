@@ -3,14 +3,15 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-if (( $# > 4 )); then
-  printf 'Usage: %s [new-output-directory] [existing-items.jsonl|-] [solo|all|online] [pilot-items=2]\n' "$0" >&2
+if (( $# > 5 )); then
+  printf 'Usage: %s [new-output-directory] [existing-items.jsonl|-] [solo|all|online] [pilot-items=2] [config.json]\n' "$0" >&2
   exit 2
 fi
 task_output="${1:-runs/mmlupro_qwen3_4b_8b_v2_$(date -u +%Y%m%dT%H%M%SZ)}"
 task_data="${2:-data/mmlupro_a5000_smoke2.jsonl}"
 task_stage="${3:-solo}"
 task_items="${4:-2}"
+task_config="${5:-configs/pilot_qwen3_4b_8b_v2.json}"
 if [[ ! "$task_items" =~ ^[1-9][0-9]*$ ]]; then
   printf 'Pilot item count must be a positive integer: %s\n' "$task_items" >&2
   exit 2
@@ -53,7 +54,7 @@ trap archive_evidence EXIT
 
 mark_phase prepare
 mkdir -p "$task_output/logs" "$task_output/inputs"
-cp configs/pilot_qwen3_4b_8b_v2.json "$task_output/run_config.json"
+cp "$task_config" "$task_output/run_config.json"
 if [[ -n "${HANDOFF_WAIT_PID:-}" ]]; then
   mark_phase wait_for_previous_run
   python scripts/wait_for_run.py "$HANDOFF_WAIT_PID" \

@@ -120,3 +120,18 @@ def test_gpu_profile_failure_still_archives_evidence(tmp_path):
     with zipfile.ZipFile(Path(str(output) + ".zip")) as z:
         assert json.loads(z.read("pilot/run_status.json"))["exit_code"] == 1
         assert "HANDOFF_DEP_PROFILE" in z.read("pilot/logs/gpu-profile.log").decode()
+
+
+def test_explicit_context_config_is_preserved_in_failure_archive(tmp_path):
+    output = tmp_path / "context"
+    env = dict(os.environ, PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    result = subprocess.run([
+        "bash", str(ROOT / "scripts/run_backendai_smoke_v2.sh"), str(output),
+        str(tmp_path / "missing.jsonl"), "all", "70",
+        str(ROOT / "configs/pilot_qwen3_4b_8b_context.json"),
+    ], env=env, capture_output=True, text=True)
+    assert result.returncode == 2
+    with zipfile.ZipFile(str(output) + ".zip") as archive:
+        config = json.loads(archive.read("context/run_config.json"))
+    assert config["provider_max_new_tokens"] == 40960
+    assert config["fit_context"] is True and config["source_failure_policy"] == "record"

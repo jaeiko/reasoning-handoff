@@ -7,6 +7,10 @@ from .core import MAX_MODEL_PARAMETERS, make_prompt
 from .contracts import FiniteAnswerGrammar, constraint_metadata, domain_values
 
 
+class ContextBudgetError(ValueError):
+    """A request cannot fit within the loaded model's configured context."""
+
+
 class MockTokenizer:
     """가중치 없는 배관 검사 전용. 실제 모델의 성능을 모사하지 않는다."""
 
@@ -43,7 +47,7 @@ class MockBackend:
         }
 
     def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False,
-                 answer_domain=None, thinking=False):
+                 answer_domain=None, thinking=False, fit_context=False):
         thinking = prompt.rstrip().endswith("<think>") or "<|think|>" in prompt
         if thinking:
             trace = "First compare the stated facts.\n\nThen check the alternatives.\n\nConclude."
@@ -138,7 +142,7 @@ class TransformersBackend:
             raise RuntimeError("thinking ON/OFF가 동일한 템플릿을 생성했습니다")
 
     def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False,
-                 answer_domain=None, thinking=False):
+                 answer_domain=None, thinking=False, fit_context=False):
         from transformers import (
             LogitsProcessor,
             LogitsProcessorList,
@@ -155,8 +159,15 @@ class TransformersBackend:
         input_len = inputs["input_ids"].shape[-1]
         model_config = getattr(self.model.config, "text_config", self.model.config)
         limit = getattr(model_config, "max_position_embeddings", self.tokenizer.model_max_length)
+        requested_tokens = max_new_tokens
+        if fit_context:
+            max_new_tokens = min(max_new_tokens, limit - input_len)
+        if max_new_tokens < 1:
+            raise ContextBudgetError(f"입력 {input_len} >= 컨텍스트 한도 {limit}")
         if input_len + max_new_tokens > limit:
-            raise ValueError(f"입력+출력 예산 {input_len + max_new_tokens} > 컨텍스트 한도 {limit}")
+            raise ContextBudgetError(
+                f"입력+출력 예산 {input_len + max_new_tokens} > 컨텍스트 한도 {limit}"
+            )
         tokenization_seconds = time.perf_counter() - started
         closing_ids = self.tokenizer.encode(self.spec.closing, add_special_tokens=False)
         grammar = None
@@ -167,7 +178,7 @@ class TransformersBackend:
                 self.tokenizer, answer_domain, input_len, closing_ids, thinking
             )
             if max_new_tokens < grammar.max_answer_tokens:
-                raise ValueError("토큰 예산이 완전한 답변 태그 생성에 필요한 길이보다 작습니다")
+                raise ContextBudgetError("토큰 예산이 완전한 답변 태그 생성에 필요한 길이보다 작습니다")
 
         class StopThink(StoppingCriteria):
             def __call__(self, input_ids, scores, **kwargs):
@@ -254,6 +265,12 @@ class TransformersBackend:
         }
         if grammar is not None:
             result["answer_constraint"] = constraint_metadata(answer_domain, thinking)
+        if fit_context:
+            result["token_budget"] = {
+                "requested_new_tokens": requested_tokens,
+                "effective_new_tokens": max_new_tokens,
+                "context_limit": limit,
+            }
         return result
 
     def close(self):

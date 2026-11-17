@@ -200,7 +200,7 @@ def find_sequence(ids, needle, start=0):
     return -1
 
 
-def parse_trace(ids, tokenizer, spec, prompt, allow_partial=False):
+def parse_trace(ids, tokenizer, spec, prompt, allow_partial=False, *, allow_empty=False):
     """원래 생성된 토큰열에서 trace만 추출한다. 최종 답변을 절대로 포함하지 않는다."""
     opening = tokenizer.encode(spec.opening, add_special_tokens=False)
     closing = tokenizer.encode(spec.closing, add_special_tokens=False)
@@ -232,6 +232,12 @@ def parse_trace(ids, tokenizer, spec, prompt, allow_partial=False):
         }
     trace_ids = ids[start:end]
     text = tokenizer.decode(trace_ids, skip_special_tokens=False)
+    if not text.strip() and allow_empty:
+        return {
+            "status": "empty", "ids": trace_ids, "text": text,
+            "answer_text": tokenizer.decode(ids[end + len(closing) :], skip_special_tokens=True),
+            "answer_raw_text": tokenizer.decode(ids[end + len(closing) :], skip_special_tokens=False),
+        }
     if not text.strip() or any(x in text for x in CONTROL_MARKERS):
         return {"status": "invalid_trace", "ids": [], "text": text, "answer_text": ""}
     return {

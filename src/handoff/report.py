@@ -104,6 +104,7 @@ def summarize(directory, allow_synthetic=False):
             raise ValueError("생성 원문/전달 기록 검수 실패. audit.json을 확인하세요. 요약을 생성하지 않습니다")
         record_audit = "passed"
     rows = [read_json(p) for p in sorted((directory / "records").glob("*.json"))]
+    rows_by_key = {tuple(row["key"]): row for row in rows}
     if not rows:
         raise ValueError("기록이 없습니다")
     if any(r["fingerprint"] != manifest["fingerprint"] for r in rows):
@@ -316,6 +317,29 @@ def summarize(directory, allow_synthetic=False):
             if r.get("generation", {}).get("peak_allocated_bytes") is not None
         ]
         row["max_receiver_device_peak_allocated_bytes"] = max(memory) if memory else None
+        if condition in ("handoff", "self"):
+            sources = [
+                rows_by_key.get(("solo_on", record["item_id"], provider, record["seed"]), {})
+                .get("generation", {})
+                for record in records
+            ]
+            for field in ("input_tokens", "output_tokens"):
+                values = [source[field] for source in sources if source.get(field) is not None]
+                row["mean_offline_provider_" + field] = statistics.mean(values) if values else None
+            costs = [
+                source["generation_seconds"] + (
+                    record.get("generation", {}).get("generation_seconds") or 0
+                )
+                for record, source in zip(records, sources)
+                if source.get("generation_seconds") is not None
+            ]
+            row["mean_offline_uncached_generation_seconds"] = (
+                statistics.mean(costs) if costs else None
+            )
+            row["offline_uncached_time_n"] = len(costs)
+            row["offline_uncached_time_scope"] = (
+                "full_provider_and_receiver_generation_excludes_loading_and_transfer"
+            )
         donor_tokens = [
             r["donor_generation"]["output_tokens"] for r in records if r.get("donor_generation")
         ]
@@ -365,7 +389,9 @@ def summarize(directory, allow_synthetic=False):
     }
     atomic_json(directory / "summary.json", result)
     with (directory / "summary.csv").open("w", encoding="utf-8", newline="") as handle:
-        fields = [k for k in output[0] if not k.startswith("paired_")]
+        fields = list(dict.fromkeys(
+            key for row in output for key in row if not key.startswith("paired_")
+        ))
         writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(output)

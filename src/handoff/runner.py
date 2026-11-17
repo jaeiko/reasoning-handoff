@@ -16,7 +16,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .backend import create_backend, cuda_memory_snapshot
+from .backend import ContextBudgetError, create_backend, cuda_memory_snapshot
 from .core import (
     MAX_MODEL_PARAMETERS,
     MODELS,
@@ -50,7 +50,10 @@ def validate_config(config):
         "sampling",
         "devices",
     }
-    optional = {"prompt_version", "answer_policy", "model_pair_policy"}
+    optional = {
+        "prompt_version", "answer_policy", "model_pair_policy",
+        "source_failure_policy", "fit_context",
+    }
     if not required <= set(config) or set(config) - required - optional:
         raise ValueError(
             f"설정 키 불일치: 누락 {required - set(config)}, 추가 {set(config) - required - optional}"
@@ -60,6 +63,10 @@ def validate_config(config):
         raise ValueError("prompt_version은 정수 1 또는 2여야 합니다")
     if config.get("answer_policy", "prompt") not in ("prompt", "finite"):
         raise ValueError("answer_policy는 prompt 또는 finite")
+    if config.get("source_failure_policy", "abort") not in ("abort", "record"):
+        raise ValueError("source_failure_policy는 abort 또는 record")
+    if type(config.get("fit_context", False)) is not bool:
+        raise ValueError("fit_context는 boolean이어야 합니다")
     if config.get("answer_policy") == "finite" and version != 2:
         raise ValueError("finite 답변 정책에는 prompt_version=2가 필요합니다")
     if config.get("model_pair_policy", "any") not in ("any", "same_family"):
@@ -234,9 +241,10 @@ class Store:
         return question_prompt(item, self.config.get("prompt_version", 1))
 
     def answer_kwargs(self, item, thinking):
+        options = {"fit_context": True} if self.config.get("fit_context") else {}
         if self.config.get("answer_policy") == "finite":
-            return {"answer_domain": answer_domain(item), "thinking": thinking}
-        return {}
+            options.update(answer_domain=answer_domain(item), thinking=thinking)
+        return options
 
     def event(self, name, **fields):
         event = {
@@ -363,7 +371,10 @@ def offline_solos(store, selected=None):
                             **store.answer_kwargs(item, thinking),
                         )
                         trace = (
-                            parse_trace(output["ids"], model.tokenizer, MODELS[key], prompt)
+                            parse_trace(
+                                output["ids"], model.tokenizer, MODELS[key], prompt,
+                                allow_empty=store.config.get("source_failure_policy") == "record",
+                            )
                             if thinking
                             else None
                         )
@@ -487,13 +498,27 @@ def offline_handoffs(store, selected=None):
                                 False,
                                 prefix,
                             )
-                            output = model.generate(
-                                prompt,
-                                store.config["receiver_max_new_tokens"],
-                                case_seed(seed, item["id"], receiver),
-                                store.config["sampling"]["off"],
-                                **store.answer_kwargs(item, False),
-                            )
+                            try:
+                                output = model.generate(
+                                    prompt,
+                                    store.config["receiver_max_new_tokens"],
+                                    case_seed(seed, item["id"], receiver),
+                                    store.config["sampling"]["off"],
+                                    **store.answer_kwargs(item, False),
+                                )
+                            except ContextBudgetError as error:
+                                if store.config.get("source_failure_policy") != "record":
+                                    raise
+                                store.save(identity, {
+                                    **common,
+                                    "status": "invalid_source",
+                                    "evaluation": {
+                                        "correct": None if item["kind"] == "olympiad" else False,
+                                    },
+                                    "reason": "receiver_context_limit",
+                                    "detail": str(error),
+                                })
+                                continue
                             store.save(
                                 identity,
                                 {
@@ -661,7 +686,8 @@ def online_pair(store, provider, receiver, source, target):
                 scored_output = dict(output)
                 if thinking:
                     parsed = parse_trace(
-                        output["ids"], target.tokenizer, MODELS[receiver], prompt
+                        output["ids"], target.tokenizer, MODELS[receiver], prompt,
+                        allow_empty=store.config.get("source_failure_policy") == "record",
                     )
                     scored_output["text"] = parsed["answer_text"]
                     scored_output["answer_raw_text"] = parsed.get("answer_raw_text", "")
