@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from .backend import MockTokenizer
@@ -245,6 +246,11 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                             or any(marker in cut["text"] for marker in CONTROL_MARKERS)
                         ):
                             issue("source_cut", "제공 cut이 trace의 토큰/문자열 앞부분과 다릅니다", path)
+                        if manifest["config"]["boundary"] == "sentence_budget" and (
+                            cut.get("boundary") != "sentence_budget"
+                            or tokens > math.floor(len(ids) * float(ratio))
+                        ):
+                            issue("source_cut_budget", "부분 trace가 선언된 토큰 예산을 넘었습니다", path)
                     if prompt_version == 2:
                         for cut in row.get("cuts", {}).values():
                             if "error" not in cut and cut.get("exposure") != exposure_audit(

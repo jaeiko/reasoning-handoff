@@ -119,8 +119,8 @@ def validate_config(config):
         raise ValueError("온라인 생성 예산은 양의 정수")
     if len(set(config["online_provider_budgets"])) != len(config["online_provider_budgets"]):
         raise ValueError("온라인 생성 예산은 중복될 수 없습니다")
-    if config["boundary"] not in ("sentence", "token"):
-        raise ValueError("boundary는 sentence 또는 token")
+    if config["boundary"] not in ("sentence", "sentence_budget", "token"):
+        raise ValueError("boundary는 sentence, sentence_budget 또는 token이어야 합니다")
     if set(config["sampling"]) != {"on", "off"}:
         raise ValueError("sampling은 on/off 두 설정이 필요합니다")
     for mode in ("on", "off"):
