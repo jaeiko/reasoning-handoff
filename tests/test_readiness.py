@@ -134,6 +134,7 @@ def test_loaded_parameter_guard_accepts_nominal_8b_and_rejects_oversize(monkeypa
         SimpleNamespace(
             cuda=cuda,
             bfloat16=object(),
+            empty=lambda *a, **k: object(),
             __version__="synthetic",
         ),
     )

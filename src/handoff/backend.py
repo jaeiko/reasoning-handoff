@@ -106,6 +106,8 @@ class TransformersBackend:
                     )
         self.torch, self.spec, self.device = torch, spec, device
         started = time.perf_counter()
+        # Initialize the CUDA allocator before parallel checkpoint loading starts.
+        torch.empty(1, device=device)
         self.tokenizer = AutoTokenizer.from_pretrained(
             spec.repo, revision=spec.revision, trust_remote_code=False
         )
