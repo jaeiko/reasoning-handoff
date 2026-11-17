@@ -52,7 +52,7 @@ def validate_config(config):
     }
     optional = {
         "prompt_version", "answer_policy", "model_pair_policy",
-        "source_failure_policy", "fit_context",
+        "source_failure_policy", "fit_context", "prefill_chunk_size",
     }
     if not required <= set(config) or set(config) - required - optional:
         raise ValueError(
@@ -67,6 +67,9 @@ def validate_config(config):
         raise ValueError("source_failure_policy는 abort 또는 record")
     if type(config.get("fit_context", False)) is not bool:
         raise ValueError("fit_context는 boolean이어야 합니다")
+    chunk = config.get("prefill_chunk_size")
+    if chunk is not None and (type(chunk) is not int or chunk < 1):
+        raise ValueError("prefill_chunk_size는 양의 정수여야 합니다")
     if config.get("answer_policy") == "finite" and version != 2:
         raise ValueError("finite 답변 정책에는 prompt_version=2가 필요합니다")
     if config.get("model_pair_policy", "any") not in ("any", "same_family"):
@@ -242,6 +245,8 @@ class Store:
 
     def answer_kwargs(self, item, thinking):
         options = {"fit_context": True} if self.config.get("fit_context") else {}
+        if self.config.get("prefill_chunk_size"):
+            options["prefill_chunk_size"] = self.config["prefill_chunk_size"]
         if self.config.get("answer_policy") == "finite":
             options.update(answer_domain=answer_domain(item), thinking=thinking)
         return options

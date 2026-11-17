@@ -47,7 +47,7 @@ class MockBackend:
         }
 
     def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False,
-                 answer_domain=None, thinking=False, fit_context=False):
+                 answer_domain=None, thinking=False, fit_context=False, prefill_chunk_size=None):
         thinking = prompt.rstrip().endswith("<think>") or "<|think|>" in prompt
         if thinking:
             trace = "First compare the stated facts.\n\nThen check the alternatives.\n\nConclude."
@@ -142,7 +142,7 @@ class TransformersBackend:
             raise RuntimeError("thinking ON/OFF가 동일한 템플릿을 생성했습니다")
 
     def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False,
-                 answer_domain=None, thinking=False, fit_context=False):
+                 answer_domain=None, thinking=False, fit_context=False, prefill_chunk_size=None):
         from transformers import (
             LogitsProcessor,
             LogitsProcessorList,
@@ -157,6 +157,10 @@ class TransformersBackend:
             self.device
         )
         input_len = inputs["input_ids"].shape[-1]
+        prefill_options = (
+            {"prefill_chunk_size": prefill_chunk_size}
+            if prefill_chunk_size and input_len > prefill_chunk_size else {}
+        )
         model_config = getattr(self.model.config, "text_config", self.model.config)
         limit = getattr(model_config, "max_position_embeddings", self.tokenizer.model_max_length)
         requested_tokens = max_new_tokens
@@ -240,6 +244,7 @@ class TransformersBackend:
                     pad_token_id=self.tokenizer.pad_token_id
                     if self.tokenizer.pad_token_id is not None
                     else self.tokenizer.eos_token_id,
+                    **prefill_options,
                 )
             torch.cuda.synchronize(self.device)
             seconds = time.perf_counter() - started
@@ -271,6 +276,8 @@ class TransformersBackend:
                 "effective_new_tokens": max_new_tokens,
                 "context_limit": limit,
             }
+        if prefill_chunk_size is not None:
+            result["prefill_chunk_size"] = prefill_options.get("prefill_chunk_size")
         return result
 
     def close(self):

@@ -178,6 +178,11 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                         or not 0 < gen["output_tokens"] <= effective
                     ):
                         issue("token_budget", "기록된 요청 상한과 실제 컨텍스트 예산이 다릅니다", path)
+                chunk = manifest["config"].get("prefill_chunk_size")
+                if chunk and not manifest["synthetic"]:
+                    expected_chunk = chunk if gen["input_tokens"] > chunk else None
+                    if gen.get("prefill_chunk_size") != expected_chunk:
+                        issue("prefill_chunk", "기록된 입력 처리 구간 크기가 설정과 다릅니다", path)
                 if any(isinstance(token, bool) or not isinstance(token, int) or token < 0 for token in gen["ids"]):
                     issue("token_ids", "유효하지 않은 생성 토큰 ID입니다", path)
                 if manifest["synthetic"] and MockTokenizer().decode(gen["ids"]) != raw:

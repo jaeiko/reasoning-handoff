@@ -248,3 +248,23 @@ def test_context_budget_uses_remaining_positions_and_records_the_limit(monkeypat
         backend.generate("Q" * 24, 40960, 17, sampling, fit_context=True)
     with pytest.raises(ContextBudgetError):
         backend.generate("Q", 40960, 17, sampling)
+
+
+def test_chunked_long_input_reads_every_token_and_preserves_answer_contract(monkeypatch):
+    backend = constrained_backend(monkeypatch, "qwen3_1_7b")
+    forwards = []
+    handle = backend.model.register_forward_pre_hook(
+        lambda model, args, kwargs: forwards.append(kwargs["input_ids"].shape[-1]),
+        with_kwargs=True,
+    )
+    try:
+        result = backend.generate(
+            "Q" * 25, 64, 17,
+            {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
+            answer_domain={"kind": "choice", "labels": ["A"]}, prefill_chunk_size=8,
+        )
+    finally:
+        handle.remove()
+    assert result["raw_text"] == "<answer>A</answer>"
+    assert result["input_tokens"] == 25 and result["prefill_chunk_size"] == 8
+    assert forwards[:4] == [8, 8, 8, 1] and max(forwards) == 8
