@@ -51,7 +51,7 @@ def test_public_aime_domain_and_numeric_arc_labels():
 
 
 @pytest.mark.parametrize("field,value", [
-    ("prompt_version", True), ("prompt_version", 2.0), ("prompt_version", 3),
+    ("prompt_version", True), ("prompt_version", 2.0), ("prompt_version", 4),
     ("answer_policy", "automatic_repair"),
 ])
 def test_protocol_settings_reject_ambiguous_values(field, value):

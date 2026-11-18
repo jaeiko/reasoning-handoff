@@ -74,9 +74,9 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
     try:
         manifest = read_json(directory / "manifest.json")
         prompt_version = manifest["config"].get("prompt_version", 1)
-        if prompt_version not in (1, 2) or isinstance(prompt_version, bool):
+        if prompt_version not in (1, 2, 3) or isinstance(prompt_version, bool):
             raise ValueError("알 수 없는 프롬프트 버전")
-        if (manifest.get("record_schema_version", 1) >= 3) != (prompt_version == 2):
+        if (manifest.get("record_schema_version", 1) >= 3) != (prompt_version >= 2):
             raise ValueError("기록 스키마와 프롬프트 버전이 일치하지 않습니다")
         plan = read_json(directory / "plan.json")
         if plan["fingerprint"] != manifest["fingerprint"]:
@@ -142,6 +142,28 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
             if any(row.get(k) != case.get(k) for k in fields):
                 issue("case_metadata", "문항/조건이 실행 계획과 다릅니다", path)
             item = items[row["item_id"]]
+            if prompt_version == 3 and not manifest["synthetic"]:
+                timing_fields = []
+                if row["condition"] in ("solo_on", "solo_off"):
+                    timing_fields = ["solo_request_seconds", "solo_prompt_seconds", "trace_parse_seconds"]
+                elif row["condition"] in ("handoff", "self"):
+                    timing_fields = ["handoff_processing_seconds"]
+                    if row["status"] == "completed":
+                        timing_fields.append("receiver_request_seconds")
+                    elif row.get("reason") == "receiver_context_limit":
+                        timing_fields.append("failed_receiver_request_seconds")
+                for field in timing_fields:
+                    value = row.get(field)
+                    if (isinstance(value, bool) or not isinstance(value, (int, float))
+                            or not math.isfinite(value) or value < 0):
+                        issue("request_timing", "실제 요청 시간 기록이 없거나 유효하지 않습니다: " + field, path)
+                if row["condition"] == "solo_on":
+                    for ratio, cut in row.get("cuts", {}).items():
+                        if "error" not in cut:
+                            value = (row.get("cut_processing_seconds") or {}).get(ratio)
+                            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                                    or not math.isfinite(value) or value < 0):
+                                issue("request_timing", "전달문을 자르는 처리 시간이 없습니다", path)
             if item["dataset"] != row["dataset"]:
                 issue("dataset", "원본 문항과 기록의 dataset이 다릅니다", path)
             spec = ModelSpec(**manifest["models"][row["receiver"]])
@@ -196,7 +218,7 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                 ) if on else (None, raw)
                 actual_answer = extract_answer(suffix) if suffix is not None else None
                 expected = score(actual_answer, item["answer"], item["kind"])
-                if prompt_version == 2:
+                if prompt_version >= 2:
                     reconstructed = evaluate_output(
                         {**gen, "text": suffix or "", "answer_raw_text": suffix or ""},
                         item, not on, strict=True,
@@ -254,7 +276,7 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                             or len(cut["token_ids"]) > math.floor(len(ids) * float(ratio))
                         ):
                             issue("source_cut_budget", "부분 trace가 선언된 토큰 예산을 넘었습니다", path)
-                    if prompt_version == 2:
+                    if prompt_version >= 2:
                         for cut in row.get("cuts", {}).values():
                             if "error" not in cut and cut.get("exposure") != exposure_audit(
                                 cut["text"], item["answer"], item["kind"]
@@ -335,7 +357,7 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                         "수신 프롬프트에 동일 prefix가 닫힌 trace로 주입되지 않았습니다",
                         path,
                     )
-                if prompt_version == 2:
+                if prompt_version >= 2:
                     expected_exposure = exposure_audit(prefix["text"], item["answer"], item["kind"])
                     if row.get("exposure") != expected_exposure or row.get(
                         "gold_surface_match"
