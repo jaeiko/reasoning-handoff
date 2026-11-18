@@ -117,3 +117,21 @@ def test_receiver_mode_and_missing_full_provider_cost_raise_alerts(tmp_path, mon
     result = observer.inspect()
     assert "mmlupro:thinking_error" in result["alerts"]
     assert "mmlupro:missing_provider_time" in result["alerts"]
+
+
+def test_prefix_overruns_are_detected_independently_of_old_integrity_audit(tmp_path, monkeypatch):
+    _, run, observer = fixture(tmp_path, monkeypatch)
+    source = record("solo_on")
+    source["trace"]["ids"] = list(range(8))
+    source["cuts"] = {"0.25": {"token_ids": list(range(8)), "tokens": 2}}
+    receiver = record("handoff")
+    receiver.update(ratio=0.25, prefix={"token_ids": list(range(8)), "full_tokens": 8})
+    atomic_json(run / "records/source.json", source)
+    atomic_json(run / "records/receiver.json", receiver)
+    result = observer.inspect()
+    dataset = result["datasets"]["mmlupro"]
+    assert dataset["partial_audit_integrity_ok"] is True
+    assert dataset["partial_audit_prefix_budget_ok"] is None
+    assert dataset["failure_counts"]["budget_error"] == 0
+    assert dataset["failure_counts"]["prefix_budget_error"] == 2
+    assert "mmlupro:prefix_budget_error" in result["alerts"]

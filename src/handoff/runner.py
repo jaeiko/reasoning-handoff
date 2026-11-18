@@ -34,6 +34,7 @@ from .contracts import answer_domain, answer_value_valid
 from .data import load_items
 from .exposure import exposure_audit
 from .plan import planned_cases
+from .prefix_budget import LEGACY_MESSAGE, prefix_budget_policy, validate_prefix_cut
 
 
 def validate_config(config):
@@ -497,6 +498,10 @@ def offline_handoffs(store, selected=None):
                                 )
                                 continue
                             prefix = cut["text"]
+                            validate_prefix_cut(
+                                cut, source["trace"]["ids"], ratio, store.config["boundary"],
+                                trace_text=source["trace"]["text"],
+                            )
                             store.event("request_started", key=identity)
                             prompt = make_prompt(
                                 model.tokenizer,
@@ -738,10 +743,15 @@ def online_pair(store, provider, receiver, source, target):
 
 
 def run(config_path, data_path, output, backend, stage, model=None, provider=None, receiver=None,
-        *, both_directions=False):
+        *, both_directions=False, allow_legacy_boundary=False):
     config = validate_config(read_json(config_path))
     if backend not in ("mock", "transformers") or stage not in ("all", "solo", "handoff", "online"):
         raise ValueError("지원하지 않는 backend 또는 stage")
+    policy = prefix_budget_policy(
+        config, online=stage == "online", allow_legacy_boundary=allow_legacy_boundary,
+    )
+    if not policy["ready"]:
+        raise ValueError(LEGACY_MESSAGE)
     pairs = ()
     if stage == "online":
         if both_directions:
@@ -786,7 +796,8 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
         if metadata.get("content_sha256") and metadata["content_sha256"] != digest(items):
             raise ValueError("자료 파일과 자료 manifest의 해시가 다릅니다")
         store = Store(output, config, items, backend, metadata)
-        store.event("stage_started", stage=stage, model=model, provider=provider, receiver=receiver)
+        store.event("stage_started", stage=stage, model=model, provider=provider, receiver=receiver,
+                    prefix_budget_policy=policy)
         try:
             store.register_plan(pairs)
             if stage in ("solo", "all"):
@@ -794,7 +805,7 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
             if store.strict and stage in ("solo", "handoff", "all"):
                 from .readiness import check_solo
 
-                readiness = check_solo(output)
+                readiness = check_solo(output, allow_legacy_boundary=allow_legacy_boundary)
                 if stage in ("handoff", "all") and not readiness["ready_for_handoff"]:
                     raise ValueError("solo 준비 검사 실패. solo_readiness.json을 확인하세요")
             if stage in ("handoff", "all"):
@@ -806,6 +817,8 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
             audit = audit_run(output, require_complete=False)
             if not audit["integrity_ok"]:
                 raise ValueError("실행 기록 검수 실패. audit.json의 errors를 확인하세요")
+            if audit["prefix_budget_ok"] is False and not policy["legacy_opt_in"]:
+                raise ValueError("부분 풀이 토큰 상한 검사 실패. audit.json을 확인하세요")
         except BaseException as error:
             store.event("stage_failed", stage=stage, error_type=type(error).__name__, message=str(error))
             raise
@@ -815,6 +828,7 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
         "fingerprint": store.fingerprint,
         "backend": backend,
         "stage": stage,
+        "prefix_budget_policy": policy,
     }
 
 

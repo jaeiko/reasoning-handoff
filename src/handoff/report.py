@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import random
 import statistics
 from collections import defaultdict
@@ -351,6 +352,15 @@ def summarize(directory, allow_synthetic=False):
         ]
         row["actual_ratio_min"] = min(actual_ratios) if actual_ratios else None
         row["actual_ratio_max"] = max(actual_ratios) if actual_ratios else None
+        row["actual_ratio_mean"] = statistics.mean(actual_ratios) if actual_ratios else None
+        prefixes = [r for r in records if r.get("prefix") and not online]
+        row["prefix_boundary"] = manifest["config"]["boundary"] if prefixes else None
+        row["prefix_budget_checked"] = len(prefixes)
+        row["prefix_budget_exceeded"] = sum(
+            len(r["prefix"]["token_ids"]) > math.floor(r["prefix"]["full_tokens"] * r["ratio"])
+            for r in prefixes
+        )
+        row["prefix_budget_ok"] = row["prefix_budget_exceeded"] == 0 if prefixes else None
         if condition in ("handoff", "self", "online_handoff") and not ungraded and complete_group:
             for mode in ("off", "on"):
                 baseline_key = (
