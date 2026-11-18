@@ -57,6 +57,7 @@ def test_variants_edit_only_instructions_and_do_not_read_gold():
 
 
 def test_real_path_inspection_distinguishes_empty_from_started_trace():
+    pytest.importorskip("torch")
     for empty in [True, False]:
         result = inspect_case(case(empty), Tokenizer())
         assert result["observed"] == ("empty_closed" if empty else "nonempty_closed")
@@ -87,6 +88,7 @@ def test_unimplemented_on_handoff_cannot_silently_drop_prefix(prefix):
 
 
 def test_prepare_is_frozen_and_never_writes_to_source(tmp_path):
+    pytest.importorskip("torch")
     cases = tmp_path / "cases.json"
     cases.write_text(json.dumps([case()]))
     source = tmp_path / "original"
