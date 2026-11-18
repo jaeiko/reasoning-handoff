@@ -135,3 +135,18 @@ def test_prefix_overruns_are_detected_independently_of_old_integrity_audit(tmp_p
     assert dataset["failure_counts"]["budget_error"] == 0
     assert dataset["failure_counts"]["prefix_budget_error"] == 2
     assert "mmlupro:prefix_budget_error" in result["alerts"]
+
+
+def test_prepared_cached_solos_do_not_make_a_queued_dataset_look_running(tmp_path, monkeypatch):
+    suite, run, observer = fixture(tmp_path, monkeypatch)
+    (suite / "current_dataset.txt").write_text("aime2025")
+    atomic_json(run / "records/source.json", record("solo_on"))
+    result = observer.inspect()
+    assert result["datasets"]["mmlupro"]["saved_records"] == 1
+    assert result["datasets"]["mmlupro"]["state"] == "queued"
+
+
+def test_failed_suite_setup_raises_an_alert(tmp_path, monkeypatch):
+    suite, _, observer = fixture(tmp_path, monkeypatch)
+    atomic_json(suite / "suite_status.json", {"exit_code": 2})
+    assert "suite_nonzero_exit" in observer.inspect()["alerts"]

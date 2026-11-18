@@ -21,6 +21,7 @@ from .contracts import answer_domain, constraint_metadata
 from .data import load_items
 from .exposure import exposure_audit
 from .prefix_budget import BOUNDED_BOUNDARIES, LEGACY_MESSAGE, summarize_prefix_budgets
+from .reuse import audit_solo_reuse
 
 
 def trace_from_raw(raw, prompt, spec, *, allow_empty=False):
@@ -343,6 +344,7 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
             issue("record_validation", f"기록 검수 실패: {error}", path)
 
+    errors.extend(audit_solo_reuse(directory, manifest, records))
     missing = sorted(set(cases) - set(records))
     config = manifest.get("config")
     boundary = config.get("boundary") if isinstance(config, dict) else None

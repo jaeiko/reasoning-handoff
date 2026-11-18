@@ -204,8 +204,10 @@ class Observer:
             status = read(run / "run_status.json") if (run / "run_status.json").exists() else {}
             progress_path = suite / (name + ".progress.json")
             progress = read(progress_path) if progress_path.exists() else {}
+            current = suite / "current_dataset.txt"
+            fallback_state = "queued" if current.exists() and current.read_text().strip() != name else "running"
             reports[name] = {
-                "state": progress.get("state", "running"), "saved_records": len(summaries),
+                "state": progress.get("state", fallback_state), "saved_records": len(summaries),
                 "expected_records": count * 14, "checks": checks,
                 "by_condition": dict(Counter(row["condition"] for row in summaries)),
                 "by_receiver": dict(Counter(row["receiver"] for row in summaries)),
@@ -228,6 +230,8 @@ class Observer:
             if status and status.get("exit_code") != 0 and name not in finished:
                 alerts.append(name + ":nonzero_exit")
         suite_status = read(suite / "suite_status.json") if (suite / "suite_status.json").exists() else {}
+        if suite_status and suite_status.get("exit_code") != 0:
+            alerts.append("suite_nonzero_exit")
         suite_alive = bool(self.suite_start and self.suite_start ==
                            process_start(self.suite_pid, suite)) if self.suite_pid else None
         if self.suite_pid and not suite_alive and not suite_status:
