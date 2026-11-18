@@ -60,8 +60,8 @@ def validate_config(config):
             f"설정 키 불일치: 누락 {required - set(config)}, 추가 {set(config) - required - optional}"
         )
     version = config.get("prompt_version", 1)
-    if isinstance(version, bool) or version not in (1, 2) or not isinstance(version, int):
-        raise ValueError("prompt_version은 정수 1 또는 2여야 합니다")
+    if isinstance(version, bool) or version not in (1, 2, 3) or not isinstance(version, int):
+        raise ValueError("prompt_version은 정수 1, 2 또는 3이어야 합니다")
     if config.get("answer_policy", "prompt") not in ("prompt", "finite"):
         raise ValueError("answer_policy는 prompt 또는 finite")
     if config.get("source_failure_policy", "abort") not in ("abort", "record"):
@@ -71,8 +71,8 @@ def validate_config(config):
     chunk = config.get("prefill_chunk_size")
     if chunk is not None and (type(chunk) is not int or chunk < 1):
         raise ValueError("prefill_chunk_size는 양의 정수여야 합니다")
-    if config.get("answer_policy") == "finite" and version != 2:
-        raise ValueError("finite 답변 정책에는 prompt_version=2가 필요합니다")
+    if config.get("answer_policy") == "finite" and version not in (2, 3):
+        raise ValueError("finite 답변 정책에는 prompt_version=2 또는 3이 필요합니다")
     if config.get("model_pair_policy", "any") not in ("any", "same_family"):
         raise ValueError("model_pair_policy는 any 또는 same_family")
     if (
@@ -221,7 +221,7 @@ class Store:
             atomic_json(
                 manifest,
                 {
-                    "record_schema_version": 3 if config.get("prompt_version", 1) == 2 else 2,
+                    "record_schema_version": 3 if config.get("prompt_version", 1) >= 2 else 2,
                     "fingerprint": self.fingerprint,
                     **self.identity,
                     "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -241,7 +241,7 @@ class Store:
 
     @property
     def strict(self):
-        return self.config.get("prompt_version", 1) == 2
+        return self.config.get("prompt_version", 1) >= 2
 
     def question(self, item):
         return question_prompt(item, self.config.get("prompt_version", 1))
@@ -348,6 +348,88 @@ def solo_key(item, key, seed, thinking):
     return ["solo_on" if thinking else "solo_off", item["id"], key, seed]
 
 
+def record_solo(store, model, key, item, seed, thinking):
+    """One fresh request, shared by ordinary and paired prompt experiments."""
+    identity = solo_key(item, key, seed, thinking)
+    if store.get(identity):
+        return store.get(identity)
+    prompt_started = time.perf_counter()
+    prompt = make_prompt(
+        model.tokenizer, MODELS[key], store.question(item), thinking
+    )
+    prompt_seconds = time.perf_counter() - prompt_started
+    store.event("request_started", key=identity, prompt_version=store.config.get("prompt_version", 1),
+                prompt_digest=digest(prompt))
+    request_started = time.perf_counter()
+    output = model.generate(
+        prompt,
+        store.config["provider_max_new_tokens"]
+        if thinking
+        else store.config["receiver_max_new_tokens"],
+        case_seed(seed, item["id"], key),
+        store.config["sampling"]["on" if thinking else "off"],
+        **store.answer_kwargs(item, thinking),
+    )
+    request_seconds = prompt_seconds + time.perf_counter() - request_started
+    trace_started = time.perf_counter()
+    trace = (
+        parse_trace(
+            output["ids"], model.tokenizer, MODELS[key], prompt,
+            allow_empty=store.config.get("source_failure_policy") == "record",
+        )
+        if thinking
+        else None
+    )
+    trace_seconds = time.perf_counter() - trace_started
+    scored_output = dict(output)
+    if thinking:
+        scored_output["text"] = trace["answer_text"]
+        scored_output["answer_raw_text"] = trace.get("answer_raw_text", "")
+    cuts, cut_seconds = {}, {}
+    if trace and trace["status"] == "complete":
+        for ratio in sorted(
+            set(store.config["ratios"] + store.config["self_ratios"])
+        ):
+            try:
+                cut_started = time.perf_counter()
+                cuts[str(ratio)] = cut_trace(
+                    trace["ids"],
+                    model.tokenizer,
+                    ratio,
+                    store.config["boundary"],
+                )
+                cut_seconds[str(ratio)] = time.perf_counter() - cut_started
+                if store.strict:
+                    cuts[str(ratio)]["exposure"] = exposure_audit(
+                        cuts[str(ratio)]["text"], item["answer"], item["kind"]
+                    )
+            except ValueError as error:
+                cuts[str(ratio)] = {"error": str(error)}
+    store.save(
+        identity,
+        {
+            "status": "completed",
+            "solo_request_seconds": request_seconds if store.backend != "mock" else None,
+            "solo_prompt_seconds": prompt_seconds if store.backend != "mock" else None,
+            "trace_parse_seconds": trace_seconds if store.backend != "mock" else None,
+            "request_time_scope": "prompt_and_backend_request_excludes_logging_grading_loading",
+            "item_id": item["id"],
+            "dataset": item["dataset"],
+            "condition": identity[0],
+            "receiver": key,
+            "provider": None,
+            "seed": seed,
+            "receiver_thinking": thinking,
+            "prompt": prompt,
+            "generation": output,
+            "trace": trace,
+            "cuts": cuts,
+            "cut_processing_seconds": cut_seconds if store.backend != "mock" else None,
+            "evaluation": evaluation(scored_output, item, not thinking, store.strict),
+        },
+    )
+
+
 def offline_solos(store, selected=None):
     for key in selected or store.config["models"]:
         if all(
@@ -362,70 +444,7 @@ def offline_solos(store, selected=None):
             for item in store.items:
                 for seed in store.config["seeds"]:
                     for thinking in (True, False):
-                        identity = solo_key(item, key, seed, thinking)
-                        if store.get(identity):
-                            continue
-                        store.event("request_started", key=identity)
-                        prompt = make_prompt(
-                            model.tokenizer, MODELS[key], store.question(item), thinking
-                        )
-                        output = model.generate(
-                            prompt,
-                            store.config["provider_max_new_tokens"]
-                            if thinking
-                            else store.config["receiver_max_new_tokens"],
-                            case_seed(seed, item["id"], key),
-                            store.config["sampling"]["on" if thinking else "off"],
-                            **store.answer_kwargs(item, thinking),
-                        )
-                        trace = (
-                            parse_trace(
-                                output["ids"], model.tokenizer, MODELS[key], prompt,
-                                allow_empty=store.config.get("source_failure_policy") == "record",
-                            )
-                            if thinking
-                            else None
-                        )
-                        scored_output = dict(output)
-                        if thinking:
-                            scored_output["text"] = trace["answer_text"]
-                            scored_output["answer_raw_text"] = trace.get("answer_raw_text", "")
-                        cuts = {}
-                        if trace and trace["status"] == "complete":
-                            for ratio in sorted(
-                                set(store.config["ratios"] + store.config["self_ratios"])
-                            ):
-                                try:
-                                    cuts[str(ratio)] = cut_trace(
-                                        trace["ids"],
-                                        model.tokenizer,
-                                        ratio,
-                                        store.config["boundary"],
-                                    )
-                                    if store.strict:
-                                        cuts[str(ratio)]["exposure"] = exposure_audit(
-                                            cuts[str(ratio)]["text"], item["answer"], item["kind"]
-                                        )
-                                except ValueError as error:
-                                    cuts[str(ratio)] = {"error": str(error)}
-                        store.save(
-                            identity,
-                            {
-                                "status": "completed",
-                                "item_id": item["id"],
-                                "dataset": item["dataset"],
-                                "condition": identity[0],
-                                "receiver": key,
-                                "provider": None,
-                                "seed": seed,
-                                "receiver_thinking": thinking,
-                                "prompt": prompt,
-                                "generation": output,
-                                "trace": trace,
-                                "cuts": cuts,
-                                "evaluation": evaluation(scored_output, item, not thinking, store.strict),
-                            },
-                        )
+                        record_solo(store, model, key, item, seed, thinking)
         finally:
             model.close()
 
@@ -466,6 +485,7 @@ def offline_handoffs(store, selected=None):
                                 f"(provider={provider!r}, item={item['id']!r}, seed={seed})"
                             )
                         for ratio in ratios:
+                            processing_started = time.perf_counter()
                             condition = "self" if provider == receiver else "handoff"
                             identity = [condition, item["id"], provider, receiver, seed, ratio]
                             if store.get(identity):
@@ -485,6 +505,7 @@ def offline_handoffs(store, selected=None):
                             }
                             cut = source["cuts"].get(str(ratio))
                             if not cut or "error" in cut:
+                                failed_processing = time.perf_counter() - processing_started
                                 store.save(
                                     identity,
                                     {
@@ -496,6 +517,8 @@ def offline_handoffs(store, selected=None):
                                         "reason": source["trace"]["status"]
                                         if not cut
                                         else cut["error"],
+                                        "handoff_processing_seconds": failed_processing
+                                        if store.backend != "mock" else None,
                                     },
                                 )
                                 continue
@@ -516,7 +539,10 @@ def offline_handoffs(store, selected=None):
                                 trace_text=source["trace"]["text"],
                                 tokenizer=tokenizers[provider],
                             )
-                            store.event("request_started", key=identity)
+                            processing_before_log = time.perf_counter() - processing_started
+                            store.event("request_started", key=identity,
+                                        prompt_version=store.config.get("prompt_version", 1))
+                            prompt_started = time.perf_counter()
                             prompt = make_prompt(
                                 model.tokenizer,
                                 MODELS[receiver],
@@ -524,6 +550,10 @@ def offline_handoffs(store, selected=None):
                                 False,
                                 prefix,
                             )
+                            # Durable event logging is outside the request measurement.
+                            processing_seconds = time.perf_counter() - prompt_started
+                            processing_seconds += processing_before_log
+                            request_started = time.perf_counter()
                             try:
                                 output = model.generate(
                                     prompt,
@@ -532,6 +562,7 @@ def offline_handoffs(store, selected=None):
                                     store.config["sampling"]["off"],
                                     **store.answer_kwargs(item, False),
                                 )
+                                receiver_request_seconds = time.perf_counter() - request_started
                             except ContextBudgetError as error:
                                 if store.config.get("source_failure_policy") != "record":
                                     raise
@@ -543,6 +574,10 @@ def offline_handoffs(store, selected=None):
                                     },
                                     "reason": "receiver_context_limit",
                                     "detail": str(error),
+                                    "handoff_processing_seconds": processing_seconds
+                                    if store.backend != "mock" else None,
+                                    "failed_receiver_request_seconds": time.perf_counter()
+                                    - request_started if store.backend != "mock" else None,
                                 })
                                 continue
                             store.save(
@@ -559,6 +594,10 @@ def offline_handoffs(store, selected=None):
                                         "generation_seconds"
                                     ],
                                     "generation": output,
+                                    "receiver_request_seconds": receiver_request_seconds
+                                    if store.backend != "mock" else None,
+                                    "handoff_processing_seconds": processing_seconds
+                                    if store.backend != "mock" else None,
                                     "evaluation": evaluation(output, item, strict=store.strict),
                                     "gold_surface_match": exposure_flag(
                                         prefix, item["answer"], item["kind"]

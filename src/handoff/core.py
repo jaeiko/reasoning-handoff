@@ -149,7 +149,7 @@ def question_prompt(item, version=1):
     validate_text(item["question"])
     if version == 1:
         return item["question"] + "\n\nReturn your final answer as <answer>...</answer>."
-    if version != 2:
+    if version not in (2, 3):
         raise ValueError("지원하지 않는 질문 프롬프트 버전")
     if item["kind"] == "choice":
         from .contracts import choice_labels
@@ -160,13 +160,21 @@ def question_prompt(item, version=1):
         target, detail = "a single integer", " Do not include units or a derivation."
     else:
         target, detail = "only the final answer", ""
-    return (
-        item["question"] + "\n\nReturn " + target + "." + detail
+    suffix = (
+        "\n\nReturn " + target + "." + detail
         + " After any internal thinking, your final response must be exactly "
         "<answer>VALUE</answer>, replacing VALUE with your answer. "
         "Do not output explanations, reasoning steps, Markdown, or any other text "
         "outside this final answer."
     )
+    if version == 3:
+        # Exactly the tested remove_reasoning_ban intervention; never edit task text.
+        suffix = suffix.replace(
+            "Do not output explanations, reasoning steps, Markdown, or any other text "
+            "outside this final answer.",
+            "Do not output Markdown or any other text outside the final answer.",
+        ).replace("Do not include units or a derivation.", "Do not include units.")
+    return item["question"] + suffix
 
 
 def make_prompt(tokenizer, spec, question, thinking, prefix=None):

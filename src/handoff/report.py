@@ -50,7 +50,7 @@ def group_key(row):
     )
 
 
-def paired_comparison(records, baselines, seeds, excluded_item_ids=frozenset()):
+def paired_comparison(records, baselines, seeds, excluded_item_ids=frozenset(), item_groups=None):
     """Report both accuracies and their paired difference on identical items/seeds."""
     paired = defaultdict(list)
     item_ids = {r["item_id"] for r in records}
@@ -68,10 +68,23 @@ def paired_comparison(records, baselines, seeds, excluded_item_ids=frozenset()):
             (current["seed"], bool(before["evaluation"]["correct"]),
              bool(current["evaluation"]["correct"]))
         )
-    complete = [v for v in paired.values() if {seed for seed, _, _ in v} == seeds]
+    complete_ids = [key for key, v in paired.items() if {seed for seed, _, _ in v} == seeds]
+    complete = [paired[key] for key in complete_ids]
     stats = paired_bootstrap(
         [statistics.mean(int(b) - int(a) for _, a, b in pairs) for pairs in complete]
     )
+    if stats and item_groups:
+        clusters = defaultdict(list)
+        for item_id in complete_ids:
+            clusters[item_groups[item_id]].append(statistics.mean(
+                int(b) - int(a) for _, a, b in paired[item_id]))
+        units = [(sum(values), len(values)) for values in clusters.values()]
+        stats.update(resampling_unit="puzzle_group", n_puzzle_groups=len(units), ci95=None)
+        if len(units) > 1:
+            rng = random.Random(1729)
+            samples = [rng.choices(units, k=len(units)) for _ in range(5000)]
+            values = sorted(sum(v for v, _ in draw) / sum(n for _, n in draw) for draw in samples)
+            stats["ci95"] = [values[125], values[4875]]
     if stats:
         transitions = defaultdict(int)
         for pairs in complete:
@@ -106,6 +119,9 @@ def summarize(directory, allow_synthetic=False):
         record_audit = "passed"
     rows = [read_json(p) for p in sorted((directory / "records").glob("*.json"))]
     rows_by_key = {tuple(row["key"]): row for row in rows}
+    snapshot = directory / "data_snapshot.json"
+    item_groups = {i["id"]: i["puzzle_group_id"] for i in read_json(snapshot)["items"]
+                   if i.get("puzzle_group_id")} if snapshot.exists() else {}
     if not rows:
         raise ValueError("기록이 없습니다")
     if any(r["fingerprint"] != manifest["fingerprint"] for r in rows):
@@ -185,13 +201,16 @@ def summarize(directory, allow_synthetic=False):
             if r["condition"] in ("solo_on", "online_solo_on")
             and r["status"] == "completed" and r.get("generation")
         ]
-        complete_traces = sum(
+        trace_states = [
             trace_from_raw(
                 r["generation"]["raw_text"], r["prompt"],
                 ModelSpec(**manifest["models"][r["receiver"]]),
-            )[1] is not None
+                allow_empty=True,
+            )
             for r in thinking_records
-        )
+        ]
+        complete_traces = sum(bool(trace and trace.strip()) and suffix is not None
+                              for trace, suffix in trace_states)
         # Primary accuracy retains invalid_source failures and all selected items.
         accuracy_unfiltered = (
             None
@@ -273,6 +292,11 @@ def summarize(directory, allow_synthetic=False):
             ),
             "trace_complete_count": complete_traces,
             "trace_completion_n": len(thinking_records),
+            "empty_trace_count": sum(trace is not None and not trace.strip()
+                                     and suffix is not None for trace, suffix in trace_states),
+            "unfinished_trace_count": sum(trace is not None and suffix is None
+                                          for trace, suffix in trace_states),
+            "invalid_trace_count": sum(trace is None for trace, _ in trace_states),
             # 1,000 토큰 초과 (완료 기록만 집계)
             "over_1000_tokens_count": sum(
                 r["evaluation"].get("over_1000_tokens", False)
@@ -342,6 +366,39 @@ def summarize(directory, allow_synthetic=False):
             row["offline_uncached_time_scope"] = (
                 "full_provider_and_receiver_generation_excludes_loading_and_transfer"
             )
+            for field in ("input_tokens", "output_tokens"):
+                totals = [source.get(field, 0) + record.get("generation", {}).get(field, 0)
+                          for record, source in zip(records, sources)]
+                row["mean_offline_total_" + field] = statistics.mean(totals) if totals else None
+            requests = []
+            for record in records:
+                source_record = rows_by_key.get(
+                    ("solo_on", record["item_id"], provider, record["seed"]), {})
+                duration = source_record.get("solo_request_seconds")
+                processing = record.get("handoff_processing_seconds")
+                receiver_duration = record.get("receiver_request_seconds")
+                if record["status"] != "completed":
+                    receiver_duration = record.get("failed_receiver_request_seconds", 0)
+                if duration is not None and processing is not None and receiver_duration is not None:
+                    requests.append(duration + processing + receiver_duration
+                                    + (source_record.get("trace_parse_seconds") or 0)
+                                    + (source_record.get("cut_processing_seconds") or {}).get(
+                                        str(record["ratio"]), 0))
+            row["mean_offline_uncached_request_seconds"] = statistics.mean(requests) if requests else None
+            row["offline_uncached_request_n"] = len(requests)
+            row["offline_request_time_scope"] = (
+                "sum_of_separately_measured_provider_request_cut_and_receiver_request_not_online_wall_time"
+            )
+        if online:
+            for field in ("input_tokens", "output_tokens"):
+                totals = [(r.get("donor_generation") or {}).get(field, 0)
+                          + (r.get("generation") or {}).get(field, 0) for r in records]
+                row["mean_online_total_" + field] = statistics.mean(totals) if totals else None
+        if condition in ("solo_on", "solo_off"):
+            requests = [r["solo_request_seconds"] for r in records
+                        if r.get("solo_request_seconds") is not None]
+            row["mean_solo_request_seconds"] = statistics.mean(requests) if requests else None
+            row["solo_request_time_n"] = len(requests)
         donor_tokens = [
             r["donor_generation"]["output_tokens"] for r in records if r.get("donor_generation")
         ]
@@ -377,9 +434,10 @@ def summarize(directory, allow_synthetic=False):
                     baseline_key, set()
                 ):
                     continue
-                row["paired_vs_solo_" + mode] = paired_comparison(records, baselines, seeds)
+                row["paired_vs_solo_" + mode] = paired_comparison(
+                    records, baselines, seeds, item_groups=item_groups or None)
                 row["paired_excluding_gold_surface_match_vs_solo_" + mode] = paired_comparison(
-                    records, baselines, seeds, exposed_item_ids
+                    records, baselines, seeds, exposed_item_ids, item_groups=item_groups or None
                 )
         output.append(row)
     result = {
