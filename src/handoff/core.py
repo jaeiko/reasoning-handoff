@@ -339,7 +339,7 @@ def cut_trace(ids, tokenizer, ratio, boundary="sentence_budget"):
     }
     if boundary == "sentence_budget":
         cut["boundary_fallback"] = fallback
-    validate_prefix_cut(cut, ids, ratio, boundary, trace_text=text)
+    validate_prefix_cut(cut, ids, ratio, boundary, trace_text=text, tokenizer=tokenizer)
     return cut
 
 

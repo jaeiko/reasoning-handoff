@@ -16,7 +16,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .backend import ContextBudgetError, create_backend, cuda_memory_snapshot
+from .backend import ContextBudgetError, MockTokenizer, create_backend, cuda_memory_snapshot
 from .core import (
     MAX_MODEL_PARAMETERS,
     MODELS,
@@ -432,6 +432,7 @@ def offline_solos(store, selected=None):
 
 def offline_handoffs(store, selected=None):
     # 제공 모델의 가중치는 필요 없다. 저장된 원래 토큰 경계와 prefix를 재사용한다.
+    tokenizers = {}
     for receiver in selected or store.config["models"]:
         planned = planned_cases(store.config, store.items).values()
         targets = [
@@ -450,6 +451,7 @@ def offline_handoffs(store, selected=None):
                             f"(provider={provider!r}, item={item['id']!r}, seed={seed})"
                         )
         model = initialize_model(store, receiver)
+        tokenizers[receiver] = model.tokenizer
         try:
             for provider in store.config["models"]:
                 ratios = (
@@ -498,9 +500,21 @@ def offline_handoffs(store, selected=None):
                                 )
                                 continue
                             prefix = cut["text"]
+                            if provider not in tokenizers:
+                                if store.backend == "mock":
+                                    tokenizers[provider] = MockTokenizer()
+                                else:
+                                    from transformers import AutoTokenizer
+
+                                    spec = MODELS[provider]
+                                    tokenizers[provider] = AutoTokenizer.from_pretrained(
+                                        spec.repo, revision=spec.revision,
+                                        trust_remote_code=False,
+                                    )
                             validate_prefix_cut(
                                 cut, source["trace"]["ids"], ratio, store.config["boundary"],
                                 trace_text=source["trace"]["text"],
+                                tokenizer=tokenizers[provider],
                             )
                             store.event("request_started", key=identity)
                             prompt = make_prompt(

@@ -117,15 +117,18 @@ def test_independent_audit_uses_original_ids_not_a_fabricated_length(tmp_path, b
     assert "source_cut_budget" in {e["code"] for e in audit["errors"]}
 
 
-def test_receiver_never_generates_from_an_invalid_cached_prefix(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mutation", ["over_cap", "text_mismatch"])
+def test_receiver_never_generates_from_an_invalid_cached_prefix(tmp_path, monkeypatch, mutation):
     output = tmp_path / "run"
     run(CONFIG, DATA, output, "mock", "solo")
     for path in (output / "records").glob("*.json"):
         row = json.loads(path.read_text())
         if row["condition"] == "solo_on":
             for cut in row["cuts"].values():
-                cut.update(token_ids=row["trace"]["ids"], text=row["trace"]["text"],
-                           tokens=len(row["trace"]["ids"]), actual_ratio=1)
+                cut["text"] = row["trace"]["text"]
+                if mutation == "over_cap":
+                    cut.update(token_ids=row["trace"]["ids"],
+                               tokens=len(row["trace"]["ids"]), actual_ratio=1)
             path.write_text(json.dumps(row))
     # Bypass readiness to exercise the last check at the actual receiver boundary.
     monkeypatch.setattr("handoff.readiness.check_solo", lambda *a, **k: {"ready_for_handoff": True})
@@ -135,7 +138,7 @@ def test_receiver_never_generates_from_an_invalid_cached_prefix(tmp_path, monkey
         pytest.fail("invalid cached prefix reached receiver generation")
 
     monkeypatch.setattr(MockBackend, "generate", forbidden)
-    with pytest.raises(ValueError, match="토큰 상한"):
+    with pytest.raises(ValueError, match="토큰 상한|전달 문자열"):
         run(CONFIG, DATA, output, "mock", "handoff")
     assert all(json.loads(p.read_text())["condition"] in ("solo_on", "solo_off")
                for p in (output / "records").glob("*.json"))

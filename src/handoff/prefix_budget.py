@@ -27,7 +27,7 @@ def prefix_budget_policy(config, *, online=False, allow_legacy_boundary=False):
     }
 
 
-def validate_prefix_cut(cut, trace_ids, ratio, boundary, *, trace_text=None):
+def validate_prefix_cut(cut, trace_ids, ratio, boundary, *, trace_text=None, tokenizer=None):
     """Check original-token length and provenance before a receiver request."""
     full = len(trace_ids)
     ids = cut.get("token_ids")
@@ -46,6 +46,8 @@ def validate_prefix_cut(cut, trace_ids, ratio, boundary, *, trace_text=None):
         raise ValueError("부분 풀이의 토큰 수·원본 앞부분·절단 설정이 일치하지 않습니다")
     if boundary in BOUNDED_BOUNDARIES and count > math.floor(full * ratio):
         raise ValueError("부분 풀이가 요청 토큰 상한을 넘었습니다")
+    if tokenizer is not None and tokenizer.decode(ids, skip_special_tokens=False) != cut["text"]:
+        raise ValueError("전달 문자열이 제공 모델의 원본 부분 토큰을 해독한 결과와 다릅니다")
 
 
 def summarize_prefix_budgets(records, boundary):
