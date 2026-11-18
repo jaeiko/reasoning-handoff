@@ -171,6 +171,11 @@ def question_prompt(item, version=1):
 
 def make_prompt(tokenizer, spec, question, thinking, prefix=None):
     validate_text(question)
+    if thinking and prefix is not None:
+        raise ValueError(
+            "수신 ON과 풀이 이식을 함께 사용하는 경로는 아직 지원하지 않습니다. "
+            "전달문을 무시한 실험을 막기 위해 실행을 중단합니다"
+        )
     if prefix:
         validate_text(prefix)
     base = tokenizer.apply_chat_template(
