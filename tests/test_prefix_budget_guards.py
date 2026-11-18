@@ -144,12 +144,13 @@ def test_receiver_never_generates_from_an_invalid_cached_prefix(tmp_path, monkey
                for p in (output / "records").glob("*.json"))
 
 
-def test_malformed_cuts_remain_a_reported_audit_failure(tmp_path):
+@pytest.mark.parametrize("field,value", [("cuts", None), ("trace", ["bad trace"])])
+def test_malformed_source_fields_remain_a_reported_audit_failure(tmp_path, field, value):
     output = tmp_path / "run"
     run(CONFIG, DATA, output, "mock", "solo")
     path, row = next((p, r) for p in (output / "records").glob("*.json")
                      if (r := json.loads(p.read_text()))["condition"] == "solo_on")
-    row["cuts"] = None
+    row[field] = value
     path.write_text(json.dumps(row))
     audit = audit_run(output, require_complete=False)
     assert not audit["integrity_ok"]

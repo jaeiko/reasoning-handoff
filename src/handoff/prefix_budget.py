@@ -58,8 +58,12 @@ def summarize_prefix_budgets(records, boundary):
         name: {"checked": 0, "partial": 0, "over_budget": 0, "partial_over_budget": 0}
         for name in ("handoff", "self")
     }
+    def source_key(row, model_field):
+        # Bad JSON field types must be reported by audit, not crash this summary.
+        return tuple(str(row.get(k)) for k in ("item_id", model_field, "seed"))
+
     by_source = {
-        (r.get("item_id"), r.get("receiver"), r.get("seed")): r
+        source_key(r, "receiver"): r
         for r in records if r.get("condition") == "solo_on"
     }
     examples, unverifiable = [], 0
@@ -92,7 +96,10 @@ def summarize_prefix_budgets(records, boundary):
 
     for row in records:
         if row.get("condition") == "solo_on":
-            trace = row.get("trace") or {}
+            trace = row.get("trace")
+            if not isinstance(trace, dict):
+                unverifiable += 1
+                continue
             ids = trace.get("ids")
             if trace.get("status") != "complete" or not isinstance(ids, list):
                 continue
@@ -101,6 +108,9 @@ def summarize_prefix_budgets(records, boundary):
                 unverifiable += 1
                 continue
             for ratio, cut in cuts.items():
+                if not isinstance(cut, dict):
+                    unverifiable += 1
+                    continue
                 if isinstance(cut, dict) and "error" not in cut:
                     try:
                         ratio = float(ratio)
@@ -108,9 +118,10 @@ def summarize_prefix_budgets(records, boundary):
                         unverifiable += 1
                         continue
                     add(source, row, cut, len(ids), ratio, "source_cut")
-        elif row.get("condition") in receivers and row.get("status") == "completed":
-            donor = by_source.get((row.get("item_id"), row.get("provider"), row.get("seed")), {})
-            ids = (donor.get("trace") or {}).get("ids")
+        elif row.get("condition") in ("handoff", "self") and row.get("status") == "completed":
+            donor = by_source.get(source_key(row, "provider"), {})
+            trace = donor.get("trace")
+            ids = trace.get("ids") if isinstance(trace, dict) else None
             if not isinstance(ids, list) or not isinstance(row.get("prefix"), dict):
                 unverifiable += 1
                 continue

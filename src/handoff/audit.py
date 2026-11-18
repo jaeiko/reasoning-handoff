@@ -344,7 +344,8 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
             issue("record_validation", f"기록 검수 실패: {error}", path)
 
     missing = sorted(set(cases) - set(records))
-    boundary = manifest.get("config", {}).get("boundary")
+    config = manifest.get("config")
+    boundary = config.get("boundary") if isinstance(config, dict) else None
     prefix_budget = summarize_prefix_budgets(records.values(), boundary)
     if boundary == "sentence":
         warnings.append({"code": "legacy_unbounded_boundary", "message": LEGACY_MESSAGE})
