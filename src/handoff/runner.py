@@ -810,6 +810,13 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
         if metadata.get("content_sha256") and metadata["content_sha256"] != digest(items):
             raise ValueError("자료 파일과 자료 manifest의 해시가 다릅니다")
         store = Store(output, config, items, backend, metadata)
+        manifest = read_json(store.path / "manifest.json")
+        if manifest.get("solo_reuse") or (store.path / "solo_reuse.json").exists():
+            from .reuse import audit_solo_reuse
+
+            records = {p.stem: read_json(p) for p in (store.path / "records").glob("*.json")}
+            if audit_solo_reuse(store.path, manifest, records):
+                raise ValueError("재사용한 단독 결과의 원본 검사가 실패했습니다. 새 생성 전에 중단합니다")
         store.event("stage_started", stage=stage, model=model, provider=provider, receiver=receiver,
                     prefix_budget_policy=policy)
         try:

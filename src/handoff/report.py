@@ -212,6 +212,7 @@ def summarize(directory, allow_synthetic=False):
             "ratio": ratio,
             "budget": budget,
             "n_records": len(records),
+            "reused_generation_records": sum(bool(r.get("generation_origin")) for r in records),
             "expected_records": expected,
             "complete_group": complete_group,
             "n_questions": n_questions,

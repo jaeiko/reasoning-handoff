@@ -61,9 +61,18 @@ def main(argv=None):
     readiness.add_argument("--output", help="기본: 실행 폴더의 solo_readiness.json")
     readiness.add_argument("--allow-legacy-boundary", action="store_true",
                            help="상한 위반을 보고하면서 구버전 재현 준비만 허용")
+    rebuild = sub.add_parser("rebuild-solos", help="단독 원문·비용·실패를 보존해 새 전달문 만들기")
+    rebuild.add_argument("--source", required=True)
+    rebuild.add_argument("--source-code", required=True)
+    rebuild.add_argument("--config", required=True)
+    rebuild.add_argument("--output", required=True)
     args = parser.parse_args(argv)
     if args.command == "doctor":
         result = doctor()
+    elif args.command == "rebuild-solos":
+        from .reuse import rebuild_solos
+
+        result = rebuild_solos(args.source, args.output, args.config, args.source_code)
     elif args.command == "preflight":
         result = preflight(args.config, args.provider, args.receiver, args.dependency_profile,
                            verify_residency=args.verify_residency,
