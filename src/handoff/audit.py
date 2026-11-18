@@ -20,6 +20,7 @@ from .core import (
 from .contracts import answer_domain, constraint_metadata
 from .data import load_items
 from .exposure import exposure_audit
+from .prefix_budget import BOUNDED_BOUNDARIES, LEGACY_MESSAGE, summarize_prefix_budgets
 
 
 def trace_from_raw(raw, prompt, spec, *, allow_empty=False):
@@ -246,9 +247,10 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                             or any(marker in cut["text"] for marker in CONTROL_MARKERS)
                         ):
                             issue("source_cut", "제공 cut이 trace의 토큰/문자열 앞부분과 다릅니다", path)
-                        if manifest["config"]["boundary"] == "sentence_budget" and (
-                            cut.get("boundary") != "sentence_budget"
+                        if manifest["config"]["boundary"] in BOUNDED_BOUNDARIES and (
+                            cut.get("boundary") != manifest["config"]["boundary"]
                             or tokens > math.floor(len(ids) * float(ratio))
+                            or len(cut["token_ids"]) > math.floor(len(ids) * float(ratio))
                         ):
                             issue("source_cut_budget", "부분 trace가 선언된 토큰 예산을 넘었습니다", path)
                     if prompt_version == 2:
@@ -342,13 +344,26 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
             issue("record_validation", f"기록 검수 실패: {error}", path)
 
     missing = sorted(set(cases) - set(records))
+    config = manifest.get("config")
+    boundary = config.get("boundary") if isinstance(config, dict) else None
+    prefix_budget = summarize_prefix_budgets(records.values(), boundary)
+    if boundary == "sentence":
+        warnings.append({"code": "legacy_unbounded_boundary", "message": LEGACY_MESSAGE})
+    if prefix_budget["compliant"] is False:
+        warnings.append({
+            "code": "prefix_budget_exceeded",
+            "message": "실제 전달량이 요청 상한을 넘었습니다. 정확한 비율별 효과로 해석하지 마세요.",
+        })
     result = {
         "audit_schema_version": 1,
         "fingerprint": manifest.get("fingerprint"),
         "synthetic": manifest.get("synthetic"),
         "integrity_ok": not errors,
         "complete": bool(cases) and not missing,
-        "ok": not errors and (not require_complete or (bool(cases) and not missing)),
+        "ok": not errors and prefix_budget["compliant"] is not False
+        and (not require_complete or (bool(cases) and not missing)),
+        "prefix_budget_ok": prefix_budget["compliant"],
+        "prefix_budget": prefix_budget,
         "expected_records": len(cases),
         "actual_records": len(records),
         "counts": counts,

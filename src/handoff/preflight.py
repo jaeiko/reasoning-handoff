@@ -8,6 +8,7 @@ import shutil
 from .backend import create_backend, cuda_memory_snapshot
 from .core import MODELS, make_prompt, parse_trace, read_json
 from .runner import runtime_info, validate_config, warm_backend
+from .prefix_budget import LEGACY_MESSAGE, prefix_budget_policy
 
 
 DEPENDENCY_PROFILES = {"gpu": "13.0", "gpu-cu128": "12.8"}
@@ -61,7 +62,7 @@ def check_template(spec, tokenizer):
 
 
 def preflight(config_path, provider=None, receiver=None, dependency_profile="gpu",
-              *, verify_residency=False):
+              *, verify_residency=False, allow_legacy_boundary=False):
     if dependency_profile not in DEPENDENCY_PROFILES:
         raise ValueError(f"지원하지 않는 의존성 프로필: {dependency_profile}")
     config = validate_config(read_json(config_path))
@@ -72,6 +73,15 @@ def preflight(config_path, provider=None, receiver=None, dependency_profile="gpu
     selected = [provider, receiver] if provider else config["models"]
     if any(k not in config["models"] for k in selected):
         raise ValueError("설정에 없는 모델")
+    policy = prefix_budget_policy(
+        config, online=bool(provider), allow_legacy_boundary=allow_legacy_boundary,
+    )
+    if not policy["ready"]:
+        return {
+            "ready": False, "scope": "prefix_budget_policy_before_gpu_or_download",
+            "prefix_budget_policy": policy, "errors": [LEGACY_MESSAGE],
+            "warnings": [], "models": [], "devices": [],
+        }
     result = {
         "ready": False,
         "scope": "preflight_residency_and_short_warmup" if verify_residency
@@ -83,10 +93,13 @@ def preflight(config_path, provider=None, receiver=None, dependency_profile="gpu
         "errors": [],
         "warnings": [],
         "models": [],
+        "prefix_budget_policy": policy,
         "devices": [],
         "working_directory_free_bytes": shutil.disk_usage(os.getcwd()).free,
     }
     errors = result["errors"]
+    if policy["legacy_opt_in"]:
+        result["warnings"].append(LEGACY_MESSAGE)
     errors.extend(dependency_errors(dependency_profile))
     try:
         import torch

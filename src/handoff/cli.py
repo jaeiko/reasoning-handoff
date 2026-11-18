@@ -21,6 +21,8 @@ def main(argv=None):
     check.add_argument("--provider", choices=MODELS)
     check.add_argument("--receiver", choices=MODELS)
     check.add_argument("--verify-residency", action="store_true", help="두 모델 적재·짧은 워밍업")
+    check.add_argument("--allow-legacy-boundary", action="store_true",
+                       help="구버전 sentence 재현 전용; 부분 풀이 토큰 상한을 보장하지 않음")
     check.add_argument("--output", default="runs/environment/preflight.json")
     check.add_argument("--dependency-profile", choices=DEPENDENCY_PROFILES, default="gpu",
                        help="gpu: CUDA 13 (torch 2.14.1), gpu-cu128: CUDA 12.8 (torch 2.11.0); "
@@ -42,6 +44,8 @@ def main(argv=None):
     execution.add_argument("--receiver", choices=MODELS)
     execution.add_argument("--both-directions", action="store_true",
                            help="설정의 두 모델을 함께 적재하고 양방향을 같은 프로세스에서 실행")
+    execution.add_argument("--allow-legacy-boundary", action="store_true",
+                           help="구버전 sentence 재현 전용; 새 실험에서는 사용하지 않음")
     report = sub.add_parser("summarize", help="문제 단위 대응 비교")
     report.add_argument("directory")
     report.add_argument("--allow-synthetic", action="store_true")
@@ -55,12 +59,15 @@ def main(argv=None):
     readiness = sub.add_parser("check-solo", help="단독 답 형식·소스 완결·cut 준비 상태 검사")
     readiness.add_argument("directory")
     readiness.add_argument("--output", help="기본: 실행 폴더의 solo_readiness.json")
+    readiness.add_argument("--allow-legacy-boundary", action="store_true",
+                           help="상한 위반을 보고하면서 구버전 재현 준비만 허용")
     args = parser.parse_args(argv)
     if args.command == "doctor":
         result = doctor()
     elif args.command == "preflight":
         result = preflight(args.config, args.provider, args.receiver, args.dependency_profile,
-                           verify_residency=args.verify_residency)
+                           verify_residency=args.verify_residency,
+                           allow_legacy_boundary=args.allow_legacy_boundary)
         atomic_json(args.output, result)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if not result["ready"]:
@@ -83,6 +90,7 @@ def main(argv=None):
             args.provider,
             args.receiver,
             both_directions=args.both_directions,
+            allow_legacy_boundary=args.allow_legacy_boundary,
         )
     elif args.command == "summarize":
         result = summarize(args.directory, args.allow_synthetic)
@@ -96,7 +104,8 @@ def main(argv=None):
             raise SystemExit(2)
         return
     elif args.command == "check-solo":
-        result = check_solo(args.directory, args.output)
+        result = check_solo(args.directory, args.output,
+                            allow_legacy_boundary=args.allow_legacy_boundary)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if not result["ready_for_handoff"]:
             raise SystemExit(2)

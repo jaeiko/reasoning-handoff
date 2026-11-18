@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from .prefix_budget import BOUNDED_BOUNDARIES, validate_prefix_cut
+
 
 # Nominal 8B models can contain more than 8,000,000,000 stored parameters.
 # Use the same absolute safety limit before and after loading weights.
@@ -283,12 +285,15 @@ def _sentence_budget_count(ids, tokenizer, requested, text):
     return count, "token"
 
 
-def cut_trace(ids, tokenizer, ratio, boundary="sentence"):
+def cut_trace(ids, tokenizer, ratio, boundary="sentence_budget"):
     """Keep legacy cuts reproducible; sentence_budget enforces the token cap."""
-    if not 0 < ratio <= 1 or not ids:
+    if (
+        isinstance(ratio, bool) or not isinstance(ratio, (int, float))
+        or not math.isfinite(ratio) or not 0 < ratio <= 1 or not ids
+    ):
         raise ValueError("절단할 trace와 0 < ratio <= 1이 필요합니다")
     requested = max(1, math.floor(len(ids) * ratio))
-    if boundary == "sentence_budget":
+    if boundary in BOUNDED_BOUNDARIES:
         requested = math.floor(len(ids) * ratio)
         if requested < 1:
             raise ValueError("부분 trace의 출력 예산이 한 토큰보다 작습니다")
@@ -334,6 +339,7 @@ def cut_trace(ids, tokenizer, ratio, boundary="sentence"):
     }
     if boundary == "sentence_budget":
         cut["boundary_fallback"] = fallback
+    validate_prefix_cut(cut, ids, ratio, boundary, trace_text=text, tokenizer=tokenizer)
     return cut
 
 

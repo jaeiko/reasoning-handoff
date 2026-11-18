@@ -53,6 +53,23 @@ def publish(path, value):
             temporary.unlink(missing_ok=True)
 
 
+def prefix_budget_error(row):
+    """Check stored original-token caps even for legacy runs and old audit files."""
+    if row["status"] != "completed":
+        return False
+    if row["condition"] == "solo_on":
+        ids = (row.get("trace") or {}).get("ids")
+        if not isinstance(ids, list) or not ids:
+            return False
+        cuts = ((float(ratio), cut, len(ids)) for ratio, cut in row.get("cuts", {}).items()
+                if "error" not in cut)
+    elif row["condition"] in ("handoff", "self") and row.get("prefix"):
+        cuts = [(row["ratio"], row["prefix"], row["prefix"]["full_tokens"])]
+    else:
+        return False
+    return any(len(cut["token_ids"]) > math.floor(full * ratio) for ratio, cut, full in cuts)
+
+
 def record_summary(row):
     gen, evaluation = row.get("generation", {}), row["evaluation"]
     on = row["condition"] == "solo_on"
@@ -71,6 +88,7 @@ def record_summary(row):
             or type(budget.get("context_limit")) is not int
             or gen["input_tokens"] + budget["effective_new_tokens"] > budget["context_limit"]
         ),
+        "prefix_budget_error": prefix_budget_error(row),
         "thinking_error": row["status"] == "completed" and row["receiver_thinking"] is not on,
         "missing_generation_time": bool(gen) and gen.get("generation_seconds") is None,
         "missing_provider_time": row["status"] == "completed"
@@ -166,6 +184,7 @@ class Observer:
                     malformed.append({"file": path.name, "error": str(error)})
             failures = {}
             for key in ("length", "invalid_source", "format_failure", "budget_error",
+                        "prefix_budget_error",
                         "thinking_error", "missing_generation_time", "missing_provider_time"):
                 failures[key] = [row["key"] for row in summaries if row[key]]
             trace_counts = Counter(row["trace"] for row in summaries if row["condition"] == "solo_on")
@@ -174,12 +193,14 @@ class Observer:
                           if row["condition"] == "solo_on" and row["trace"] != "complete"]
             audit_path = suite / (name + ".monitor-audit.json")
             audit = read(audit_path) if audit_path.exists() else {}
-            for key in ("budget_error", "thinking_error", "missing_generation_time",
+            for key in ("budget_error", "prefix_budget_error", "thinking_error", "missing_generation_time",
                         "missing_provider_time"):
                 if failures[key]:
                     alerts.append(name + ":" + key)
             if malformed or runtime_errors or audit.get("integrity_ok") is False:
                 alerts.append(name + ":evidence_or_runtime_error")
+            if audit.get("prefix_budget_ok") is False and not failures["prefix_budget_error"]:
+                alerts.append(name + ":prefix_budget_error")
             status = read(run / "run_status.json") if (run / "run_status.json").exists() else {}
             progress_path = suite / (name + ".progress.json")
             progress = read(progress_path) if progress_path.exists() else {}
@@ -198,6 +219,7 @@ class Observer:
                 "max_output_tokens": max((row["output_tokens"] for row in summaries), default=0),
                 "malformed_records": malformed[:5], "runtime_errors": runtime_errors[:8],
                 "partial_audit_integrity_ok": audit.get("integrity_ok"),
+                "partial_audit_prefix_budget_ok": audit.get("prefix_budget_ok"),
                 "partial_audit_records": audit.get("actual_records"),
                 "partial_audit_age_seconds": round(time.time() - audit_path.stat().st_mtime, 1)
                 if audit_path.exists() else None,

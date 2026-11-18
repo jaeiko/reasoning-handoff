@@ -15,7 +15,7 @@
   "self_ratios": [
     0.5
   ],
-  "boundary": "sentence",
+  "boundary": "sentence_budget",
   "provider_max_new_tokens": 32768,
   "receiver_max_new_tokens": 2048,
   "online_provider_budgets": [

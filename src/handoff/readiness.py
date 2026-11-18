@@ -5,9 +5,10 @@ from pathlib import Path
 from .audit import audit_run, trace_from_raw
 from .core import ModelSpec, atomic_json, evaluate_output, read_json
 from .plan import planned_cases
+from .prefix_budget import prefix_budget_policy
 
 
-def check_solo(directory, output=None):
+def check_solo(directory, output=None, *, allow_legacy_boundary=False):
     directory = Path(directory)
     output = Path(output) if output else directory / "solo_readiness.json"
     # Apply the same evidence protection as audit_run before writing the report.
@@ -20,10 +21,19 @@ def check_solo(directory, output=None):
             "synthetic": audit.get("synthetic"), "ready_for_handoff": False,
             "expected_solo_records": None, "present_solo_records": None,
             "blockers": blockers,
+            "prefix_budget_ok": audit.get("prefix_budget_ok"),
+            "prefix_budget": audit.get("prefix_budget"),
         }
         atomic_json(output, report)
         return report
     manifest = read_json(directory / "manifest.json")
+    policy = prefix_budget_policy(
+        manifest["config"], allow_legacy_boundary=allow_legacy_boundary,
+    )
+    if not policy["ready"] or (
+        audit["prefix_budget_ok"] is False and not policy["legacy_opt_in"]
+    ):
+        blockers.append({"code": "prefix_budget", "detail": audit["prefix_budget"]})
     plan = read_json(directory / "plan.json")["cases"]
     record_failures = manifest["config"].get("source_failure_policy") == "record"
     sample_failures = []
@@ -80,6 +90,10 @@ def check_solo(directory, output=None):
         "blockers": blockers,
         "sample_failures": sample_failures,
         "source_failure_policy": manifest["config"].get("source_failure_policy", "abort"),
+        "prefix_budget_policy": policy,
+        "prefix_budget_ok": audit["prefix_budget_ok"],
+        "prefix_budget": audit["prefix_budget"],
+        "warnings": audit["warnings"],
         "scope": "record_integrity_source_completion_and_final_answer_contract",
         "note": "정답률·추론의 타당성·의미상 정답 노출은 준비 통과 조건이 아닙니다. 실패 사례는 삭제하지 않습니다.",
     }

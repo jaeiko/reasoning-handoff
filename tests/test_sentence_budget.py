@@ -100,4 +100,4 @@ def test_budget_pipeline_audits_cap_and_rejects_different_policy_on_resume(tmp_p
     config["boundary"] = "sentence"
     cfg.write_text(json.dumps(config))
     with pytest.raises(ValueError, match="기존 실행과 다릅니다"):
-        run(cfg, data, output, "mock", "solo")
+        run(cfg, data, output, "mock", "solo", allow_legacy_boundary=True)
