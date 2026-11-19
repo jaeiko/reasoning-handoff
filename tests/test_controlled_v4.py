@@ -7,7 +7,7 @@ import pytest
 
 from handoff.backend import MockBackend
 from handoff.controlled import (IntegrityError, Journal, audit, baseline, case, execute, monitor,
-                                hardware_probes, plan_cases, prepare, run, summarize,
+                                hardware_probes, long_probe_prompt, plan_cases, prepare, run, summarize,
                                 think_prompt, validate, verify)
 from handoff.core import MODELS, atomic_json, digest, read_json
 from handoff.data import load_items
@@ -306,3 +306,39 @@ def test_completed_record_is_not_overwritten_when_trailing_event_write_fails(tmp
     with pytest.raises(OSError, match="event storage"):
         execute(journal, c, ITEM, cfg, models)
     assert journal.get(c)["status"] == "completed" and journal.active is None
+
+
+def test_long_probe_calibrates_repeated_bpe_counts_instead_of_multiplying_isolated_counts():
+    from handoff.backend import MockTokenizer
+    class MergingTokenizer(MockTokenizer):
+        def encode(self, text, add_special_tokens=False):
+            # The isolated unit is eight tokens; adjacent repeated units merge
+            # to seven each. This reproduces the real Qwen preflight failure.
+            unit = "A condition constrains another condition. "
+            if text == unit:
+                return [0] * 8
+            n = text.count(unit)
+            return [0] * (100 + n * 7)
+    tok = MergingTokenizer()
+    prompt = long_probe_prompt(tok, MODELS["qwen3_4b"], ITEM, 40960, 64)
+    assert 0.9 * 40960 <= len(tok.encode(prompt)) <= 40960 - 64 - 32
+
+
+def test_zero_additional_receiver_thought_is_an_observation_not_an_empty_source_failure(tmp_path):
+    journal, models, cfg = local_journal(tmp_path)
+    execute(journal, baseline(ITEM, 17, "qwen3_4b"), ITEM, cfg, models)
+    class Immediate(MockBackend):
+        def generate(self, prompt, budget, *args, **kwargs):
+            output = super().generate(prompt, budget, *args, **kwargs)
+            text = "</think><answer>A</answer>"
+            ids = self.tokenizer.encode(text)
+            output.update(ids=ids, text=text, raw_text=text, output_tokens=len(ids), finish_reason="answer_closed",
+                          bounded_thinking={"limit": kwargs["thinking_budget"], "forced_close": False,
+                                            "trace_tokens": 0, "termination": "natural"})
+            return output
+    models["qwen3_8b"] = Immediate(MODELS["qwen3_8b"])
+    c = case(ITEM, 17, "offline_trace", "qwen3_8b", 128, "qwen3_4b", 1.0)
+    row = execute(journal, c, ITEM, cfg, models)
+    assert row["status"] == "completed" and row["evaluation"]["correct"]
+    assert row["receiver_thought"]["ids"] == [] and not row["quality_flags"]
+    assert row["observations"] == ["receiver:zero_additional_thought"]

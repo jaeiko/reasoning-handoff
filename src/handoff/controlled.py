@@ -296,7 +296,7 @@ class Journal:
             raise IntegrityError("정리하지 않은 이전 시도 기록이 있습니다")
         self.active = {"condition": condition, "protocol": self.plan["fingerprint"],
                        "backend": self.backend, "started_at_utc": now(), "status": "running",
-                       "stages": [], "quality_flags": [], "pending_stage": None}
+                       "stages": [], "quality_flags": [], "observations": [], "pending_stage": None}
         self.checkpoint()
         self.event("case_started", condition=condition, code_digest=code_hash())
 
@@ -467,7 +467,12 @@ def solve(journal, model, item, seed, config, budget, prefix=""):
         if parsed["status"] not in ("complete", "empty"):
             journal.active["quality_flags"].append("receiver:invalid_or_unclosed_thought")
         if not parsed["text"].strip():
-            journal.active["quality_flags"].append("receiver:empty_thought")
+            if budget == "full" and not prefix:
+                journal.active["quality_flags"].append("source:empty_full_thought")
+            else:
+                # A cap is not a minimum. Zero added reasoning can be a valid
+                # receiver decision, especially after a conclusive donor trace.
+                journal.active["observations"].append("receiver:zero_additional_thought")
         if "\ufffd" in parsed["text"]:
             journal.active["quality_flags"].append("receiver:invalid_utf8_boundary")
         natural = bounded["termination"] == "natural"
@@ -687,6 +692,7 @@ def audit(directory):
               "complete": len(rows) == len(allowed),
               "statuses": dict(Counter(r["status"] for r in rows.values())),
               "quality_flags": dict(Counter(f for r in rows.values() for f in r["quality_flags"])),
+              "observations": dict(Counter(f for r in rows.values() for f in r.get("observations", []))),
               "scope": "saved_provenance_requests_budgets_costs_not_proof_of_research_success"}
     atomic_json(Path(directory) / "audit.json", result)
     return result
@@ -721,6 +727,7 @@ def summarize(directory):
                        "answer_correct": sum(r.get("answer_evaluation", {}).get("correct") is True for r in rows),
                        "answer_accuracy": sum(r.get("answer_evaluation", {}).get("correct") is True for r in rows) / n if complete else None,
                        "statuses": dict(Counter(r["status"] for r in rows)),
+                       "observations": dict(Counter(f for r in rows for f in r.get("observations", []))),
                        "cost_complete_n": len(eligible), "timed_n": len(timed),
                        "mean_total_tokens": sum(r["cost"]["input_tokens"] + r["cost"]["output_tokens"] for r in eligible) / n
                        if complete and len(eligible) == n else None,
@@ -810,6 +817,32 @@ def supervise(directory, *, resume=False):
             signal.signal(signal.SIGTERM, previous)
 
 
+def long_probe_prompt(tokenizer, spec, item, limit, answer_tokens):
+    """Calibrate the whole repeated prompt; BPE counts are not additive."""
+    target = limit - answer_tokens - 32
+    unit = "A condition constrains another condition. "
+    def measured(repetitions):
+        prompt = make_prompt(tokenizer, spec, question_prompt(item, 3), False, unit * repetitions)
+        return prompt, len(tokenizer.encode(prompt, add_special_tokens=False))
+    low, high = 0, max(1, target // len(tokenizer.encode(unit, add_special_tokens=False)))
+    for _ in range(32):
+        if measured(high)[1] > target:
+            break
+        low, high = high, high * 2
+    else:
+        raise IntegrityError("긴 입력 토큰 길이의 상한을 찾지 못했습니다")
+    while low + 1 < high:
+        middle = (low + high) // 2
+        if measured(middle)[1] <= target:
+            low = middle
+        else:
+            high = middle
+    prompt, size = measured(low)
+    if not 0.9 * limit <= size <= target:
+        raise IntegrityError("긴 입력 진단의 실제 토큰 길이가 예약 범위에 없습니다")
+    return prompt
+
+
 def hardware_probes(directory, plan, config, models, backend):
     """Actual short continuation and near-context prefill; never scored as research."""
     journal = Journal(Path(directory) / "diagnostics", {"fingerprint": digest([plan["fingerprint"], "probes-v1"])}, backend)
@@ -831,20 +864,8 @@ def hardware_probes(directory, plan, config, models, backend):
                     if any(prefix not in s["prompt"] for s in journal.active["stages"]):
                         raise IntegrityError("진단에서 추가 풀이 입력의 전달문이 사라졌습니다")
                 else:
-                    target = context_limit(model) - config["answer_tokens"] - 32
-                    unit = "A condition constrains another condition. "
-                    unit_tokens = len(model.tokenizer.encode(unit, add_special_tokens=False))
-                    repetitions = max(1, target // unit_tokens)
-                    while True:
-                        prompt = make_prompt(model.tokenizer, model.spec, question_prompt(item, 3), False, unit * repetitions)
-                        size = len(model.tokenizer.encode(prompt, add_special_tokens=False))
-                        if size <= target:
-                            break
-                        repetitions -= max(1, math.ceil((size - target) / unit_tokens))
-                        if repetitions < 1:
-                            raise IntegrityError("긴 입력 진단을 만들 수 없습니다")
-                    if size < 0.9 * context_limit(model):
-                        raise IntegrityError("긴 입력 진단이 문맥 한도의 90%보다 짧습니다")
+                    prompt = long_probe_prompt(model.tokenizer, model.spec, item,
+                                               context_limit(model), config["answer_tokens"])
                     output = request(journal, model, prompt, config["answer_tokens"], 0, config,
                                      "near_context_answer", domain=answer_domain(item))
                     evaluation = evaluate_output(output, item, True, True)
