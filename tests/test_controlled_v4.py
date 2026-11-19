@@ -345,6 +345,40 @@ def test_zero_additional_receiver_thought_is_an_observation_not_an_empty_source_
     assert row["observations"] == ["receiver:zero_additional_thought"]
 
 
+@pytest.mark.parametrize("mode", ["planned_tail", "interior", "natural_tail", "full_tail"])
+def test_character_cut_at_planned_token_cap_preserves_raw_ids_answer_and_cost(tmp_path, mode):
+    journal, models, cfg = local_journal(tmp_path)
+    class SplitCharacter(MockBackend):
+        def generate(self, prompt, budget, *args, **kwargs):
+            output = super().generate(prompt, budget, *args, **kwargs)
+            # Incomplete UTF-8 omega, reproducing the real AIME 128-token case.
+            trace_ids = self.tokenizer.encode("Wait, ") + [0xCE]
+            if mode == "interior":
+                trace_ids += self.tokenizer.encode("X")
+            ids = trace_ids + self.tokenizer.encode("</think><answer>A</answer>")
+            text = self.tokenizer.decode(ids)
+            forced = mode != "natural_tail"
+            output.update(ids=ids, raw_text=text, text=text, output_tokens=len(ids),
+                          finish_reason="answer_closed", bounded_thinking={
+                              "limit": kwargs["thinking_budget"], "forced_close": forced,
+                              "trace_tokens": len(trace_ids),
+                              "termination": "budget" if forced else "natural"})
+            return output
+    models["qwen3_4b"] = SplitCharacter(MODELS["qwen3_4b"])
+    c = case(ITEM, 17, "solo", "qwen3_4b", "full" if mode == "full_tail" else 128)
+    row = execute(journal, c, ITEM, cfg, models)
+    assert row["answer_evaluation"]["correct"]
+    assert row["receiver_thought"]["ids"][-1] == (ord("X") if mode == "interior" else 0xCE)
+    assert row["cost"]["output_tokens"] == len(row["stages"][0]["generation"]["ids"])
+    if mode == "planned_tail":
+        assert row["status"] == "completed" and row["evaluation"]["correct"]
+        assert row["observations"] == ["receiver:planned_utf8_boundary"]
+        assert not row["quality_flags"]
+    else:
+        assert row["status"] == "quality_failure" and not row["evaluation"]["correct"]
+        assert "receiver:invalid_utf8_boundary" in row["quality_flags"]
+
+
 def test_audit_and_summary_release_raw_records_instead_of_retaining_entire_cohort(tmp_path, monkeypatch):
     directory, cfg, plan = setup(tmp_path, monkeypatch)
     run(directory, "mock")

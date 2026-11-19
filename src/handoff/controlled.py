@@ -473,9 +473,19 @@ def solve(journal, model, item, seed, config, budget, prefix=""):
                 # A cap is not a minimum. Zero added reasoning can be a valid
                 # receiver decision, especially after a conclusive donor trace.
                 journal.active["observations"].append("receiver:zero_additional_thought")
-        if "\ufffd" in parsed["text"]:
-            journal.active["quality_flags"].append("receiver:invalid_utf8_boundary")
         natural = bounded["termination"] == "natural"
+        if "\ufffd" in parsed["text"]:
+            # A planned token cap can stop between the bytes of one character.
+            # Those original IDs were valid model inputs; decoding the display
+            # text does not justify rejecting an otherwise valid prediction.
+            # Keep every generated token and its cost. Interior corruption or
+            # malformed naturally completed/full-source text is still failure.
+            planned_tail = (budget != "full" and bounded["forced_close"]
+                            and bounded["termination"] == "budget"
+                            and "\ufffd" not in parsed["text"].rstrip("\ufffd"))
+            bucket = "observations" if planned_tail else "quality_flags"
+            label = "planned_utf8_boundary" if planned_tail else "invalid_utf8_boundary"
+            journal.active[bucket].append("receiver:" + label)
         if budget == "full" and not natural:
             journal.active["quality_flags"].append("receiver:full_thinking_limit")
         trace = {**parsed, "natural_close": natural,
