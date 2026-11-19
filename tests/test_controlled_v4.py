@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -342,3 +343,27 @@ def test_zero_additional_receiver_thought_is_an_observation_not_an_empty_source_
     assert row["status"] == "completed" and row["evaluation"]["correct"]
     assert row["receiver_thought"]["ids"] == [] and not row["quality_flags"]
     assert row["observations"] == ["receiver:zero_additional_thought"]
+
+
+def test_audit_and_summary_release_raw_records_instead_of_retaining_entire_cohort(tmp_path, monkeypatch):
+    directory, cfg, plan = setup(tmp_path, monkeypatch)
+    run(directory, "mock")
+    active = {"current": 0, "peak": 0}
+    original = Journal.get
+    class Tracked(dict):
+        pass
+    def released():
+        active["current"] -= 1
+    def tracked(self, condition):
+        value = original(self, condition)
+        if value is None:
+            return None
+        value = Tracked(value)
+        active["current"] += 1
+        active["peak"] = max(active["peak"], active["current"])
+        weakref.finalize(value, released)
+        return value
+    monkeypatch.setattr(Journal, "get", tracked)
+    result = summarize(directory)
+    assert result["saved"] == 152 and result["complete"] and result["integrity_ok"]
+    assert active["peak"] < 10 and active["current"] == 0

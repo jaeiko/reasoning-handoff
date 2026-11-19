@@ -591,7 +591,8 @@ def audit(directory):
     journal = Journal(directory, plan, "transformers")
     paths = list((Path(directory) / "records").glob("*.json"))
     allowed = {digest(c): c for c in plan["cases"]}
-    rows, errors, tokenizers = {}, [], {}
+    errors, tokenizers = [], {}
+    saved, statuses, flags, observations = 0, Counter(), Counter(), Counter()
     item_index = {i["id"]: i for i in items}
     def tokenizer(key, backend):
         if key not in tokenizers:
@@ -607,7 +608,10 @@ def audit(directory):
         if path.stem not in allowed:
             raise IntegrityError("계획에 없는 결과 파일")
         row = journal.get(allowed[path.stem])
-        rows[path.stem] = row
+        saved += 1
+        statuses.update([row["status"]])
+        flags.update(row["quality_flags"])
+        observations.update(row.get("observations", []))
         condition = row["condition"]
         item = item_index[condition["item_id"]]
         for stage in row["stages"]:
@@ -688,11 +692,9 @@ def audit(directory):
                 if stage["name"].startswith("receiver_") and prefix not in stage["prompt"]:
                     errors.append([path.stem, "prefix_missing_in_actual_request"])
     result = {"at_utc": now(), "integrity_ok": not errors, "errors": errors,
-              "planned": len(allowed), "saved": len(rows), "missing": len(allowed) - len(rows),
-              "complete": len(rows) == len(allowed),
-              "statuses": dict(Counter(r["status"] for r in rows.values())),
-              "quality_flags": dict(Counter(f for r in rows.values() for f in r["quality_flags"])),
-              "observations": dict(Counter(f for r in rows.values() for f in r.get("observations", []))),
+              "planned": len(allowed), "saved": saved, "missing": len(allowed) - saved,
+              "complete": saved == len(allowed), "statuses": dict(statuses),
+              "quality_flags": dict(flags), "observations": dict(observations),
               "scope": "saved_provenance_requests_budgets_costs_not_proof_of_research_success"}
     atomic_json(Path(directory) / "audit.json", result)
     return result
@@ -711,7 +713,16 @@ def summarize(directory):
         planned[group(c)] += 1
         expected_questions[group(c), c["seed"]].add(c["item_id"])
         if row := journal.get(c):
-            groups[group(c)].append(row)
+            # Raw prompts and long ID arrays stay on disk. Keeping 83,088 full
+            # records would make the final report compete with model memory.
+            groups[group(c)].append({
+                "condition": row["condition"], "status": row["status"],
+                "evaluation": {"correct": row["evaluation"].get("correct")},
+                "answer_evaluation": {"correct": row.get("answer_evaluation", {}).get("correct")},
+                "observations": row.get("observations", []),
+                "cost": {k: row["cost"][k] for k in ("metrics_complete", "input_tokens", "output_tokens",
+                                                      "request_seconds", "observed_pipeline_seconds")},
+            })
     values = []
     for key, n in planned.items():
         rows = groups[key]
