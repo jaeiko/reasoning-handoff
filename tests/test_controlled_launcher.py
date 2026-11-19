@@ -41,6 +41,39 @@ def test_waiter_accepts_a_run_that_already_exited():
     wait_module.wait_for_run(process.pid)
 
 
+def test_portable_waiter_checks_process_identity_without_proc():
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        with pytest.raises(ValueError, match="실험 프로세스"):
+            wait_module._wait_portable(process.pid)
+        assert process.poll() is None
+    finally:
+        process.terminate()
+        process.wait(timeout=2)
+
+
+def test_portable_waiter_fails_closed_when_ps_identity_is_unknown(monkeypatch):
+    monkeypatch.setattr(wait_module.subprocess, "run", lambda *a, **kw:
+                        subprocess.CompletedProcess([], 2, stdout="", stderr="unavailable"))
+    with pytest.raises(ValueError, match="동일성"):
+        wait_module._portable_info(12345)
+
+
+def test_portable_waiter_rejects_reused_pid(monkeypatch):
+    values = iter([("start-one", "python -m handoff.cli run"),
+                   ("start-two", "python -m handoff.cli run")])
+    monkeypatch.setattr(wait_module, "_portable_info", lambda pid: next(values))
+    with pytest.raises(ValueError, match="재사용"):
+        wait_module._wait_portable(12345)
+
+
+def test_portable_waiter_handles_disappearing_argv_during_exit(monkeypatch):
+    values = iter([("start-one", "(bash)"), None])
+    monkeypatch.setattr(wait_module, "_portable_info", lambda pid: next(values))
+    monkeypatch.setattr(wait_module.time, "sleep", lambda _: None)
+    wait_module._wait_portable(12345)
+
+
 @pytest.mark.parametrize("pid", [0, 1, True, -1])
 def test_waiter_rejects_invalid_pid(pid):
     with pytest.raises(ValueError):

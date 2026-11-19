@@ -11,6 +11,10 @@ LEGACY_MESSAGE = (
 )
 
 
+class PrefixIntegrityError(ValueError):
+    """A cut violates provenance or its cap; this is not a short-trace case."""
+
+
 def prefix_budget_policy(config, *, online=False, allow_legacy_boundary=False):
     partial = sorted({r for r in config["ratios"] + config["self_ratios"] if r < 1})
     legacy = not online and bool(partial) and config["boundary"] == "sentence"
@@ -43,11 +47,11 @@ def validate_prefix_cut(cut, trace_ids, ratio, boundary, *, trace_text=None, tok
         or not isinstance(cut.get("text"), str) or not cut["text"].strip()
         or (trace_text is not None and not trace_text.startswith(cut["text"]))
     ):
-        raise ValueError("부분 풀이의 토큰 수·원본 앞부분·절단 설정이 일치하지 않습니다")
+        raise PrefixIntegrityError("부분 풀이의 토큰 수·원본 앞부분·절단 설정이 일치하지 않습니다")
     if boundary in BOUNDED_BOUNDARIES and count > math.floor(full * ratio):
-        raise ValueError("부분 풀이가 요청 토큰 상한을 넘었습니다")
+        raise PrefixIntegrityError("부분 풀이가 요청 토큰 상한을 넘었습니다")
     if tokenizer is not None and tokenizer.decode(ids, skip_special_tokens=False) != cut["text"]:
-        raise ValueError("전달 문자열이 제공 모델의 원본 부분 토큰을 해독한 결과와 다릅니다")
+        raise PrefixIntegrityError("전달 문자열이 제공 모델의 원본 부분 토큰을 해독한 결과와 다릅니다")
 
 
 def summarize_prefix_budgets(records, boundary):
