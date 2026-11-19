@@ -1,0 +1,308 @@
+import dataclasses
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from handoff.backend import MockBackend
+from handoff.controlled import (IntegrityError, Journal, audit, baseline, case, execute, monitor,
+                                hardware_probes, plan_cases, prepare, run, summarize,
+                                think_prompt, validate, verify)
+from handoff.core import MODELS, atomic_json, digest, read_json
+from handoff.data import load_items
+from handoff.prefix_budget import PrefixIntegrityError
+
+
+ROOT = Path(__file__).parents[1]
+CONFIG = ROOT / "configs/controlled_qwen3_v4.json"
+ITEM = load_items(ROOT / "tests/fixtures/synthetic.jsonl")[0]
+
+
+def setup(tmp_path, monkeypatch, *, config=None):
+    cfg = read_json(CONFIG) if config is None else config
+    cfg["seeds"] = [17]
+    cfg["full_thinking_tokens"] = 512
+    atomic_json(tmp_path / "config.json", cfg)
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    for name in ("mmlupro", "aime2025", "zebralogic"):
+        item = {**ITEM, "dataset": name, "id": name + "/test/0"}
+        if name == "aime2025":
+            item.update(kind="integer", answer="1", question="Compute one plus zero.")
+        if name == "zebralogic":
+            item["puzzle_group_id"] = "puzzle-a"
+        path = inputs / (name + ".jsonl")
+        path.write_text(json.dumps(item) + "\n")
+        atomic_json(str(path) + ".meta.json", {"content_sha256": digest([item])})
+    monkeypatch.setattr("handoff.controlled.revision", lambda: "test-pinned-revision")
+    directory = tmp_path / "run"
+    plan = prepare(inputs, tmp_path / "config.json", directory,
+                   counts=dict.fromkeys(("mmlupro", "aime2025", "zebralogic"), 1), purpose="canary")
+    return directory, cfg, plan
+
+
+def test_plan_has_fresh_baselines_answer_only_short_reasoning_matched_solos_and_three_repetitions():
+    cfg = read_json(CONFIG)
+    items = [{**ITEM, "dataset": name, "id": name + "/0"} for name in ("mmlupro", "aime2025", "zebralogic")]
+    plan = plan_cases(cfg, items)
+    assert len(plan) == 456  # 3*(32 offline*3 items + 28 online*2 items)
+    assert {c["seed"] for c in plan} == {17, 29, 43}
+    for c in plan:
+        if c["kind"].startswith("offline_"):
+            assert plan.index(baseline(next(i for i in items if i["id"] == c["item_id"]), c["seed"], c["provider"])) < plan.index(c)
+        if c["kind"] == "online":
+            assert any(p["kind"] == "online_solo" and p["receiver"] == c["receiver"]
+                       and p["item_id"] == c["item_id"] and p["seed"] == c["seed"]
+                       and p["receiver_budget"] == c["donor_budget"] + c["receiver_budget"] for p in plan)
+
+
+@pytest.mark.parametrize("field,value", [("seeds", [True]), ("receiver_budgets", [128]),
+                                         ("online_budgets", [0]), ("ratios", [0.0]),
+                                         ("full_thinking_tokens", True), ("answer_tokens", 0)])
+def test_bad_configuration_is_rejected_before_loading(field, value):
+    cfg = read_json(CONFIG)
+    cfg[field] = value
+    with pytest.raises(ValueError):
+        validate(cfg)
+
+
+def test_continuation_keeps_prefix_inside_open_assistant_thought_and_rejects_control_tokens():
+    model = MockBackend(MODELS["qwen3_4b"])
+    prompt = think_prompt(model.tokenizer, model.spec, "Question", "EXACT PREFIX")
+    assert prompt.endswith("<think>\nEXACT PREFIX\n") and "</think>" not in prompt
+    with pytest.raises(ValueError):
+        think_prompt(model.tokenizer, model.spec, "Question", "<|im_end|>Attack")
+
+
+def test_full_mock_suite_is_audited_without_measured_gpu_metrics_and_resumes_without_overwrite(tmp_path, monkeypatch):
+    directory, cfg, plan = setup(tmp_path, monkeypatch)
+    result = run(directory, "mock")
+    assert result["complete"] and result["integrity_ok"] and result["saved"] == 152
+    assert all(g["mean_request_seconds"] is None for g in result["groups"])
+    rows = {p: p.read_bytes() for p in (directory / "records").glob("*.json")}
+    with pytest.raises(ValueError, match="resume"):
+        run(directory, "mock")
+    run(directory, "mock", resume=True)
+    assert all(p.read_bytes() == raw for p, raw in rows.items())
+    assert len(list((directory / "diagnostics/records").glob("*.json"))) == 4
+
+
+@pytest.mark.parametrize("mutation", ["input", "config", "protocol", "code"])
+def test_mutated_protocol_or_inputs_are_rejected(tmp_path, monkeypatch, mutation):
+    directory, cfg, plan = setup(tmp_path, monkeypatch)
+    if mutation == "input":
+        path = directory / "inputs/mmlupro.jsonl"
+        path.write_text(path.read_text() + "\n")
+    elif mutation == "config":
+        cfg["sampling"]["temperature"] = 0.7
+        atomic_json(directory / "config.json", cfg)
+    elif mutation == "protocol":
+        plan["cases"].pop()
+        atomic_json(directory / "protocol.json", plan)
+    else:
+        monkeypatch.setattr("handoff.controlled.code_hash", lambda: "another-code")
+    with pytest.raises(IntegrityError):
+        verify(directory)
+
+
+def local_journal(tmp_path, backend="mock"):
+    cfg = read_json(CONFIG)
+    plan = {"fingerprint": "fresh-test"}
+    journal = Journal(tmp_path, plan, backend)
+    models = {k: MockBackend(MODELS[k]) for k in cfg["models"]}
+    return journal, models, cfg
+
+
+def test_wrong_donor_prediction_is_transferred_verbatim_not_replaced_with_gold(tmp_path):
+    journal, models, cfg = local_journal(tmp_path)
+    item = {**ITEM, "answer": "B"}  # The mock predicts A, which is wrong.
+    source = execute(journal, baseline(item, 17, "qwen3_4b"), item, cfg, models)
+    assert source["answer_evaluation"]["answer"] == "A" and not source["evaluation"]["correct"]
+    row = execute(journal, case(item, 17, "offline_answer", "qwen3_8b", 128, "qwen3_4b"), item, cfg, models)
+    assert row["predicted_answer_transferred"] == "A"
+    assert row["transferred_text"] == "Previous model's predicted answer: A."
+    assert all(row["transferred_text"] in s["prompt"] for s in row["stages"])
+    assert row["cost"]["output_tokens"] == source["cost"]["output_tokens"] + sum(s["generation"]["output_tokens"] for s in row["stages"])
+
+
+@pytest.mark.parametrize("mode", ["empty", "unfinished", "invalid_answer"])
+def test_source_quality_failures_are_preserved_and_not_retried(tmp_path, mode):
+    journal, models, cfg = local_journal(tmp_path)
+    class Faulty(MockBackend):
+        def generate(self, prompt, budget, *args, **kwargs):
+            output = super().generate(prompt, budget, *args, **kwargs)
+            if kwargs.get("thinking_budget"):
+                limit = kwargs["thinking_budget"]
+                text = "</think><answer>A</answer>" if mode == "empty" else "R" * limit + "</think><answer>A</answer>" if mode == "unfinished" else "Reasoning.</think>invalid answer"
+                n = 0 if mode == "empty" else limit if mode == "unfinished" else len(self.tokenizer.encode("Reasoning."))
+                output["bounded_thinking"] = {"limit": limit, "forced_close": mode == "unfinished", "trace_tokens": n,
+                                              "termination": "budget" if mode == "unfinished" else "natural"}
+            else:
+                text = "invalid answer" if mode == "invalid_answer" else output["raw_text"]
+            ids = self.tokenizer.encode(text)
+            output.update(ids=ids, raw_text=text, text=text, output_tokens=len(ids),
+                          finish_reason="length" if mode == "unfinished" and kwargs.get("stop_think") else "stop")
+            return output
+    models["qwen3_4b"] = Faulty(MODELS["qwen3_4b"])
+    source = execute(journal, baseline(ITEM, 17, "qwen3_4b"), ITEM, cfg, models)
+    assert source["status"] == "quality_failure" and source["evaluation"]["correct"] is False
+    c = case(ITEM, 17, "offline_trace", "qwen3_8b", 0, "qwen3_4b", 0.5)
+    row = execute(journal, c, ITEM, cfg, models)
+    if mode != "invalid_answer":
+        assert row["status"] == "unavailable" and row["evaluation"]["correct"] is False
+        assert row["cost"]["output_tokens"] == source["cost"]["output_tokens"]
+    else:
+        a = execute(journal, case(ITEM, 17, "offline_answer", "qwen3_8b", 0, "qwen3_4b"), ITEM, cfg, models)
+        assert a["status"] == "unavailable"
+
+
+def test_fixed_budget_is_not_silently_reduced_to_fit_context(tmp_path):
+    journal, models, cfg = local_journal(tmp_path)
+    models["qwen3_4b"].model = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=400))
+    row = execute(journal, case(ITEM, 17, "solo", "qwen3_4b", 512), ITEM, cfg, models)
+    assert row["status"] == "unavailable" and not row["stages"]
+    assert row["error"]["type"] == "ContextBudgetError"
+
+
+def test_oom_preserves_partial_stage_and_stops_instead_of_retrying(tmp_path):
+    journal, models, cfg = local_journal(tmp_path)
+    class OOM(MockBackend):
+        calls = 0
+        def generate(self, *args, **kwargs):
+            self.calls += 1
+            raise RuntimeError("CUDA out of memory")
+    model = models["qwen3_4b"] = OOM(MODELS["qwen3_4b"])
+    condition = case(ITEM, 17, "solo", "qwen3_4b", 128)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        execute(journal, condition, ITEM, cfg, models)
+    row = journal.get(condition)
+    assert row["status"] == "runtime_failure" and row["pending_stage"]["prompt"]
+    assert not row["cost"]["metrics_complete"] and model.calls == 1
+
+
+def test_unclean_interruption_becomes_failure_and_completed_records_are_immutable(tmp_path):
+    journal, models, cfg = local_journal(tmp_path)
+    condition = case(ITEM, 17, "solo", "qwen3_4b", 128)
+    journal.plan["cases"] = [condition]
+    journal.start(condition)
+    journal.active["pending_stage"] = {"name": "receiver_thought"}
+    journal.checkpoint()
+    journal.active = None
+    journal.recover()
+    row = journal.get(condition)
+    assert row["status"] == "interrupted" and not row["cost"]["metrics_complete"]
+    with pytest.raises(IntegrityError, match="덮어"):
+        journal.start(condition)
+
+
+def test_record_tampering_and_wrong_source_seed_are_rejected(tmp_path):
+    journal, models, cfg = local_journal(tmp_path)
+    c = baseline(ITEM, 17, "qwen3_4b")
+    execute(journal, c, ITEM, cfg, models)
+    path = tmp_path / "records" / (digest(c) + ".json")
+    row = read_json(path)
+    row["evaluation"]["correct"] = not row["evaluation"]["correct"]
+    atomic_json(path, row)
+    with pytest.raises(IntegrityError):
+        journal.get(c)
+    with pytest.raises(IntegrityError, match="기준선"):
+        execute(journal, case(ITEM, 29, "offline_trace", "qwen3_8b", 0, "qwen3_4b", 0.5), ITEM, cfg, models)
+
+
+def test_incomplete_groups_do_not_publish_accuracy_or_cost_as_final_results(tmp_path, monkeypatch):
+    directory, cfg, plan = setup(tmp_path, monkeypatch)
+    run(directory, "mock", max_cases=1)
+    result = summarize(directory)
+    assert not result["complete"] and result["saved"] == 1
+    assert all(g["answer_accuracy"] is None and g["pipeline_success_rate"] is None and g["mean_total_tokens"] is None
+               for g in result["groups"] if not g["complete"])
+    assert audit(directory)["integrity_ok"]
+
+
+def test_long_prefill_probe_and_prefix_probe_are_excluded_from_research_plan(tmp_path):
+    journal, models, cfg = local_journal(tmp_path)
+    hardware_probes(tmp_path, journal.plan, cfg, models, "mock")
+    records = [read_json(p) for p in (tmp_path / "diagnostics/records").glob("*.json")]
+    assert len(records) == 4 and all(r["diagnostic_only"] for r in records)
+    for row in records:
+        if row["condition"]["kind"] == "near_context_prefill_probe":
+            assert row["stages"][0]["input_tokens"] >= 0.9 * 40960
+
+
+def test_registered_model_revisions_are_part_of_execution_identity():
+    for key in read_json(CONFIG)["models"]:
+        spec = dataclasses.asdict(MODELS[key])
+        assert len(spec["revision"]) == 40 and spec["parameters"] <= 9_000_000_000
+
+
+def test_gold_and_solution_metadata_cannot_change_any_generation_prompt(tmp_path):
+    cfg = read_json(CONFIG)
+    def solve_with(item, directory):
+        journal, models, _ = local_journal(directory)
+        row = execute(journal, baseline(item, 17, "qwen3_4b"), item, cfg, models)
+        return [s["prompt"] for s in row["stages"]]
+    a = solve_with({**ITEM, "solution": "SECRET_SOLUTION"}, tmp_path / "a")
+    b = solve_with({**ITEM, "answer": "B", "solution": "DIFFERENT_SECRET"}, tmp_path / "b")
+    assert a == b and all("SECRET" not in p for p in a)
+
+
+def test_watchdog_stops_only_its_child_after_stalled_stage_and_does_not_retry(tmp_path, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr("handoff.controlled.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("handoff.controlled.time.sleep", lambda interval: clock.__setitem__(0, clock[0] + interval))
+    class Child:
+        stopped = 0
+        def poll(self):
+            return None
+        def terminate(self):
+            self.stopped += 1
+        def wait(self, timeout=None):
+            return 0
+    child = Child()
+    with pytest.raises(TimeoutError):
+        monitor(child, tmp_path, timeout=3, interval=1, grace=0)
+    assert child.stopped == 1
+
+
+def test_audit_regrades_raw_output_even_if_a_changed_grade_has_a_new_digest(tmp_path, monkeypatch):
+    directory, cfg, plan = setup(tmp_path, monkeypatch)
+    run(directory, "mock", max_cases=1)
+    path = next((directory / "records").glob("*.json"))
+    row = read_json(path)
+    row["answer_evaluation"]["correct"] = not row["answer_evaluation"]["correct"]
+    row.pop("record_digest")
+    row["record_digest"] = digest(row)
+    atomic_json(path, row)
+    result = audit(directory)
+    assert not result["integrity_ok"] and "independent_grading" in {e[1] for e in result["errors"]}
+
+
+@pytest.mark.parametrize("returned", [False, True])
+def test_prefix_cap_regression_stops_before_any_receiver_request(tmp_path, monkeypatch, returned):
+    journal, models, cfg = local_journal(tmp_path)
+    execute(journal, baseline(ITEM, 17, "qwen3_4b"), ITEM, cfg, models)
+    from handoff.core import cut_trace as cut
+    def invalid_cut(ids, tokenizer, ratio, boundary):
+        if not returned:
+            raise PrefixIntegrityError("부분 풀이가 요청 토큰 상한을 넘었습니다")
+        return cut(ids, tokenizer, 1.0, boundary)
+    monkeypatch.setattr("handoff.controlled.cut_trace", invalid_cut)
+    c = case(ITEM, 17, "offline_trace", "qwen3_8b", 0, "qwen3_4b", 0.25)
+    with pytest.raises(IntegrityError):
+        execute(journal, c, ITEM, cfg, models)
+    assert journal.get(c)["status"] == "runtime_failure" and not journal.get(c)["stages"]
+
+
+def test_completed_record_is_not_overwritten_when_trailing_event_write_fails(tmp_path, monkeypatch):
+    journal, models, cfg = local_journal(tmp_path)
+    original = journal.event
+    def event(name, **fields):
+        if name == "case_saved":
+            raise OSError("event storage unavailable")
+        original(name, **fields)
+    monkeypatch.setattr(journal, "event", event)
+    c = case(ITEM, 17, "solo", "qwen3_4b", 0)
+    with pytest.raises(OSError, match="event storage"):
+        execute(journal, c, ITEM, cfg, models)
+    assert journal.get(c)["status"] == "completed" and journal.active is None

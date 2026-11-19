@@ -268,3 +268,46 @@ def test_chunked_long_input_reads_every_token_and_preserves_answer_contract(monk
     assert result["raw_text"] == "<answer>A</answer>"
     assert result["input_tokens"] == 25 and result["prefill_chunk_size"] == 8
     assert forwards[:4] == [8, 8, 8, 1] and max(forwards) == 8
+
+
+@pytest.mark.parametrize("natural", [False, True])
+def test_bounded_thought_reserves_answer_in_same_generate_without_losing_prefix(monkeypatch, natural):
+    backend = constrained_backend(monkeypatch, "qwen3_4b")
+    prompt = "<think>\nSAVED DONOR PREFIX\n"
+    forced_prefix = backend.tokenizer.encode("R</think>")
+    calls = []
+    class PreferReasoning(transformers.LogitsProcessor):
+        def __call__(self, input_ids, scores):
+            position = input_ids.shape[-1] - len(backend.tokenizer.encode(prompt))
+            scores.fill_(-1000)
+            if natural and position < len(forced_prefix):
+                scores[0, forced_prefix[position]] = 100
+            else:
+                scores[0, ord("R")] = 100
+                scores[0, ord("B")] = 50
+            return scores
+    generate = backend.model.generate
+    def wrapped(**kwargs):
+        calls.append(kwargs["input_ids"].clone())
+        kwargs["logits_processor"].insert(0, PreferReasoning())
+        return generate(**kwargs)
+    monkeypatch.setattr(backend.model, "generate", wrapped)
+    output = backend.generate(prompt, 8 + 8 + 64, 17,
+                              {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
+                              answer_domain={"kind": "choice", "labels": ["A", "B"]},
+                              thinking=True, thinking_budget=8 if not natural else 16)
+    assert output["raw_text"] == ("R" if natural else "R" * 8) + "</think><answer>B</answer>"
+    assert output["finish_reason"] == "answer_closed" and len(calls) == 1
+    assert backend.tokenizer.decode(calls[0][0].tolist()) == prompt
+    assert output["bounded_thinking"]["forced_close"] is not natural
+    assert output["bounded_thinking"]["trace_tokens"] == (1 if natural else 8)
+    assert not backend.model._forward_hooks and not backend.model._forward_pre_hooks
+
+
+def test_bounded_thought_rejects_missing_answer_reserve(monkeypatch):
+    backend = constrained_backend(monkeypatch, "qwen3_4b")
+    with pytest.raises(ContextBudgetError, match="예약"):
+        backend.generate("Q", 25, 17,
+                         {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
+                         answer_domain={"kind": "choice", "labels": ["A", "B"]},
+                         thinking=True, thinking_budget=8)

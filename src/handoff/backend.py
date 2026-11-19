@@ -47,12 +47,14 @@ class MockBackend:
         }
 
     def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False,
-                 answer_domain=None, thinking=False, fit_context=False, prefill_chunk_size=None):
-        thinking = prompt.rstrip().endswith("<think>") or "<|think|>" in prompt
+                 answer_domain=None, thinking=False, fit_context=False, prefill_chunk_size=None,
+                 thinking_budget=None):
+        open_qwen = prompt.rfind("<think>") > prompt.rfind("</think>")
+        thinking = open_qwen or "<|think|>" in prompt
         if thinking:
             trace = "First compare the stated facts.\n\nThen check the alternatives.\n\nConclude."
             opening = (
-                "" if prompt.rstrip().endswith(self.spec.opening.rstrip()) else self.spec.opening
+                "" if open_qwen or prompt.rstrip().endswith(self.spec.opening.rstrip()) else self.spec.opening
             )
             text = opening + trace + self.spec.closing
             if not stop_think:
@@ -62,6 +64,16 @@ class MockBackend:
         if answer_domain is not None:
             text = text.replace("<answer>A</answer>",
                                 "<answer>" + domain_values(answer_domain)[0] + "</answer>")
+        bounded = None
+        if thinking_budget is not None:
+            trace_ids = self.tokenizer.encode(trace)
+            forced = len(trace_ids) > thinking_budget
+            trace_ids = trace_ids[:thinking_budget]
+            text = (self.tokenizer.decode(trace_ids) + self.spec.closing
+                    + "<answer>" + domain_values(answer_domain)[0] + "</answer>")
+            bounded = {"limit": thinking_budget, "forced_close": forced,
+                       "trace_tokens": len(trace_ids),
+                       "termination": "budget" if forced else "natural"}
         ids = self.tokenizer.encode(text)[:max_new_tokens]
         raw = self.tokenizer.decode(ids)
         result = {
@@ -80,6 +92,8 @@ class MockBackend:
             result["answer_constraint"] = constraint_metadata(answer_domain, thinking)
             if len(ids) < max_new_tokens:
                 result["finish_reason"] = "answer_closed"
+        if bounded is not None:
+            result["bounded_thinking"] = bounded
         return result
 
     def close(self):
@@ -144,7 +158,8 @@ class TransformersBackend:
             raise RuntimeError("thinking ON/OFF가 동일한 템플릿을 생성했습니다")
 
     def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False,
-                 answer_domain=None, thinking=False, fit_context=False, prefill_chunk_size=None):
+                 answer_domain=None, thinking=False, fit_context=False, prefill_chunk_size=None,
+                 thinking_budget=None):
         from transformers import (
             LogitsProcessor,
             LogitsProcessorList,
@@ -185,6 +200,30 @@ class TransformersBackend:
             )
             if max_new_tokens < grammar.max_answer_tokens:
                 raise ContextBudgetError("토큰 예산이 완전한 답변 태그 생성에 필요한 길이보다 작습니다")
+        if thinking_budget is not None:
+            if (type(thinking_budget) is not int or thinking_budget < 1 or not thinking
+                    or grammar is None or stop_think or self.spec.family != "qwen3"):
+                raise ValueError("제한된 추가 풀이는 Qwen3의 열린 풀이와 유효한 답 문법이 필요합니다")
+            if max_new_tokens < thinking_budget + len(closing_ids) + grammar.max_answer_tokens:
+                raise ContextBudgetError("추가 풀이·닫기·최종 답변을 위한 예약 공간이 부족합니다")
+
+        bounded = {"forced_close": False}
+
+        class BoundedThought(LogitsProcessor):
+            def __call__(self, input_ids, scores):
+                # Natural closure activates the unchanged finite answer grammar.
+                if grammar.node(input_ids) is not None:
+                    return scores
+                generated = input_ids.shape[-1] - input_len
+                if generated < thinking_budget:
+                    return scores
+                position = generated - thinking_budget
+                if position >= len(closing_ids):
+                    raise RuntimeError("예약한 풀이 닫기 토큰이 실제 생성과 일치하지 않습니다")
+                bounded["forced_close"] = True
+                masked = scores.new_full(scores.shape, float("-inf"))
+                masked[:, closing_ids[position]] = 0.0
+                return masked
 
         class StopThink(StoppingCriteria):
             def __call__(self, input_ids, scores, **kwargs):
@@ -206,6 +245,8 @@ class TransformersBackend:
         processors = LogitsProcessorList([PresencePenalty()])
         stops = StoppingCriteriaList()
         if grammar is not None:
+            if thinking_budget is not None:
+                processors.append(BoundedThought())
             processors.append(grammar)
             stops.append(StopAnswer())
         elif stop_think:
@@ -272,6 +313,14 @@ class TransformersBackend:
         }
         if grammar is not None:
             result["answer_constraint"] = constraint_metadata(answer_domain, thinking)
+        if thinking_budget is not None:
+            result["bounded_thinking"] = {
+                "limit": thinking_budget, "forced_close": bounded["forced_close"],
+                "trace_tokens": grammar.start - input_len - len(closing_ids)
+                if grammar.start is not None else len(ids),
+                "termination": "budget" if bounded["forced_close"] else "natural"
+                if grammar.start is not None else "incomplete",
+            }
         if fit_context:
             result["token_budget"] = {
                 "requested_new_tokens": requested_tokens,
