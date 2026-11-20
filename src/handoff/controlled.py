@@ -872,7 +872,7 @@ def long_probe_prompt(tokenizer, spec, item, limit, answer_tokens):
     return prompt
 
 
-def hardware_probes(directory, plan, config, models, backend):
+def hardware_probes(directory, plan, config, models, backend, items=()):
     """Actual short continuation and near-context prefill; never scored as research."""
     journal = Journal(Path(directory) / "diagnostics", {"fingerprint": digest([plan["fingerprint"], "probes-v1"])}, backend)
     journal.path.mkdir(exist_ok=True)
@@ -902,6 +902,32 @@ def hardware_probes(directory, plan, config, models, backend):
                     raise IntegrityError("실제 GPU 진단에서 답 형식을 완성하지 못했습니다")
                 journal.finish("completed", evaluation=evaluation, diagnostic_only=True,
                                interpretation="입력·종료·메모리 진단이며 정확도 실험 결과가 아님")
+            except BaseException as error:
+                if journal.active is not None:
+                    journal.finish("runtime_failure", metrics_complete=journal.active["pending_stage"] is None,
+                                   error={"type": type(error).__name__, "message": str(error)})
+                raise
+    # Inspect actual corrected questions in real model calls before research.
+    # Their predictions are diagnostic only, never added to research accuracy.
+    repaired_ids = {"aime2025/test/18", "aime2025/test/19", "aime2025/test/27"}
+    for item in (i for i in items if i["id"] in repaired_ids):
+        if any(ord(char) < 32 for char in item["question"]):
+            raise IntegrityError("복원한 실제 문항 진단에 제어 문자가 남았습니다")
+        for key, model in models.items():
+            condition = case(item, 0, "repaired_input_probe", key, 128)
+            if row := journal.get(condition):
+                if row["status"] != "completed":
+                    raise IntegrityError("이전 실제 문항 진단 실패를 자동 재시도하지 않습니다")
+                continue
+            journal.start(condition)
+            try:
+                evaluation = solve(journal, model, item, 0, config, 128)
+                if (not evaluation["output_contract_valid"]
+                        or any(item["question"] not in stage["prompt"] for stage in journal.active["stages"])):
+                    raise IntegrityError("실제 문항 진단의 입력·답 형식이 다릅니다")
+                journal.finish("completed", evaluation=evaluation, diagnostic_only=True,
+                               input_question_digest=digest(item["question"]),
+                               interpretation="수정 입력의 실제 모델 전달 확인; 정답률 비교에서 제외")
             except BaseException as error:
                 if journal.active is not None:
                     journal.finish("runtime_failure", metrics_complete=journal.active["pending_stage"] is None,
@@ -965,7 +991,7 @@ def run(directory, backend="transformers", *, resume=False, max_cases=None):
                                answer_domain={"kind": "choice", "labels": ["A"]})
                 journal.event("model_ready", model=key, code_digest=code_hash())
             index = {i["id"]: i for i in items}
-            hardware_probes(directory, plan, config, models, backend)
+            hardware_probes(directory, plan, config, models, backend, items)
             journal.event("hardware_probes_passed", code_revision=revision(), code_digest=code_hash())
             done = 0
             for condition in plan["cases"]:
