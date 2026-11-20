@@ -231,6 +231,36 @@ def test_long_prefill_probe_and_prefix_probe_are_excluded_from_research_plan(tmp
             assert row["stages"][0]["input_tokens"] >= 0.9 * 40960
 
 
+def test_repaired_actual_questions_are_sent_to_both_models_only_as_diagnostics(tmp_path):
+    journal, models, cfg = local_journal(tmp_path)
+    items = [{"id": f"aime2025/test/{n}", "dataset": "aime2025", "kind": "integer",
+              "question": r"Compute $\\frac{1}{2}+\\frac{1}{2}$.", "answer": "999"}
+             for n in (18, 19, 27)]
+    hardware_probes(tmp_path, journal.plan, cfg, models, "mock", items)
+    records = [read_json(p) for p in (tmp_path / "diagnostics/records").glob("*.json")]
+    assert len(records) == 10 and all(row["diagnostic_only"] for row in records)
+    actual = [r for r in records if r["condition"]["kind"] == "repaired_input_probe"]
+    assert len(actual) == 6 and not list((tmp_path / "records").glob("*.json"))
+    for row in actual:
+        item = next(i for i in items if i["id"] == row["condition"]["item_id"])
+        assert row["input_question_digest"] == digest(item["question"])
+        assert all(item["question"] in stage["prompt"] for stage in row["stages"])
+        assert row["status"] == "completed"  # A wrong prediction is not an input defect.
+
+
+def test_broken_actual_input_blocks_research_and_diagnostics_never_overwrite(tmp_path):
+    journal, models, cfg = local_journal(tmp_path)
+    item = {"id": "aime2025/test/18", "dataset": "aime2025", "kind": "integer",
+            "question": "Broken \x0crac{1}{2}", "answer": "1"}
+    with pytest.raises(IntegrityError, match="제어 문자"):
+        hardware_probes(tmp_path, journal.plan, cfg, models, "mock", [item])
+    before = {p: p.read_bytes() for p in (tmp_path / "diagnostics/records").glob("*.json")}
+    assert len(before) == 4 and not list((tmp_path / "records").glob("*.json"))
+    with pytest.raises(IntegrityError, match="제어 문자"):
+        hardware_probes(tmp_path, journal.plan, cfg, models, "mock", [item])
+    assert all(p.read_bytes() == content for p, content in before.items())
+
+
 def test_registered_model_revisions_are_part_of_execution_identity():
     for key in read_json(CONFIG)["models"]:
         spec = dataclasses.asdict(MODELS[key])
