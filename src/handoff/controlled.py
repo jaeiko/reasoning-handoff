@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .backend import ContextBudgetError, create_backend
+from .aime25_inputs import CORRECTED_ITEMS_DIGEST, validate_source_metadata
 from .contracts import FiniteAnswerGrammar, answer_domain, answer_value_valid
 from .core import (MODELS, atomic_json, cut_trace, digest, evaluate_output,
                    find_sequence, make_prompt, parse_trace, question_prompt, read_json, validate_text)
@@ -35,7 +36,7 @@ from .runner import case_seed, code_hash, locked, runtime_info
 COUNTS = {"mmlupro": 70, "aime2025": 30, "zebralogic": 678}
 INPUT_DIGESTS = {
     "mmlupro": "fd1fda5e4b2981838d64bf57de655fa0930389103b0923bdca9555ee2001e22a",
-    "aime2025": "6ac2c533e1ef12eb7d195db63c86b82a3196ebcdb0c20a575250eb8d21aac85e",
+    "aime2025": CORRECTED_ITEMS_DIGEST,
     "zebralogic": "a985fb6bc6e93fdb26e3535bf6c5e4f968dd60236427eb6ca312f17b7d0bad25",
 }
 SAMPLING_KEYS = {"temperature", "top_p", "top_k", "presence_penalty"}
@@ -193,12 +194,17 @@ def offline_cases(config, items, seed):
     return result
 
 
-def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="research"):
-    counts = COUNTS if counts is None else counts
-    if set(counts) != set(COUNTS) or purpose not in ("research", "canary"):
-        raise ValueError("고정한 세 입력과 실행 목적이 필요합니다")
-    if purpose == "research" and counts != COUNTS:
-        raise ValueError("본 실험에는 고정한 개발 문항 70·30·678개가 모두 필요합니다")
+def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="research", datasets=None):
+    selected = list(COUNTS) if datasets is None else datasets
+    if (not isinstance(selected, list) or not selected or len(set(selected)) != len(selected)
+            or not set(selected) <= set(COUNTS)):
+        raise ValueError("중복 없는 데이터셋 목록이 필요합니다")
+    expected = {name: COUNTS[name] for name in selected}
+    counts = expected if counts is None else counts
+    if set(counts) != set(selected) or purpose not in ("research", "canary"):
+        raise ValueError("선택한 고정 입력과 실행 목적이 필요합니다")
+    if purpose == "research" and counts != expected:
+        raise ValueError("본 실험에는 선택한 데이터셋의 전체 개발 문항이 필요합니다")
     config = validate(read_json(config_path))
     all_items, metadata = [], {}
     for name, count in counts.items():
@@ -211,6 +217,8 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
             raise IntegrityError("ZebraLogic 퍼즐 묶음 정보가 없습니다")
         if purpose == "research" and digest(items) != INPUT_DIGESTS[name]:
             raise IntegrityError("검증한 개발 문항 집합과 다릅니다: " + name)
+        if purpose == "research" and name == "aime2025":
+            validate_source_metadata(meta.get("source", {}))
         all_items.extend(items)
         metadata[name] = meta
     if len({i["id"] for i in all_items}) != len(all_items):
@@ -1000,6 +1008,8 @@ def main():
     p.add_argument("--config", required=True)
     p.add_argument("--output", required=True)
     p.add_argument("--session")
+    p.add_argument("--datasets", nargs="+", choices=list(COUNTS),
+                   help="생략하면 기존 세 자료 전부; 선택하면 해당 자료 전체 문항만 새로 실행")
     for command in ("run", "supervise"):
         p = sub.add_parser(command)
         p.add_argument("directory")
@@ -1011,7 +1021,7 @@ def main():
         p.add_argument("directory")
     args = parser.parse_args()
     if args.command == "prepare":
-        value = prepare(args.inputs, args.config, args.output, session=args.session)
+        value = prepare(args.inputs, args.config, args.output, session=args.session, datasets=args.datasets)
         print(json.dumps({"fingerprint": value["fingerprint"], "planned": len(value["cases"])}))
     elif args.command == "run":
         run(args.directory, resume=args.resume, max_cases=args.max_cases)

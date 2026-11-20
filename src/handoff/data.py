@@ -6,6 +6,7 @@ import urllib.request
 from pathlib import Path
 
 from .core import atomic_json, digest, validate_text
+from .aime25_inputs import repair_question, repaired_source_metadata
 
 
 LOGIQA_REVISION = "955e1d3df6c59d9bfb44d9913da1e1a27ec14e18"
@@ -49,7 +50,10 @@ def load_items(path):
         if row["id"] in ids:
             raise ValueError(f"중복 문항 ID: {row['id']}")
         ids.add(row["id"])
-        validate_text(row["question"])
+        try:
+            validate_text(row["question"])
+        except ValueError as exc:
+            raise ValueError(f"문항 {row['id']}: {exc}") from exc
         if row["kind"] not in ("integer", "number", "choice", "exact", "olympiad"):
             raise ValueError("지원하지 않는 정답 형식")
     if not rows:
@@ -65,6 +69,7 @@ def prepare(name, output, limit, seed, partition):
         raise ValueError("partition은 pilot 또는 evaluation이어야 합니다")
     source = {}
     rows = []
+    question_repairs = []
     if name == "logiqa":
         split = "dev" if partition == "pilot" else "test"
         url = f"https://raw.githubusercontent.com/csitfun/LogiQA2.0/{LOGIQA_REVISION}/logiqa/DATA/LOGIQA/{split}.txt"
@@ -105,6 +110,10 @@ def prepare(name, output, limit, seed, partition):
             extra = {}
             if name.startswith("aime"):
                 answer, kind = str(d["answer"]), "integer"
+                if name == "aime2025":
+                    question, repair = repair_question(question, d.get("id", i), revision=revision)
+                    if repair:
+                        question_repairs.append(repair)
             elif name == "arc":
                 # 숫자 선택지 라벨(1~4)도 원본 그대로 유지한다.
                 question += "\n" + "\n".join(
@@ -189,6 +198,17 @@ def prepare(name, output, limit, seed, partition):
     if limit > len(rows):
         raise ValueError(f"요청 {limit}개 > 분할의 가용 문항 {len(rows)}개")
     rows = rows[:limit]
+    if name == "aime2025":
+        selected_ids = {r["id"] for r in rows}
+        source = repaired_source_metadata(source, [r for r in question_repairs
+                                                   if r["item_id"] in selected_ids])
+    # Validate before creating output; malformed source text must not leave an
+    # apparently prepared input file for a later GPU run to consume.
+    for row in rows:
+        try:
+            validate_text(row["question"])
+        except ValueError as exc:
+            raise ValueError(f"문항 {row['id']}: {exc}") from exc
     path = Path(output)
     if path.exists():
         raise FileExistsError(f"기존 문항 파일을 덮어쓰지 않습니다: {path}")

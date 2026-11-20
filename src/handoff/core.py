@@ -140,6 +140,12 @@ CONTROL_MARKERS = (
 def validate_text(text):
     if not isinstance(text, str) or not text.strip():
         raise ValueError("비어 있는 입력 텍스트")
+    for offset, char in enumerate(text):
+        if (ord(char) < 32 and char not in "\n\r\t") or ord(char) == 127:
+            raise ValueError(
+                f"입력 텍스트 {offset}번째에 제어 문자 U+{ord(char):04X}가 있습니다. "
+                "원문을 확인하고 별도 입력 버전으로 수정하세요"
+            )
     if any(marker in text for marker in CONTROL_MARKERS):
         raise ValueError("문제 또는 trace에 채팅 제어 토큰이 들어 있습니다")
 
