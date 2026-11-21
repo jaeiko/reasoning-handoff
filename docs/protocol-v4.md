@@ -109,3 +109,11 @@ python -m handoff.transition report NEW_RUN --review NEW_RUN/exposure-review.jso
 같은 참조 실행에 전환 문장 없는 A까지 모두 저장돼 있다면 `prepare` 명령에 `--reuse-tag-only`를 추가한다. 이 경우 원문·토큰·시간과 실패를 포함한 A의 기존 기록을 옮기고 **B만 새로 실행**한다. 결과표에서 새 B와 과거 A의 시간 측정 시점을 표시한다. 같은 실행 구간에서 잰 시간 비교가 필요하면 둘 다 새로 측정하는 기본 전환 비교를 사용한다.
 
 검토 목록에는 문항, 공식 정답, 실제 전달 부분, 자동 탐지 후보를 담는다. 수신 모델이 낸 답을 보기 전에 원문을 읽고 `decision`에 `exposed`(정답 선택 또는 정답값이 이미 드러남), `clean`(드러나지 않음), `uncertain`(판정이 불확실함) 중 하나를 써넣고 `reason`에 근거를 남긴다. 선택지 알파벳 없이 정답값만 나와도 원문을 보고 판정한다. `transition_summary.json`은 `clean`으로 판정한 동일 문항·반복에 대한 A, B, 해당 수신 모델 혼자 풀기 결과를 제공한다. 항목 수와 미검토·불확실·전달 불일치 건수를 함께 확인한다.
+
+## ZebraLogic 오프라인 B와 혼자 풀기
+
+`prepare --datasets zebralogic --offline-b-only`는 고정 개발 678문항의 혼자 끝까지 풀기와 전환 문장을 붙인 오프라인 전달만 계획한다. 각 모델의 단독 풀이를 한 번 생성해 대조군과 송신 원본에 함께 사용한다. 첫 반복 17번만 비교하는 설정이라면 단독 1,356건과 B 5,424건을 실행한다.
+
+검수는 저장한 수신 요청을 재구성해 실제 전환 문장과 절단량을 확인한다. `summary.json`의 `b_vs_solo`는 같은 문항과 수신 모델에서 정확도, 총 토큰/문항, 두 모델의 요청 시간 합계(초/문항)를 비교한다. B의 합계에 송신 모델이 전체 풀이와 답을 생성한 비용을 포함한다. 정답 노출을 검토할 때도 `handoff.transition review-template`과 `report`를 사용해 같은 검토 문항에서 B와 혼자 풀기의 결과를 나란히 낸다.
+
+`python -m handoff.zebra_queue ZEBRA_RUN --after-b UPSTREAM_B --gpu-lock GPU_LOCK`은 앞선 두 B 실행이 완료되고 검수를 통과한 뒤 같은 GPU 잠금을 받아 실행한다. `queue-status.json`에 대기·실행·완료 상태를 남기고, 검수를 통과한 결과는 `b-vs-solo.tsv`에 저장한다.

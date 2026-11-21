@@ -14,6 +14,7 @@ from handoff.core import MODELS, atomic_json, digest, read_json
 from handoff.data import load_items
 from handoff.prefix_budget import PrefixIntegrityError
 from handoff.transition import matching_transfer, pairs, report, review_template
+from handoff.zebra_queue import READY, verify_completed_b
 
 
 ROOT = Path(__file__).parents[1]
@@ -57,6 +58,69 @@ def test_plan_has_fresh_baselines_answer_only_short_reasoning_matched_solos_and_
             assert any(p["kind"] == "online_solo" and p["receiver"] == c["receiver"]
                        and p["item_id"] == c["item_id"] and p["seed"] == c["seed"]
                        and p["receiver_budget"] == c["donor_budget"] + c["receiver_budget"] for p in plan)
+
+
+def test_offline_b_only_runs_b_and_explicit_solo_with_full_donor_cost(tmp_path, monkeypatch):
+    source, _, _ = setup(tmp_path, monkeypatch)
+    directory = tmp_path / "zebra"
+    plan = prepare(source / "inputs", source / "config.json", directory, datasets=["zebralogic"],
+                   counts={"zebralogic": 1}, purpose="canary", offline_b_only=True)
+    assert len(plan["cases"]) == 10
+    assert {c["kind"] for c in plan["cases"]} == {"offline_trace", "solo"}
+    controls = [c for c in plan["cases"] if c["kind"] == "solo"]
+    assert len(controls) == 2 and all(c["receiver_budget"] == "full" for c in controls)
+    assert all(c["answer_transition"] == "stop_instruction" and c["receiver_budget"] == 0
+               for c in plan["cases"] if c["kind"] == "offline_trace")
+    assert all(not g["offline_b"]["complete"] and g["b_minus_solo"]["mean_total_tokens"] is None
+               for g in summarize(directory)["b_vs_solo"])
+    result = run(directory, "mock")
+    assert result["complete"] and result["integrity_ok"] and len(result["b_vs_solo"]) == 8
+    assert set(result["stop_instruction_verified_requests_by_receiver"]) == {"qwen3_4b", "qwen3_8b"}
+    for group in result["b_vs_solo"]:
+        solo, b = group["recipient_solo_full"], group["offline_b"]
+        assert solo["planned"] == b["planned"] == 1 and solo["complete"] and b["complete"]
+        assert group["b_minus_solo"]["mean_total_tokens"] == b["mean_total_tokens"] - solo["mean_total_tokens"]
+        assert group["b_minus_solo"]["mean_request_seconds"] is None
+    journal = Journal(directory, plan, "mock")
+    for condition in plan["cases"]:
+        if condition["kind"] != "offline_trace":
+            continue
+        row = journal.get(condition)
+        if stages := row["stages"]:
+            assert stages[-1]["prompt"].endswith(STOP_INSTRUCTION + "\n</think>\n\n")
+            for field in ("input_tokens", "output_tokens"):
+                assert row["cost"][field] == row["source_cost"][field] + stages[-1]["generation"][field]
+    template = tmp_path / "zebra-review.jsonl"
+    assert review_template(directory, template)
+    entries = [json.loads(line) for line in template.read_text().splitlines()]
+    for row in entries:
+        row.update(decision="clean", reason="fixture review")
+    template.write_text("".join(json.dumps(row) + "\n" for row in entries))
+    reviewed = report(directory, template)
+    assert reviewed["b_vs_solo_time_origin"] == "same_run"
+    assert all(set(g["clean_only"]) == {"stop_instruction", "solo_full"}
+               for g in reviewed["groups"] if g["clean_only"])
+
+
+def test_zebra_queue_requires_both_completed_b_runs_with_prompt_proof(tmp_path):
+    atomic_json(tmp_path / "queue-status.json", {"state": READY})
+    for dataset, count, planned in (("mmlupro", 70, 2660), ("aime2025", 30, 1140)):
+        run_dir = tmp_path / dataset
+        plan = {"purpose": "research", "counts": {dataset: count}, "cases": [None] * planned,
+                "code_revision": "b-release", "code_digest": "b-hash"}
+        plan["fingerprint"] = digest(plan)
+        atomic_json(run_dir / "protocol.json", plan)
+        atomic_json(run_dir / "execution.json", {"code_revision": "b-release", "code_digest": "b-hash",
+                    "protocol": plan["fingerprint"], "environment": {"backend": "transformers"}})
+        atomic_json(run_dir / "supervisor_status.json", {"status": "complete", "worker_exit_code": 0})
+        atomic_json(run_dir / "audit.json", {"integrity_ok": True, "complete": True, "saved": planned})
+        atomic_json(run_dir / "first-pair-verified.json", {"protocol": plan["fingerprint"],
+                    "b_origin": "b-release", "code_digest": "b-hash"})
+    verify_completed_b(tmp_path, "b-release")
+    proof = tmp_path / "aime2025/first-pair-verified.json"
+    atomic_json(proof, {**read_json(proof), "b_origin": "wrong-release"})
+    with pytest.raises(IntegrityError, match="aime2025"):
+        verify_completed_b(tmp_path, "b-release")
 
 
 @pytest.mark.parametrize("reuse_tag_only", [False, True])

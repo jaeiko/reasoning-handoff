@@ -79,8 +79,9 @@ def validate(config):
             "full_thinking_tokens", "answer_tokens", "receiver_budgets", "ratios",
             "short_ratio", "online_budgets", "online_short_source_budget",
             "prefill_chunk_size", "online_datasets"}
-    if (set(config) - {"transition_ab"} != keys
-            or ("transition_ab" in config and config["transition_ab"] is not True)
+    transition_modes = {"transition_ab", "offline_b_only"} & set(config)
+    if (set(config) - transition_modes != keys or len(transition_modes) > 1
+            or any(config[mode] is not True for mode in transition_modes)
             or type(config["schema_version"]) is not int or config["schema_version"] != 4):
         raise ValueError("v4 설정 키 또는 버전이 다릅니다")
     if config["models"] != ["qwen3_4b", "qwen3_8b"]:
@@ -161,6 +162,15 @@ def transition_cases(cases, config):
                 yield {**condition, "answer_transition": mode}
 
 
+def offline_b_cases(cases):
+    for condition in cases:
+        kind, budget = condition["kind"], condition["receiver_budget"]
+        if kind == "solo" and budget == "full":
+            yield condition
+        elif kind == "offline_trace" and budget == 0:
+            yield {**condition, "answer_transition": "stop_instruction"}
+
+
 def receiver_prefix(condition, prefix):
     mode = condition.get("answer_transition")
     if mode is None:
@@ -184,12 +194,13 @@ def plan_cases(config, items):
     result = []
     models, budgets = config["models"], config["receiver_budgets"]
     datasets = list(dict.fromkeys(i["dataset"] for i in items))
+    online_datasets = () if config.get("offline_b_only") else config["online_datasets"]
     for seed in config["seeds"]:
         for dataset in datasets:
             if dataset == "zebralogic":
                 continue  # Larger development cohort follows the two main datasets.
             result.extend(offline_cases(config, [i for i in items if i["dataset"] == dataset], seed))
-        for dataset in config["online_datasets"]:
+        for dataset in online_datasets:
             for item in [i for i in items if i["dataset"] == dataset]:
                 jobs = []
                 combinations = [(b, 0) for b in config["online_budgets"]]
@@ -208,6 +219,8 @@ def plan_cases(config, items):
         result.extend(offline_cases(config, [i for i in items if i["dataset"] == "zebralogic"], seed))
     if config.get("transition_ab"):
         result = list(transition_cases(result, config))
+    if config.get("offline_b_only"):
+        result = list(offline_b_cases(result))
     if len({digest(c) for c in result}) != len(result):
         raise IntegrityError("중복 실험 조건")
     return result
@@ -313,7 +326,8 @@ def copy_reference_controls(source, output, plan):
 
 
 def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="research",
-            datasets=None, transition_ab=False, reuse_controls=None, reuse_tag_only=False):
+            datasets=None, transition_ab=False, reuse_controls=None, reuse_tag_only=False,
+            offline_b_only=False):
     selected = list(COUNTS) if datasets is None else datasets
     if (not isinstance(selected, list) or not selected or len(set(selected)) != len(selected)
             or not set(selected) <= set(COUNTS)):
@@ -327,6 +341,8 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
     config = read_json(config_path)
     if transition_ab:
         config["transition_ab"] = True
+    if offline_b_only:
+        config["offline_b_only"] = True
     validate(config)
     if reuse_tag_only and (not config.get("transition_ab") or reuse_controls is None):
         raise ValueError("기존 태그만 조건을 재사용하려면 전환 비교와 참조 실행이 필요합니다")
@@ -766,6 +782,7 @@ def audit(directory):
         raise IntegrityError("고정한 기존 기준선 기록 누락")
     errors, tokenizers = [], {}
     saved, statuses, flags, observations = 0, Counter(), Counter(), Counter()
+    verified_b_receivers = Counter()
     item_index = {i["id"]: i for i in items}
     def tokenizer(key, backend):
         if key not in tokenizers:
@@ -819,6 +836,8 @@ def audit(directory):
                             make_prompt(tok, spec, question_prompt(item, 3), False, prefix if prefix else None))
             if expected != stage["prompt"]:
                 errors.append([path.stem, "actual_prompt_reconstruction"])
+            elif stage["name"] == "receiver_solve" and condition.get("answer_transition") == "stop_instruction":
+                verified_b_receivers[condition["receiver"]] += 1
             if stage["name"] == "receiver_solve" and row.get("answer_evaluation") is not None:
                 scored = dict(output)
                 thinking = stage["thinking_budget"] is not None
@@ -880,8 +899,35 @@ def audit(directory):
               "complete": saved == len(allowed), "statuses": dict(statuses),
               "quality_flags": dict(flags), "observations": dict(observations),
               "scope": "saved_provenance_requests_budgets_costs_not_proof_of_research_success"}
+    if config.get("offline_b_only"):
+        result["stop_instruction_verified_requests_by_receiver"] = dict(verified_b_receivers)
     atomic_json(Path(directory) / "audit.json", result)
     return result
+
+
+def compare_offline_b_to_solo(groups):
+    by_group = {tuple(g["group"]): g for g in groups}
+    paired = []
+    fields = ("planned", "saved", "complete", "answer_correct", "answer_accuracy", "correct",
+              "pipeline_success_rate", "statuses", "mean_total_tokens", "mean_request_seconds",
+              "mean_observed_pipeline_seconds")
+    for value in groups:
+        dataset, kind, provider, receiver, _, ratio, _, _ = value["group"]
+        if kind != "offline_trace":
+            continue
+        reference = by_group[(dataset, "solo", None, receiver, "full", None, None, None)]
+        solo = {name: reference[name] for name in fields}
+        handoff = {name: value[name] for name in fields}
+        changes = {}
+        for metric, scale in (("answer_accuracy", 100), ("pipeline_success_rate", 100),
+                              ("mean_total_tokens", 1), ("mean_request_seconds", 1),
+                              ("mean_observed_pipeline_seconds", 1)):
+            a, b = solo[metric], handoff[metric]
+            label = metric + "_percentage_points" if scale == 100 else metric
+            changes[label] = (b - a) * scale if a is not None and b is not None else None
+        paired.append({"dataset": dataset, "provider": provider, "receiver": receiver, "requested_ratio": ratio,
+                       "recipient_solo_full": solo, "offline_b": handoff, "b_minus_solo": changes})
+    return paired
 
 
 def summarize(directory):
@@ -893,7 +939,7 @@ def summarize(directory):
     planned = Counter()
     def group(c):
         key = (c["dataset"], c["kind"], c["provider"], c["receiver"], c["receiver_budget"], c["ratio"], c["donor_budget"])
-        return (*key, c.get("answer_transition")) if config.get("transition_ab") else key
+        return (*key, c.get("answer_transition")) if config.get("transition_ab") or config.get("offline_b_only") else key
     for c in plan["cases"]:
         planned[group(c)] += 1
         expected_questions[group(c), c["seed"]].add(c["item_id"])
@@ -950,6 +996,8 @@ def summarize(directory):
                                      "protocol": reference["protocol"], "time_origin": "recorded_in_reference_run"}
         report["reused_tag_only"] = {"rows": tag_only_rows, "code_revision": reference["code_revision"],
                                     "time_origin": "recorded_in_reference_run"}
+    if config.get("offline_b_only") and result["integrity_ok"]:
+        report["b_vs_solo"] = compare_offline_b_to_solo(values)
     atomic_json(Path(directory) / "summary.json", report)
     return report
 
@@ -1209,7 +1257,9 @@ def main():
     p.add_argument("--config", required=True)
     p.add_argument("--output", required=True)
     p.add_argument("--session")
-    p.add_argument("--transition-ab", action="store_true", help="수신 즉답의 닫기 태그와 전환 문장 추가를 비교")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--transition-ab", action="store_true", help="수신 즉답의 닫기 태그와 전환 문장 추가를 비교")
+    mode.add_argument("--offline-b-only", action="store_true", help="오프라인 전환 문장 조건과 단독 전체 풀이를 비교")
     p.add_argument("--reuse-controls", help="같은 입력·모델·설정의 기준선 결과를 읽기 전용으로 재사용할 경로")
     p.add_argument("--reuse-tag-only", action="store_true", help="참조 실행의 일치하는 전환 문장 없는 A도 재사용")
     p.add_argument("--datasets", nargs="+", choices=list(COUNTS),
@@ -1227,7 +1277,7 @@ def main():
     if args.command == "prepare":
         value = prepare(args.inputs, args.config, args.output, session=args.session, datasets=args.datasets,
                         transition_ab=args.transition_ab, reuse_controls=args.reuse_controls,
-                        reuse_tag_only=args.reuse_tag_only)
+                        reuse_tag_only=args.reuse_tag_only, offline_b_only=args.offline_b_only)
         print(json.dumps({"fingerprint": value["fingerprint"], "planned": len(value["cases"])}))
     elif args.command == "run":
         run(args.directory, resume=args.resume, max_cases=args.max_cases)
