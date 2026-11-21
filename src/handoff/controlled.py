@@ -1,7 +1,7 @@
 """Protocol v4: fresh, matched offline controls and actual bounded handoffs.
 
-This module deliberately has its own manifests and records. Legacy runs are
-read-only evidence, never sources for the new sampling/continuation protocol.
+Each run has its own manifest and records. The optional transition comparison
+can reuse unchanged controls from a verified v4 release without editing it.
 """
 from __future__ import annotations
 
@@ -40,6 +40,14 @@ INPUT_DIGESTS = {
     "zebralogic": "a985fb6bc6e93fdb26e3535bf6c5e4f968dd60236427eb6ca312f17b7d0bad25",
 }
 SAMPLING_KEYS = {"temperature", "top_p", "top_k", "presence_penalty"}
+TRANSITION_MODES = ("tag_only", "stop_instruction")
+STOP_INSTRUCTION = (
+    "Considering the limited time by the user, I have to give the solution based on the thinking directly now."
+)
+REFERENCE_RELEASES = {
+    "1eae191b750431d80e925d233a45eb4b4a8b36d7": "00260d8737b49ff12c55d52d12bc755a89dd8bc31a31a1ca13af3f111e391ca0",
+    "62eefa25f4adece10cec734aa02165f83a16458f": "d8d05b9fbe652185ac65962ff3df252d2df1958e73e2593118c6df34f5d77c8a",
+}
 
 
 class IntegrityError(ValueError):
@@ -71,7 +79,9 @@ def validate(config):
             "full_thinking_tokens", "answer_tokens", "receiver_budgets", "ratios",
             "short_ratio", "online_budgets", "online_short_source_budget",
             "prefill_chunk_size", "online_datasets"}
-    if set(config) != keys or type(config["schema_version"]) is not int or config["schema_version"] != 4:
+    if (set(config) - {"transition_ab"} != keys
+            or ("transition_ab" in config and config["transition_ab"] is not True)
+            or type(config["schema_version"]) is not int or config["schema_version"] != 4):
         raise ValueError("v4 설정 키 또는 버전이 다릅니다")
     if config["models"] != ["qwen3_4b", "qwen3_8b"]:
         raise ValueError("이 프로토콜은 고정한 Qwen3 4B·8B 쌍 전용입니다")
@@ -136,6 +146,39 @@ def baseline(item, seed, model):
     return case(item, seed, "solo", model, "full")
 
 
+def transition_cases(cases, config):
+    for condition in cases:
+        kind, budget = condition["kind"], condition["receiver_budget"]
+        if ((kind == "solo" and budget in (0, "full"))
+                or (kind == "online_solo" and budget in config["online_budgets"])):
+            yield condition
+        elif kind in ("offline_trace", "online") and budget == 0:
+            # Interleave and counterbalance the two prompts within an item/seed.
+            modes = TRANSITION_MODES
+            if int(digest(condition)[-1], 16) % 2:
+                modes = modes[::-1]
+            for mode in modes:
+                yield {**condition, "answer_transition": mode}
+
+
+def receiver_prefix(condition, prefix):
+    mode = condition.get("answer_transition")
+    if mode is None:
+        return prefix
+    if (mode not in TRANSITION_MODES or condition["receiver_budget"] != 0
+            or condition["kind"] not in ("offline_trace", "online") or not prefix):
+        raise IntegrityError("전환 지시는 유효한 전달 풀이를 받은 즉답 조건에만 적용합니다")
+    if mode == "tag_only":
+        return prefix
+    if prefix.endswith("\n\n"):
+        separator = ""
+    elif prefix.endswith("\n"):
+        separator = "\n"
+    else:
+        separator = "\n\n"
+    return prefix + separator + STOP_INSTRUCTION
+
+
 def plan_cases(config, items):
     """Sources precede dependents; every seed includes the whole frozen cohort."""
     result = []
@@ -163,6 +206,8 @@ def plan_cases(config, items):
                 result.extend(jobs)
     for seed in config["seeds"]:
         result.extend(offline_cases(config, [i for i in items if i["dataset"] == "zebralogic"], seed))
+    if config.get("transition_ab"):
+        result = list(transition_cases(result, config))
     if len({digest(c) for c in result}) != len(result):
         raise IntegrityError("중복 실험 조건")
     return result
@@ -194,7 +239,64 @@ def offline_cases(config, items, seed):
     return result
 
 
-def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="research", datasets=None):
+def reference_controls(directory, config, cases, files, purpose):
+    """Freeze the verified hashes of the unchanged solo controls before copying."""
+    directory = Path(directory)
+    plan = read_json(directory / "protocol.json")
+    execution = read_json(directory / "execution.json")
+    source_config = validate(read_json(directory / "config.json"))
+    body = {k: v for k, v in plan.items() if k != "fingerprint"}
+    source_revision = plan["code_revision"]
+    expected_code = REFERENCE_RELEASES.get(source_revision)
+    if purpose == "canary" and source_revision == revision():
+        expected_code = code_hash()
+    environment = execution["environment"]
+    generation = {k: v for k, v in config.items() if k not in ("transition_ab", "seeds")}
+    original_generation = {k: v for k, v in source_config.items() if k != "seeds"}
+    if (plan["purpose"] != purpose or digest(body) != plan["fingerprint"]
+            or expected_code is None or plan["code_digest"] != expected_code
+            or execution["protocol"] != plan["fingerprint"] or execution["code_revision"] != source_revision
+            or execution["code_digest"] != expected_code or plan["config_digest"] != digest(source_config)
+            or generation != original_generation or not set(config["seeds"]) <= set(source_config["seeds"])
+            or files.items() - plan["files"].items()
+            or environment["models"] != {k: dataclasses.asdict(MODELS[k]) for k in config["models"]}
+            or purpose == "research" and environment["backend"] != "transformers"):
+        raise IntegrityError("기준선 참조 실행의 코드·입력·설정·모델 출처가 다릅니다")
+    available = {digest(c) for c in plan["cases"]}
+    journal = Journal(directory, plan, environment["backend"])
+    records = {}
+    for condition in cases:
+        if condition["kind"] not in ("solo", "online_solo"):
+            continue
+        key = digest(condition)
+        row = journal.get(condition) if key in available else None
+        if (row is None or row["backend"] != environment["backend"]
+                or row["status"] not in ("completed", "quality_failure", "unavailable")
+                or not row["cost"]["metrics_complete"] or row["cost"] != costs(row)):
+            raise IntegrityError("보존된 기준선 기록이 없거나 검수에 실패했습니다: " + str(condition))
+        records[key] = row["record_digest"]
+    return {"protocol": plan["fingerprint"], "code_revision": source_revision, "code_digest": expected_code,
+            "environment": environment, "records": records}
+
+
+def copy_reference_controls(source, output, plan):
+    reference = plan["control_reference"]
+    original = Journal(source, {"fingerprint": reference["protocol"]}, reference["environment"]["backend"])
+    for condition in plan["cases"]:
+        key = digest(condition)
+        if key not in reference["records"]:
+            continue
+        row = original.get(condition)
+        if not row or row["record_digest"] != reference["records"][key]:
+            raise IntegrityError("계획 고정 뒤 기존 기준선이 바뀌었습니다")
+        row["protocol"] = plan["fingerprint"]
+        row.pop("record_digest")
+        row["record_digest"] = digest(row)
+        atomic_json(output / "records" / (key + ".json"), row)
+
+
+def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="research",
+            datasets=None, transition_ab=False, reuse_controls=None):
     selected = list(COUNTS) if datasets is None else datasets
     if (not isinstance(selected, list) or not selected or len(set(selected)) != len(selected)
             or not set(selected) <= set(COUNTS)):
@@ -205,7 +307,12 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
         raise ValueError("선택한 고정 입력과 실행 목적이 필요합니다")
     if purpose == "research" and counts != expected:
         raise ValueError("본 실험에는 선택한 데이터셋의 전체 개발 문항이 필요합니다")
-    config = validate(read_json(config_path))
+    config = read_json(config_path)
+    if transition_ab:
+        config["transition_ab"] = True
+    validate(config)
+    files = {f"inputs/{name}{suffix}": sha(Path(inputs) / (name + suffix))
+             for name in counts for suffix in (".jsonl", ".jsonl.meta.json")}
     all_items, metadata = [], {}
     for name, count in counts.items():
         path = Path(inputs) / (name + ".jsonl")
@@ -227,25 +334,37 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
         answer_domain(item)
         if not answer_value_valid(str(item["answer"]), item):
             raise IntegrityError("입력 정답 형식이 잘못되었습니다: " + item["id"])
+    cases = plan_cases(config, all_items)
+    reference = None
+    if reuse_controls is not None:
+        if not config.get("transition_ab"):
+            raise ValueError("기존 기준선 재사용은 전환 문장 비교에만 허용합니다")
+        reference = reference_controls(reuse_controls, config, cases, files, purpose)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     (output / "inputs").mkdir()
     for name in counts:
         for suffix in (".jsonl", ".jsonl.meta.json"):
             shutil.copy2(Path(inputs) / (name + suffix), output / "inputs" / (name + suffix))
+    if any(sha(output / name) != checksum for name, checksum in files.items()):
+        raise IntegrityError("실행 계획을 준비하는 동안 고정 입력이 바뀌었습니다")
     atomic_json(output / "config.json", config)
     plan = {"schema_version": 4, "created_at_utc": now(), "purpose": purpose,
             "code_revision": revision(), "code_digest": code_hash(), "session": session,
             "counts": counts, "metadata": metadata,
-            "files": {str(p.relative_to(output)): sha(p) for p in sorted((output / "inputs").iterdir())},
-            "config_digest": digest(config), "cases": plan_cases(config, all_items),
+            "files": files,
+            "config_digest": digest(config), "cases": cases,
             "source_results": "fresh_this_protocol_only", "automatic_retries": 0,
             "failure_denominator": "all_planned_item_seed_conditions",
             "thinking_cap_counts": "receiver_trace_tokens_excludes_closing;online_source_generation_includes_natural_closing",
             "timing_regime": "two_models_resident_warm_single_pass_bounded_thinking_and_answer",
             "full_thinking_limit_policy": "reserve_answer_space_mark_incomplete_as_quality_failure",
             "success_margin": None, "no_automatic_research_success_claim": True}
+    if reference is not None:
+        plan.update(control_reference=reference, source_results="verified_reference_controls")
     plan["fingerprint"] = digest(plan)
+    if reference is not None:
+        copy_reference_controls(reuse_controls, output, plan)
     atomic_json(output / "protocol.json", plan)
     return plan
 
@@ -286,14 +405,21 @@ class Journal:
         print(json.dumps(value, ensure_ascii=False), flush=True)
 
     def get(self, condition):
-        path = self.path / "records" / (digest(condition) + ".json")
+        key = digest(condition)
+        path = self.path / "records" / (key + ".json")
+        reference = self.plan.get("control_reference", {})
+        original_digest = reference.get("records", {}).get(key)
         if not path.exists():
+            if original_digest is not None:
+                raise IntegrityError("고정한 기존 기준선 기록이 없습니다: " + str(path))
             return None
         row = read_json(path)
         content = {k: v for k, v in row.items() if k != "record_digest"}
         if (row.get("condition") != condition or row.get("protocol") != self.plan["fingerprint"]
                 or row.get("record_digest") != digest(content)):
             raise IntegrityError("결과 내용·조건·실행 해시가 일치하지 않습니다: " + str(path))
+        if original_digest is not None and digest({**content, "protocol": reference["protocol"]}) != original_digest:
+            raise IntegrityError("재사용한 기준선의 원기록 해시가 다릅니다: " + str(path))
         return row
 
     def start(self, condition):
@@ -583,7 +709,7 @@ def execute(journal, condition, item, config, models):
             journal.active["transferred_text"] = prefix
             journal.active["exposure"] = exposure_audit(prefix, item["answer"], item["kind"])
         evaluation = solve(journal, models[condition["receiver"]], item, condition["seed"],
-                           config, condition["receiver_budget"], prefix)
+                           config, condition["receiver_budget"], receiver_prefix(condition, prefix))
         journal.active["observed_wall_seconds"] = (time.perf_counter() - started
                                                    if journal.backend != "mock" else None)
         if journal.active["quality_flags"]:
@@ -609,6 +735,9 @@ def audit(directory):
     journal = Journal(directory, plan, "transformers")
     paths = list((Path(directory) / "records").glob("*.json"))
     allowed = {digest(c): c for c in plan["cases"]}
+    reference_keys = plan.get("control_reference", {}).get("records", {}).keys()
+    if reference_keys - {path.stem for path in paths}:
+        raise IntegrityError("고정한 기존 기준선 기록 누락")
     errors, tokenizers = [], {}
     saved, statuses, flags, observations = 0, Counter(), Counter(), Counter()
     item_index = {i["id"]: i for i in items}
@@ -632,6 +761,9 @@ def audit(directory):
         observations.update(row.get("observations", []))
         condition = row["condition"]
         item = item_index[condition["item_id"]]
+        if condition.get("answer_transition") and (prefix := row.get("transferred_text")):
+            if row.get("exposure") != exposure_audit(prefix, item["answer"], item["kind"]):
+                errors.append([path.stem, "exposure_evidence"])
         for stage in row["stages"]:
             output = stage["generation"]
             tok = tokenizer(stage["model"], row["backend"])
@@ -646,8 +778,16 @@ def audit(directory):
             spec = MODELS[stage["model"]]
             if stage["name"] == "donor_thought":
                 expected = think_prompt(tok, spec, question_prompt(item, 3))
+                if condition.get("answer_transition") and row.get("donor_thought"):
+                    thought_ids = row["donor_thought"]["ids"]
+                    close_ids = tok.encode(spec.closing, add_special_tokens=False)
+                    close_at = find_sequence(output["ids"], close_ids)
+                    expected_ids = output["ids"][:close_at] if close_at >= 0 else output["ids"]
+                    if (thought_ids != expected_ids or stage["budget"] != condition["donor_budget"]
+                            or row["donor_thought"]["natural_close"] != (close_at >= 0)):
+                        errors.append([path.stem, "actual_online_donor_tokens"])
             else:
-                prefix = row.get("transferred_text", "")
+                prefix = receiver_prefix(condition, row.get("transferred_text", ""))
                 expected = (think_prompt(tok, spec, question_prompt(item, 3), prefix)
                             if condition["receiver_budget"] != 0 else
                             make_prompt(tok, spec, question_prompt(item, 3), False, prefix if prefix else None))
@@ -726,7 +866,8 @@ def summarize(directory):
     expected_questions = defaultdict(set)
     planned = Counter()
     def group(c):
-        return (c["dataset"], c["kind"], c["provider"], c["receiver"], c["receiver_budget"], c["ratio"], c["donor_budget"])
+        key = (c["dataset"], c["kind"], c["provider"], c["receiver"], c["receiver_budget"], c["ratio"], c["donor_budget"])
+        return (*key, c.get("answer_transition")) if config.get("transition_ab") else key
     for c in plan["cases"]:
         planned[group(c)] += 1
         expected_questions[group(c), c["seed"]].add(c["item_id"])
@@ -771,12 +912,15 @@ def summarize(directory):
                                      "answer_correct": sum(r["condition"]["seed"] == seed and r.get("answer_evaluation", {}).get("correct") is True for r in rows),
                                      "pipeline_correct": sum(r["condition"]["seed"] == seed and r["evaluation"].get("correct") is True for r in rows)}
                                     for seed in config["seeds"]]})
-    report = {**result, "groups": values, "accuracy_margin": None,
-              "metric_definitions": {"answer_accuracy": "valid model answers / all planned item-seed cases",
+    report = {**result, "groups": values, "accuracy_margin": None, "purpose": plan["purpose"],
+              "metric_definitions": {"answer_accuracy": "correct model answers / all planned item-seed cases",
                                      "pipeline_success_rate": "correct answers with valid complete protocol / all planned cases; quality failures count as incorrect"},
               "repeated_seeds_are_not_independent_questions": True,
               "cost_scope": "all_donor_and_receiver_input_output_tokens_single_pass_per_solver",
               "no_automatic_research_success_claim": True}
+    if reference := plan.get("control_reference"):
+        report["reused_controls"] = {"rows": len(reference["records"]), "code_revision": reference["code_revision"],
+                                     "protocol": reference["protocol"], "time_origin": "recorded_in_reference_run"}
     atomic_json(Path(directory) / "summary.json", report)
     return report
 
@@ -951,6 +1095,8 @@ def run(directory, backend="transformers", *, resume=False, max_cases=None):
             raise ValueError("기존 실행은 --resume을 명시해야 하며 실패를 재시도하지 않습니다")
         environment = {"backend": backend, "runtime": runtime_info(),
                        "models": {k: dataclasses.asdict(MODELS[k]) for k in config["models"]}}
+        if "control_reference" in plan and environment != plan["control_reference"]["environment"]:
+            raise IntegrityError("기존 기준선과 새 요청의 모델·실행 환경이 다릅니다")
         if execution.exists():
             original = read_json(execution)
             if original["environment"] != environment or original["protocol"] != plan["fingerprint"]:
@@ -1034,6 +1180,8 @@ def main():
     p.add_argument("--config", required=True)
     p.add_argument("--output", required=True)
     p.add_argument("--session")
+    p.add_argument("--transition-ab", action="store_true", help="수신 즉답의 닫기 태그와 전환 문장 추가를 비교")
+    p.add_argument("--reuse-controls", help="같은 입력·모델·설정의 기준선 결과를 읽기 전용으로 재사용할 경로")
     p.add_argument("--datasets", nargs="+", choices=list(COUNTS),
                    help="생략하면 기존 세 자료 전부; 선택하면 해당 자료 전체 문항만 새로 실행")
     for command in ("run", "supervise"):
@@ -1047,7 +1195,8 @@ def main():
         p.add_argument("directory")
     args = parser.parse_args()
     if args.command == "prepare":
-        value = prepare(args.inputs, args.config, args.output, session=args.session, datasets=args.datasets)
+        value = prepare(args.inputs, args.config, args.output, session=args.session, datasets=args.datasets,
+                        transition_ab=args.transition_ab, reuse_controls=args.reuse_controls)
         print(json.dumps({"fingerprint": value["fingerprint"], "planned": len(value["cases"])}))
     elif args.command == "run":
         run(args.directory, resume=args.resume, max_cases=args.max_cases)
