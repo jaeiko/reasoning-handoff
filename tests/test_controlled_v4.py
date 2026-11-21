@@ -7,12 +7,13 @@ from types import SimpleNamespace
 import pytest
 
 from handoff.backend import MockBackend
-from handoff.controlled import (IntegrityError, Journal, audit, baseline, case, execute, monitor,
+from handoff.controlled import (STOP_INSTRUCTION, IntegrityError, Journal, audit, baseline, case, execute, monitor,
                                 hardware_probes, long_probe_prompt, plan_cases, prepare, run, summarize,
                                 think_prompt, validate, verify)
 from handoff.core import MODELS, atomic_json, digest, read_json
 from handoff.data import load_items
 from handoff.prefix_budget import PrefixIntegrityError
+from handoff.transition import matching_transfer, pairs, report, review_template
 
 
 ROOT = Path(__file__).parents[1]
@@ -56,6 +57,86 @@ def test_plan_has_fresh_baselines_answer_only_short_reasoning_matched_solos_and_
             assert any(p["kind"] == "online_solo" and p["receiver"] == c["receiver"]
                        and p["item_id"] == c["item_id"] and p["seed"] == c["seed"]
                        and p["receiver_budget"] == c["donor_budget"] + c["receiver_budget"] for p in plan)
+
+
+def test_transition_comparison_reuses_controls_and_audits_exact_model_requests(tmp_path, monkeypatch):
+    old, _, old_plan = setup(tmp_path, monkeypatch)
+    run(old, "mock")
+    original_files = {p: p.read_bytes() for p in old.rglob("*") if p.is_file()}
+    directory = tmp_path / "comparison"
+    plan = prepare(old / "inputs", old / "config.json", directory, counts=old_plan["counts"],
+                   purpose="canary", transition_ab=True, reuse_controls=old)
+    assert len(plan["cases"]) == 96
+    assert len(plan["control_reference"]["records"]) == 24
+    assert plan["control_reference"]["protocol"] == old_plan["fingerprint"]
+    assert run(directory, "mock")["saved"] == 96
+    assert all(p.read_bytes() == raw for p, raw in original_files.items())
+    modes_by_kind, raw_pairs = set(), []
+    for condition, a, b in pairs(plan, Journal(directory, plan, "mock")):
+        assert condition["receiver_budget"] == 0 and condition["provider"] != condition["receiver"]
+        if matching_transfer(a, b) != "matched":
+            continue
+        modes_by_kind.add((condition["dataset"], condition["kind"]))
+        raw_pairs.append((condition, a, b))
+        assert a["transferred_text"] == b["transferred_text"] == a["prefix"]["text"]
+        assert a["exposure"] == b["exposure"]
+        tag_only, stop = a["stages"][-1], b["stages"][-1]
+        closing = "\n</think>\n\n"
+        tag_body = tag_only["prompt"].removesuffix(closing)
+        stop_body = stop["prompt"].removesuffix(closing)
+        assert stop_body.startswith(tag_body)
+        assert stop_body[len(tag_body):].lstrip("\n") == STOP_INSTRUCTION
+        assert stop["prompt"].endswith(closing)
+        assert stop["input_tokens"] > tag_only["input_tokens"]
+        assert stop["seed"] == tag_only["seed"] and stop["budget"] == tag_only["budget"]
+    assert modes_by_kind == {("mmlupro", "offline_trace"), ("mmlupro", "online"),
+                             ("aime2025", "offline_trace"), ("aime2025", "online"),
+                             ("zebralogic", "offline_trace")}
+    template = tmp_path / "reviews.jsonl"
+    assert review_template(directory, template) > 0
+    entries = [json.loads(line) for line in template.read_text().splitlines()]
+    assert all(r["decision"] is None and STOP_INSTRUCTION not in r["transferred_text"] for r in entries)
+    assert all(not g["clean_only"] for g in report(directory)["groups"])
+    for row in entries:
+        if row["item_id"].startswith("zebralogic"):
+            row.update(decision="exposed", reason="fixture: explicit correct option")
+        elif row["item_id"].startswith("mmlupro"):
+            row.update(decision="clean", reason="fixture: no final option or equivalent answer")
+    template.write_text("".join(json.dumps(row) + "\n" for row in entries))
+    grouped = report(directory, template)["groups"]
+    for group in grouped:
+        if group["counts"].get("clean"):
+            a, b = (group["clean_only"][mode] for mode in ("tag_only", "stop_instruction"))
+            assert a["denominator"] == b["denominator"] == group["counts"]["clean"]
+            assert a["mean_request_seconds"] is None and b["mean_request_seconds"] is None
+            assert b["mean_input_tokens"] > a["mean_input_tokens"]
+        if group["counts"].get("exposed"):
+            assert not group["clean_only"]
+    _, a, b = next(pair for pair in raw_pairs if pair[0]["kind"] == "online")
+    modified = {**b, "donor_thought": {**b["donor_thought"], "ids": b["donor_thought"]["ids"] + [0]}}
+    assert matching_transfer(a, modified) == "different_source_trace"
+    with pytest.raises(FileExistsError):
+        review_template(directory, template)
+    entries[0]["gold"] = "not-the-frozen-answer"
+    template.write_text("".join(json.dumps(row) + "\n" for row in entries))
+    with pytest.raises(IntegrityError, match="검토"):
+        report(directory, template)
+
+
+def test_transition_reference_rejects_mismatched_input_and_missing_controls(tmp_path, monkeypatch):
+    old, _, old_plan = setup(tmp_path, monkeypatch)
+    run(old, "mock", max_cases=1)
+    path = old / "inputs/mmlupro.jsonl"
+    other = tmp_path / "other-inputs"
+    other.mkdir()
+    for source in path.parent.iterdir():
+        (other / source.name).write_bytes(source.read_bytes())
+    (other / path.name).write_bytes(path.read_bytes() + b"\n")
+    for inputs, message in ((other, "출처"), (path.parent, "기준선 기록")):
+        with pytest.raises(IntegrityError, match=message):
+            prepare(inputs, old / "config.json", tmp_path / "comparison", counts=old_plan["counts"],
+                    purpose="canary", transition_ab=True, reuse_controls=old)
+        assert not (tmp_path / "comparison").exists()
 
 
 @pytest.mark.parametrize("field,value", [("seeds", [True]), ("receiver_budgets", [128]),

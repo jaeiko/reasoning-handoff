@@ -86,3 +86,22 @@ python -m handoff.controlled summarize NEW_RUN
 `supervise`는 같은 코드 경로·환경을 자식 실행기에 물려준다. 코드를 갱신하며 기존 실행 폴더를 재개할 수 없다. 수정이 필요하면 실패를 보존한 뒤 새 코드와 새 출력 폴더로 실행한다.
 
 입력만 수정한 AIME를 다시 비교할 때는 `prepare --datasets aime2025`로 **30문항 전체**만 선택할 수 있다. 기본 세 자료 계획은 그대로이며, 선택한 자료의 일부 성공 문항만 넣는 것은 거부한다. 설정을 유지하면 AIME의 오프라인32조건·온라인28조건 ×30문항 ×3반복 = **5,400조건**이다. 기존 실행에 이 조건을 끼워 넣거나 결과를 재사용하지 않는다. 현재 GPU 작업이 자원을 반환한 뒤 별도 실행 폴더에서 시작한다.
+
+## 전환 문장 추가 비교
+
+받은 풀이 뒤에 바로 `</think>`를 붙이는 A와, 영어 전환 문장을 한 문단 덧붙인 뒤 같은 태그를 붙이는 B를 비교한다. 두 조건에서 받는 모델은 곧바로 답한다. 전환 문장은 문제의 공통 지시문에 들어가지 않는다. 128·512토큰을 더 쓰는 조건은 기본 v4 실행에서 별도로 비교한다.
+
+오프라인은 같은 송신 원본에서 25·50·75·100% 이내를 잘라 양쪽에 준다. 온라인은 같은 송신 모델과 난수 씨앗을 사용해 256·512·1,024토큰 상한으로 각각 실제 생성한다. 자동 검수는 전달 부분과 실제 송신 토큰까지 일치한 쌍만 전환 문장 효과 분석에 사용한다. ZebraLogic은 기본 설정에서 오프라인만 비교한다.
+
+```bash
+python -m handoff.controlled prepare --inputs REFERENCE_RUN/inputs \
+  --config configs/controlled_qwen3_v4.json --output NEW_RUN --session SESSION_NAME \
+  --datasets mmlupro --transition-ab --reuse-controls REFERENCE_RUN
+python -m handoff.controlled supervise NEW_RUN
+python -m handoff.transition review-template NEW_RUN NEW_RUN/exposure-review.jsonl
+python -m handoff.transition report NEW_RUN --review NEW_RUN/exposure-review.jsonl
+```
+
+`--reuse-controls`는 호환 실행의 기준선과 오프라인 송신 원본을 새 폴더에 복사한다. 원기록을 해시로 대조하고 새 실행의 모델과 환경도 확인한다. 선택한 반복의 기준선이 모두 있어야 한다. 예를 들어 첫 반복만 완료됐다면 동일 설정 파일에서 `seeds`만 `[17]`로 줄인다. AIME는 수식이 복원된 입력의 실행을 참조한다. 오프라인의 송신 비용은 과거 측정값을 사용하며, A와 B의 수신 요청은 둘 다 새로 측정한다. `summary.json`은 전체 문항, 실패, 기기 제한과 기준선 출처를 기록한다.
+
+검토 목록에는 문항, 공식 정답, 실제 전달 부분, 자동 탐지 후보를 담는다. 수신 모델이 낸 답을 보기 전에 원문을 읽고 `decision`에 `exposed`(정답 선택 또는 정답값이 이미 드러남), `clean`(드러나지 않음), `uncertain`(판정이 불확실함) 중 하나를 써넣고 `reason`에 근거를 남긴다. 선택지 알파벳 없이 정답값만 나와도 원문을 보고 판정한다. `transition_summary.json`은 `clean`으로 판정한 동일 문항·반복에 대한 A, B, 해당 수신 모델 혼자 풀기 결과를 제공한다. 항목 수와 미검토·불확실·전달 불일치 건수를 함께 확인한다.
