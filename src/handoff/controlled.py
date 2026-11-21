@@ -239,8 +239,15 @@ def offline_cases(config, items, seed):
     return result
 
 
-def reference_controls(directory, config, cases, files, purpose):
-    """Freeze the verified hashes of the unchanged solo controls before copying."""
+def reference_condition(condition):
+    """Archived v4 direct-answer handoffs had no answer_transition key."""
+    if condition.get("answer_transition") == "tag_only":
+        return {k: v for k, v in condition.items() if k != "answer_transition"}
+    return condition
+
+
+def reference_controls(directory, config, cases, files, purpose, *, reuse_tag_only=False):
+    """Freeze the verified hashes of the unchanged conditions before copying."""
     directory = Path(directory)
     plan = read_json(directory / "protocol.json")
     execution = read_json(directory / "execution.json")
@@ -264,39 +271,49 @@ def reference_controls(directory, config, cases, files, purpose):
         raise IntegrityError("기준선 참조 실행의 코드·입력·설정·모델 출처가 다릅니다")
     available = {digest(c) for c in plan["cases"]}
     journal = Journal(directory, plan, environment["backend"])
-    records = {}
+    records, tag_only_rows = {}, 0
     for condition in cases:
-        if condition["kind"] not in ("solo", "online_solo"):
+        is_tag_only = condition.get("answer_transition") == "tag_only"
+        if condition["kind"] not in ("solo", "online_solo") and not (reuse_tag_only and is_tag_only):
             continue
-        key = digest(condition)
-        row = journal.get(condition) if key in available else None
+        original_condition = reference_condition(condition)
+        row = journal.get(original_condition) if digest(original_condition) in available else None
         if (row is None or row["backend"] != environment["backend"]
                 or row["status"] not in ("completed", "quality_failure", "unavailable")
                 or not row["cost"]["metrics_complete"] or row["cost"] != costs(row)):
             raise IntegrityError("보존된 기준선 기록이 없거나 검수에 실패했습니다: " + str(condition))
-        records[key] = row["record_digest"]
+        records[digest(condition)] = row["record_digest"]
+        tag_only_rows += is_tag_only
     return {"protocol": plan["fingerprint"], "code_revision": source_revision, "code_digest": expected_code,
-            "environment": environment, "records": records}
+            "environment": environment, "records": records, "tag_only_rows": tag_only_rows}
 
 
 def copy_reference_controls(source, output, plan):
     reference = plan["control_reference"]
-    original = Journal(source, {"fingerprint": reference["protocol"]}, reference["environment"]["backend"])
+    backend = reference["environment"]["backend"]
+    original = Journal(source, {"fingerprint": reference["protocol"]}, backend)
+    destination = Journal(output, plan, backend)
     for condition in plan["cases"]:
         key = digest(condition)
         if key not in reference["records"]:
             continue
-        row = original.get(condition)
+        row = original.get(reference_condition(condition))
         if not row or row["record_digest"] != reference["records"][key]:
             raise IntegrityError("계획 고정 뒤 기존 기준선이 바뀌었습니다")
-        row["protocol"] = plan["fingerprint"]
+        if link := row.get("source_reference"):
+            old_source_digest = reference["records"].get(digest(link["condition"]))
+            copied_source = destination.get(link["condition"])
+            if not copied_source or old_source_digest != link["record_digest"] or copied_source["cost"] != row["source_cost"]:
+                raise IntegrityError("기존 태그만 조건의 송신 원기록과 새 기준선 참조가 일치하지 않습니다")
+            row["source_reference"] = {**link, "record_digest": copied_source["record_digest"]}
+        row.update(condition=condition, protocol=plan["fingerprint"])
         row.pop("record_digest")
         row["record_digest"] = digest(row)
         atomic_json(output / "records" / (key + ".json"), row)
 
 
 def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="research",
-            datasets=None, transition_ab=False, reuse_controls=None):
+            datasets=None, transition_ab=False, reuse_controls=None, reuse_tag_only=False):
     selected = list(COUNTS) if datasets is None else datasets
     if (not isinstance(selected, list) or not selected or len(set(selected)) != len(selected)
             or not set(selected) <= set(COUNTS)):
@@ -311,6 +328,8 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
     if transition_ab:
         config["transition_ab"] = True
     validate(config)
+    if reuse_tag_only and (not config.get("transition_ab") or reuse_controls is None):
+        raise ValueError("기존 태그만 조건을 재사용하려면 전환 비교와 참조 실행이 필요합니다")
     files = {f"inputs/{name}{suffix}": sha(Path(inputs) / (name + suffix))
              for name in counts for suffix in (".jsonl", ".jsonl.meta.json")}
     all_items, metadata = [], {}
@@ -339,7 +358,8 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
     if reuse_controls is not None:
         if not config.get("transition_ab"):
             raise ValueError("기존 기준선 재사용은 전환 문장 비교에만 허용합니다")
-        reference = reference_controls(reuse_controls, config, cases, files, purpose)
+        reference = reference_controls(reuse_controls, config, cases, files, purpose,
+                                       reuse_tag_only=reuse_tag_only)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     (output / "inputs").mkdir()
@@ -361,7 +381,8 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
             "full_thinking_limit_policy": "reserve_answer_space_mark_incomplete_as_quality_failure",
             "success_margin": None, "no_automatic_research_success_claim": True}
     if reference is not None:
-        plan.update(control_reference=reference, source_results="verified_reference_controls")
+        source_results = "verified_reference_controls_and_tag_only" if reuse_tag_only else "verified_reference_controls"
+        plan.update(control_reference=reference, source_results=source_results)
     plan["fingerprint"] = digest(plan)
     if reference is not None:
         copy_reference_controls(reuse_controls, output, plan)
@@ -418,8 +439,13 @@ class Journal:
         if (row.get("condition") != condition or row.get("protocol") != self.plan["fingerprint"]
                 or row.get("record_digest") != digest(content)):
             raise IntegrityError("결과 내용·조건·실행 해시가 일치하지 않습니다: " + str(path))
-        if original_digest is not None and digest({**content, "protocol": reference["protocol"]}) != original_digest:
-            raise IntegrityError("재사용한 기준선의 원기록 해시가 다릅니다: " + str(path))
+        if original_digest is not None:
+            original = {**content, "protocol": reference["protocol"], "condition": reference_condition(condition)}
+            if link := original.get("source_reference"):
+                original["source_reference"] = {
+                    **link, "record_digest": reference["records"].get(digest(link["condition"]))}
+            if digest(original) != original_digest:
+                raise IntegrityError("재사용한 원기록 해시가 다릅니다: " + str(path))
         return row
 
     def start(self, condition):
@@ -919,8 +945,11 @@ def summarize(directory):
               "cost_scope": "all_donor_and_receiver_input_output_tokens_single_pass_per_solver",
               "no_automatic_research_success_claim": True}
     if reference := plan.get("control_reference"):
-        report["reused_controls"] = {"rows": len(reference["records"]), "code_revision": reference["code_revision"],
+        tag_only_rows = reference.get("tag_only_rows", 0)
+        report["reused_controls"] = {"rows": len(reference["records"]) - tag_only_rows, "code_revision": reference["code_revision"],
                                      "protocol": reference["protocol"], "time_origin": "recorded_in_reference_run"}
+        report["reused_tag_only"] = {"rows": tag_only_rows, "code_revision": reference["code_revision"],
+                                    "time_origin": "recorded_in_reference_run"}
     atomic_json(Path(directory) / "summary.json", report)
     return report
 
@@ -1182,6 +1211,7 @@ def main():
     p.add_argument("--session")
     p.add_argument("--transition-ab", action="store_true", help="수신 즉답의 닫기 태그와 전환 문장 추가를 비교")
     p.add_argument("--reuse-controls", help="같은 입력·모델·설정의 기준선 결과를 읽기 전용으로 재사용할 경로")
+    p.add_argument("--reuse-tag-only", action="store_true", help="참조 실행의 일치하는 전환 문장 없는 A도 재사용")
     p.add_argument("--datasets", nargs="+", choices=list(COUNTS),
                    help="생략하면 기존 세 자료 전부; 선택하면 해당 자료 전체 문항만 새로 실행")
     for command in ("run", "supervise"):
@@ -1196,7 +1226,8 @@ def main():
     args = parser.parse_args()
     if args.command == "prepare":
         value = prepare(args.inputs, args.config, args.output, session=args.session, datasets=args.datasets,
-                        transition_ab=args.transition_ab, reuse_controls=args.reuse_controls)
+                        transition_ab=args.transition_ab, reuse_controls=args.reuse_controls,
+                        reuse_tag_only=args.reuse_tag_only)
         print(json.dumps({"fingerprint": value["fingerprint"], "planned": len(value["cases"])}))
     elif args.command == "run":
         run(args.directory, resume=args.resume, max_cases=args.max_cases)

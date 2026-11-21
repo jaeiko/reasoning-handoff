@@ -155,6 +155,9 @@ def report(directory, review=None):
         raise IntegrityError("검토 목록에 이 실행의 일치하는 전달 문장이 아닌 항목이 있습니다")
     result = {"protocol": plan["fingerprint"], "code_revision": plan["code_revision"],
               "purpose": plan["purpose"], "source_results": plan["source_results"],
+              "tag_only_vs_stop_instruction_time_origin": (
+                  "tag_only_reference_run;stop_instruction_current_run"
+                  if plan.get("control_reference", {}).get("tag_only_rows") else "same_run"),
               "scope": "manually_reviewed_clean_pairs; full planned groups and failures in summary.json",
               "repeated_seeds_are_not_independent_questions": True,
               "no_automatic_research_success_claim": True,

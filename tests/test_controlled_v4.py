@@ -9,7 +9,7 @@ import pytest
 from handoff.backend import MockBackend
 from handoff.controlled import (STOP_INSTRUCTION, IntegrityError, Journal, audit, baseline, case, execute, monitor,
                                 hardware_probes, long_probe_prompt, plan_cases, prepare, run, summarize,
-                                think_prompt, validate, verify)
+                                reference_condition, think_prompt, validate, verify)
 from handoff.core import MODELS, atomic_json, digest, read_json
 from handoff.data import load_items
 from handoff.prefix_budget import PrefixIntegrityError
@@ -59,21 +59,36 @@ def test_plan_has_fresh_baselines_answer_only_short_reasoning_matched_solos_and_
                        and p["receiver_budget"] == c["donor_budget"] + c["receiver_budget"] for p in plan)
 
 
-def test_transition_comparison_reuses_controls_and_audits_exact_model_requests(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reuse_tag_only", [False, True])
+def test_transition_comparison_reuses_controls_and_audits_exact_model_requests(
+    tmp_path, monkeypatch, reuse_tag_only
+):
     old, _, old_plan = setup(tmp_path, monkeypatch)
     run(old, "mock")
     original_files = {p: p.read_bytes() for p in old.rglob("*") if p.is_file()}
     directory = tmp_path / "comparison"
     plan = prepare(old / "inputs", old / "config.json", directory, counts=old_plan["counts"],
-                   purpose="canary", transition_ab=True, reuse_controls=old)
+                   purpose="canary", transition_ab=True, reuse_controls=old, reuse_tag_only=reuse_tag_only)
     assert len(plan["cases"]) == 96
-    assert len(plan["control_reference"]["records"]) == 24
+    reused_tag_only = 36 if reuse_tag_only else 0
+    assert len(plan["control_reference"]["records"]) == 24 + reused_tag_only
+    assert plan["control_reference"]["tag_only_rows"] == reused_tag_only
     assert plan["control_reference"]["protocol"] == old_plan["fingerprint"]
-    assert run(directory, "mock")["saved"] == 96
+    verified = run(directory, "mock")
+    assert verified["saved"] == 96 and verified["reused_tag_only"]["rows"] == reused_tag_only
+    events = [json.loads(line) for line in (directory / "events.jsonl").read_text().splitlines()]
+    started = [e["condition"] for e in events if e["event"] == "case_started"]
+    assert sum(c.get("answer_transition") == "tag_only" for c in started) == 36 - reused_tag_only
+    assert sum(c.get("answer_transition") == "stop_instruction" for c in started) == 36
     assert all(p.read_bytes() == raw for p, raw in original_files.items())
     modes_by_kind, raw_pairs = set(), []
+    old_records = Journal(old, old_plan, "mock")
     for condition, a, b in pairs(plan, Journal(directory, plan, "mock")):
         assert condition["receiver_budget"] == 0 and condition["provider"] != condition["receiver"]
+        if reuse_tag_only:
+            original = old_records.get(reference_condition(condition))
+            assert a["cost"] == original["cost"] and a["stages"] == original["stages"]
+            assert plan["control_reference"]["records"][digest(condition)] == original["record_digest"]
         if matching_transfer(a, b) != "matched":
             continue
         modes_by_kind.add((condition["dataset"], condition["kind"]))
@@ -96,7 +111,11 @@ def test_transition_comparison_reuses_controls_and_audits_exact_model_requests(t
     assert review_template(directory, template) > 0
     entries = [json.loads(line) for line in template.read_text().splitlines()]
     assert all(r["decision"] is None and STOP_INSTRUCTION not in r["transferred_text"] for r in entries)
-    assert all(not g["clean_only"] for g in report(directory)["groups"])
+    unreviewed = report(directory)
+    assert all(not g["clean_only"] for g in unreviewed["groups"])
+    assert unreviewed["tag_only_vs_stop_instruction_time_origin"] == (
+        "tag_only_reference_run;stop_instruction_current_run" if reuse_tag_only else "same_run"
+    )
     for row in entries:
         if row["item_id"].startswith("zebralogic"):
             row.update(decision="exposed", reason="fixture: explicit correct option")
