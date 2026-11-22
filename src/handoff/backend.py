@@ -62,9 +62,8 @@ class MockBackend:
         thinking = open_qwen or "<|think|>" in prompt
         if thinking:
             trace = "First compare the stated facts.\n\nThen check the alternatives.\n\nConclude."
-            if EVIDENCE_OPEN in prompt:
-                trace = ("Compare the conditions. " + EVIDENCE_OPEN
-                         + "Check the differences within each pair." + EVIDENCE_CLOSE)
+            if prompt.endswith(EVIDENCE_OPEN + "\n"):
+                trace = "Check the differences within each pair." + EVIDENCE_CLOSE
             opening = (
                 "" if open_qwen or prompt.rstrip().endswith(self.spec.opening.rstrip()) else self.spec.opening
             )

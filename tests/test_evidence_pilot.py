@@ -33,14 +33,14 @@ def pilot(tmp_path, cap=512):
 
 def test_extract_exact_block_and_detect_merged_suffix():
     tok = MockTokenizer()
-    trace = "Previous work. <evidence>\nCheck the differences within each pair.\n</evidence>\n"
+    trace = "\nCheck the differences within each pair.\n</evidence>\n"
     packet = evidence_packet(trace, tok)
     assert packet["text"] == trace[packet["start_char"]:packet["end_char"]]
     assert packet["provider_retokenized_tokens"] == len(tok.encode(packet["text"]))
     assert evidence_packet(trace + "Answer A", tok) is None
-    assert evidence_packet("<evidence> \n</evidence>", tok) is None
-    assert evidence_packet("<evidence><answer>A</answer></evidence>", tok) is None
-    assert evidence_packet("<evidence>" + "a" * 65 + "</evidence>", tok) is None
+    assert evidence_packet(" \n</evidence>", tok) is None
+    assert evidence_packet("<answer>A</answer></evidence>", tok) is None
+    assert evidence_packet("a" * 65 + "</evidence>", tok) is None
     assert evidence_packet("<evidence>one<evidence>two</evidence>", tok) is None
     assert generated_text_reached(tok, tok.encode("abc</evidence>"), EVIDENCE_CLOSE)
     assert not generated_text_reached(tok, tok.encode("<evidence>part"), EVIDENCE_CLOSE)
@@ -54,6 +54,7 @@ def test_handoff_has_same_donor_prompt_and_paired_exclusion(tmp_path):
     by_kind = {c["kind"]: ledger.get(c) for c in plan["cases"] if c["item_id"].endswith("/0")}
     fixed, step, solo = (by_kind[k] for k in ("online", "online_evidence", "online_solo"))
     assert fixed["stages"][0]["prompt"] == step["stages"][0]["prompt"]
+    assert step["stages"][0]["prompt"].endswith("<think>\n<evidence>\n")
     assert fixed["stages"][0]["seed"] == step["stages"][0]["seed"]
     assert fixed["stages"][0]["budget"] == step["stages"][0]["budget"] == solo["stages"][0]["thinking_budget"]
     assert step["donor_thought"]["termination"] == "evidence"
@@ -69,7 +70,7 @@ def test_handoff_has_same_donor_prompt_and_paired_exclusion(tmp_path):
     labels = [json.loads(line) for line in reviews.read_text().splitlines()]
     for row in labels:
         decision = "clean"
-        if row["item_id"].endswith("/0") and "<evidence>" in row["transferred_text"]:
+        if row["item_id"].endswith("/0") and "</evidence>" in row["transferred_text"]:
             decision = "exposed"
         if row["item_id"].endswith("/1"):
             decision = "uncertain"

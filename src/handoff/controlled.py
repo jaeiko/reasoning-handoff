@@ -28,7 +28,7 @@ from .contracts import FiniteAnswerGrammar, answer_domain, answer_value_valid
 from .core import (MODELS, atomic_json, cut_trace, digest, evaluate_output,
                    find_sequence, make_prompt, parse_trace, question_prompt, read_json, validate_text)
 from .data import load_items
-from .evidence import EVIDENCE_CLOSE, donor_question, evidence_packet
+from .evidence import EVIDENCE_CLOSE, EVIDENCE_OPEN, donor_question, evidence_packet
 from .exposure import exposure_audit
 from .prefix_budget import PrefixIntegrityError
 from .runner import case_seed, code_hash, locked, runtime_info
@@ -768,16 +768,19 @@ def execute(journal, condition, item, config, models):
         elif condition["kind"] in ("online", "online_self", "online_evidence"):
             model = models[condition["provider"]]
             evidence_only = condition["kind"] == "online_evidence"
+            pilot = config.get("evidence_pilot")
             source = thought(journal, model, item, condition["seed"], config,
-                             condition["donor_budget"], "", "donor_thought",
-                             question=donor_question(item) if config.get("evidence_pilot") else None,
+                             condition["donor_budget"], EVIDENCE_OPEN if pilot else "", "donor_thought",
+                             question=donor_question(item) if pilot else None,
                              stop_text=EVIDENCE_CLOSE if evidence_only else None)
             if not source["text"].strip():
                 raise Unavailable("온라인 송신 풀이가 비었습니다")
             if evidence_only:
+                if source["termination"] != "evidence":
+                    raise Unavailable("송신 모델이 풀이를 멈추기 전 근거 블록을 닫지 않았습니다")
                 packet = evidence_packet(source["text"], model.tokenizer)
-                if source["termination"] != "evidence" or packet is None:
-                    raise Unavailable("예산 안에서 유효한 중간 근거 블록으로 중단하지 못했습니다")
+                if packet is None:
+                    raise Unavailable("근거 블록이 길이 또는 형식 검사에 실패했습니다")
                 journal.active["evidence_packet"] = packet
                 prefix = packet["text"]
             else:
@@ -863,7 +866,8 @@ def audit(directory):
                 errors.append([path.stem, "actual_tokens_or_seed"])
             spec = MODELS[stage["model"]]
             if stage["name"] == "donor_thought":
-                expected = think_prompt(tok, spec, donor_question(item) if pilot else question_prompt(item, 3))
+                expected = (think_prompt(tok, spec, donor_question(item), EVIDENCE_OPEN) if pilot
+                            else think_prompt(tok, spec, question_prompt(item, 3)))
                 if (pilot or condition.get("answer_transition")) and row.get("donor_thought"):
                     thought_ids = row["donor_thought"]["ids"]
                     close_ids = tok.encode(spec.closing, add_special_tokens=False)
