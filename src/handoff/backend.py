@@ -5,10 +5,19 @@ import time
 
 from .core import MAX_MODEL_PARAMETERS, make_prompt
 from .contracts import FiniteAnswerGrammar, constraint_metadata, domain_values
+from .evidence import EVIDENCE_CLOSE, EVIDENCE_OPEN
 
 
 class ContextBudgetError(ValueError):
     """A request cannot fit within the loaded model's configured context."""
+
+
+def generated_text_reached(tokenizer, ids, stop_text):
+    # In Qwen3 byte-level tokenization an ASCII marker needs at most as many
+    # tokens as it has characters. Include the entire last token for merges.
+    return bool(stop_text and stop_text in tokenizer.decode(
+        ids[-len(stop_text):], skip_special_tokens=False
+    ))
 
 
 class MockTokenizer:
@@ -48,11 +57,14 @@ class MockBackend:
 
     def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False,
                  answer_domain=None, thinking=False, fit_context=False, prefill_chunk_size=None,
-                 thinking_budget=None):
+                 thinking_budget=None, stop_text=None):
         open_qwen = prompt.rfind("<think>") > prompt.rfind("</think>")
         thinking = open_qwen or "<|think|>" in prompt
         if thinking:
             trace = "First compare the stated facts.\n\nThen check the alternatives.\n\nConclude."
+            if EVIDENCE_OPEN in prompt:
+                trace = ("Compare the conditions. " + EVIDENCE_OPEN
+                         + "Check the differences within each pair." + EVIDENCE_CLOSE)
             opening = (
                 "" if open_qwen or prompt.rstrip().endswith(self.spec.opening.rstrip()) else self.spec.opening
             )
@@ -74,6 +86,8 @@ class MockBackend:
             bounded = {"limit": thinking_budget, "forced_close": forced,
                        "trace_tokens": len(trace_ids),
                        "termination": "budget" if forced else "natural"}
+        if stop_text and stop_text in text:
+            text = text.partition(stop_text)[0] + stop_text
         ids = self.tokenizer.encode(text)[:max_new_tokens]
         raw = self.tokenizer.decode(ids)
         result = {
@@ -88,6 +102,8 @@ class MockBackend:
             "first_forward_seconds": None,
             "peak_allocated_bytes": None,
         }
+        if stop_text and stop_text in raw:
+            result["finish_reason"] = "text_stop"
         if answer_domain is not None:
             result["answer_constraint"] = constraint_metadata(answer_domain, thinking)
             if len(ids) < max_new_tokens:
@@ -159,7 +175,7 @@ class TransformersBackend:
 
     def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False,
                  answer_domain=None, thinking=False, fit_context=False, prefill_chunk_size=None,
-                 thinking_budget=None):
+                 thinking_budget=None, stop_text=None):
         from transformers import (
             LogitsProcessor,
             LogitsProcessorList,
@@ -169,6 +185,8 @@ class TransformersBackend:
         )
 
         torch = self.torch
+        if stop_text is not None and (not stop_think or stop_text != EVIDENCE_CLOSE):
+            raise ValueError("중간 근거 표시는 송신 풀이 중단 요청에서만 허용됩니다")
         started = time.perf_counter()
         inputs = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(
             self.device
@@ -225,10 +243,19 @@ class TransformersBackend:
                 masked[:, closing_ids[position]] = 0.0
                 return masked
 
+        text_stopped = False
+
         class StopThink(StoppingCriteria):
             def __call__(self, input_ids, scores, **kwargs):
+                nonlocal text_stopped
+                size = input_ids.shape[-1]
+                if stop_text:
+                    tail = input_ids[0, max(input_len, size - len(stop_text)):].tolist()
+                    text_stopped = generated_text_reached(self_tokenizer, tail, stop_text)
+                    if text_stopped:
+                        return True
                 return (
-                    input_ids.shape[-1] >= input_len + len(closing_ids)
+                    size >= input_len + len(closing_ids)
                     and input_ids[0, -len(closing_ids) :].tolist() == closing_ids
                 )
 
@@ -244,6 +271,7 @@ class TransformersBackend:
 
         processors = LogitsProcessorList([PresencePenalty()])
         stops = StoppingCriteriaList()
+        self_tokenizer = self.tokenizer
         if grammar is not None:
             if thinking_budget is not None:
                 processors.append(BoundedThought())
@@ -304,7 +332,7 @@ class TransformersBackend:
             "input_tokens": input_len,
             "output_tokens": len(ids),
             "finish_reason": "answer_closed" if answer_closed else "think_closed"
-            if closed
+            if closed else "text_stop" if text_stopped
             else ("length" if len(ids) == max_new_tokens else "eos"),
             "generation_seconds": seconds,
             "tokenization_seconds": tokenization_seconds,

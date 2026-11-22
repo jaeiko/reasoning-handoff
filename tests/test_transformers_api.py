@@ -7,6 +7,7 @@ transformers = pytest.importorskip("transformers")
 
 from handoff.backend import ContextBudgetError, MockTokenizer, TransformersBackend  # noqa: E402
 from handoff.core import MODELS  # noqa: E402
+from handoff.evidence import EVIDENCE_CLOSE  # noqa: E402
 
 
 def tiny_model(family):
@@ -58,8 +59,13 @@ def tiny_model(family):
     return transformers.Gemma4ForConditionalGeneration(transformers.Gemma4Config(text_config=text))
 
 
-@pytest.mark.parametrize("key", ["qwen3_1_7b", "qwen35_4b", "gemma4_e2b"])
-def test_actual_generate_api_and_stop_sequence(monkeypatch, key):
+@pytest.mark.parametrize(("key", "stop_text"), [
+    ("qwen3_1_7b", None),
+    ("qwen35_4b", None),
+    ("gemma4_e2b", None),
+    ("qwen3_4b", EVIDENCE_CLOSE),
+])
+def test_actual_generate_api_and_stop_sequence(monkeypatch, key, stop_text):
     spec = MODELS[key]
     model = tiny_model(spec.family).eval()
 
@@ -81,12 +87,15 @@ def test_actual_generate_api_and_stop_sequence(monkeypatch, key):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda *args: None)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *args: 0)
-    wanted = backend.tokenizer.encode("trace" + spec.closing + "ignored")
+    prompt = "Q" + (stop_text or "")
+    prompt_length = len(backend.tokenizer.encode(prompt))
+    stopped = "trace" + (stop_text or spec.closing)
+    wanted = backend.tokenizer.encode(stopped + "ignored")
 
     class ForceTokens(transformers.LogitsProcessor):
         def __call__(self, input_ids, scores):
             scores.fill_(float("-inf"))
-            scores[0, wanted[input_ids.shape[-1] - 1]] = 0
+            scores[0, wanted[input_ids.shape[-1] - prompt_length]] = 0
             return scores
 
     generate = model.generate
@@ -97,14 +106,15 @@ def test_actual_generate_api_and_stop_sequence(monkeypatch, key):
 
     monkeypatch.setattr(model, "generate", forced_generate)
     result = backend.generate(
-        "Q",
+        prompt,
         len(wanted),
         17,
         {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
         stop_think=True,
+        stop_text=stop_text,
     )
-    assert result["raw_text"] == "trace" + spec.closing
-    assert result["finish_reason"] == "think_closed"
+    assert result["raw_text"] == stopped
+    assert result["finish_reason"] == ("text_stop" if stop_text else "think_closed")
     assert result["first_forward_seconds"] is not None
     assert not model._forward_hooks and not model._forward_pre_hooks
 

@@ -28,6 +28,7 @@ from .contracts import FiniteAnswerGrammar, answer_domain, answer_value_valid
 from .core import (MODELS, atomic_json, cut_trace, digest, evaluate_output,
                    find_sequence, make_prompt, parse_trace, question_prompt, read_json, validate_text)
 from .data import load_items
+from .evidence import EVIDENCE_CLOSE, donor_question, evidence_packet
 from .exposure import exposure_audit
 from .prefix_budget import PrefixIntegrityError
 from .runner import case_seed, code_hash, locked, runtime_info
@@ -79,17 +80,21 @@ def validate(config):
             "full_thinking_tokens", "answer_tokens", "receiver_budgets", "ratios",
             "short_ratio", "online_budgets", "online_short_source_budget",
             "prefill_chunk_size", "online_datasets"}
-    transition_modes = {"transition_ab", "offline_b_only"} & set(config)
+    transition_modes = {"transition_ab", "offline_b_only", "evidence_pilot"} & set(config)
     if (set(config) - transition_modes != keys or len(transition_modes) > 1
             or any(config[mode] is not True for mode in transition_modes)
             or type(config["schema_version"]) is not int or config["schema_version"] != 4):
         raise ValueError("v4 설정 키 또는 버전이 다릅니다")
     if config["models"] != ["qwen3_4b", "qwen3_8b"]:
         raise ValueError("이 프로토콜은 고정한 Qwen3 4B·8B 쌍 전용입니다")
-    if config["devices"] != {"qwen3_4b": "cuda:0", "qwen3_8b": "cuda:1"}:
-        raise ValueError("두 모델을 서로 다른 고정 GPU에 상주시켜야 합니다")
-    if config["dtype"] != "bfloat16":
-        raise ValueError("이 비교의 dtype은 bfloat16으로 고정합니다")
+    separate_devices = {"qwen3_4b": "cuda:0", "qwen3_8b": "cuda:1"}
+    one_device = {"qwen3_4b": "cuda:0", "qwen3_8b": "cuda:0"}
+    if (config["devices"] != separate_devices
+            and not (config.get("evidence_pilot") and config["devices"] == one_device)):
+        raise ValueError("기존 비교는 두 GPU, 중간 근거 비교는 한 GPU 또는 두 GPU 설정이 필요합니다")
+    if (config["dtype"] != "bfloat16"
+            and not (config.get("evidence_pilot") and config["dtype"] == "float16")):
+        raise ValueError("bfloat16이 기본이며 중간 근거 비교에는 float16도 사용할 수 있습니다")
     if config["boundary"] != "sentence_budget":
         raise ValueError("전달량 상한을 지키는 sentence_budget 경계만 사용합니다")
     for key in ("seeds", "receiver_budgets", "online_budgets"):
@@ -121,6 +126,11 @@ def validate(config):
             or len(set(config["online_datasets"])) != len(config["online_datasets"])
             or not set(config["online_datasets"]) <= set(COUNTS)):
         raise ValueError("온라인 데이터셋 목록 오류")
+    if config.get("evidence_pilot") and (
+        config["online_datasets"] != ["mmlupro"] or len(config["online_budgets"]) != 1
+        or config["receiver_budgets"] != [0]
+    ):
+        raise ValueError("중간 근거 비교에는 MMLU-Pro와 하나의 풀이 상한, 수신 즉답이 필요합니다")
     return config
 
 
@@ -191,6 +201,19 @@ def receiver_prefix(condition, prefix):
 
 def plan_cases(config, items):
     """Sources precede dependents; every seed includes the whole frozen cohort."""
+    if config.get("evidence_pilot"):
+        if any(i["dataset"] != "mmlupro" or i["kind"] != "choice" for i in items):
+            raise ValueError("중간 근거 파일럿은 MMLU-Pro 객관식 전용입니다")
+        cap, = config["online_budgets"]
+        jobs = []
+        for seed in config["seeds"]:
+            for item in items:
+                matched = [case(item, seed, "online_solo", "qwen3_8b", cap)]
+                matched += [case(item, seed, kind, "qwen3_8b", 0, "qwen3_4b", donor_budget=cap)
+                            for kind in ("online", "online_evidence")]
+                random.Random(case_seed(seed, item["id"], "online_evidence_order")).shuffle(matched)
+                jobs.extend(matched)
+        return jobs
     result = []
     models, budgets = config["models"], config["receiver_budgets"]
     datasets = list(dict.fromkeys(i["dataset"] for i in items))
@@ -546,7 +569,7 @@ def context_limit(model):
 
 
 def request(journal, model, prompt, budget, seed, config, stage, *, domain=None, stop_think=False,
-            thinking_budget=None):
+            thinking_budget=None, stop_text=None):
     tokenizer = model.tokenizer
     n_input = len(tokenizer.encode(prompt, add_special_tokens=False))
     if budget < 1 or n_input + budget > context_limit(model):
@@ -555,9 +578,13 @@ def request(journal, model, prompt, budget, seed, config, stage, *, domain=None,
                                        "budget": budget, "seed": seed, "model": model.spec.key,
                                        "sampling": config["sampling"], "input_tokens": n_input,
                                        "started_at_utc": now(), "thinking_budget": thinking_budget}
+    if stop_text is not None:
+        journal.active["pending_stage"]["stop_text"] = stop_text
     journal.checkpoint()
     started = time.perf_counter()
     options = {"thinking_budget": thinking_budget} if thinking_budget is not None else {}
+    if stop_text is not None:
+        options["stop_text"] = stop_text
     output = model.generate(prompt, budget, seed, config["sampling"], stop_think=stop_think,
                             answer_domain=domain, thinking=thinking_budget is not None, fit_context=False,
                             prefill_chunk_size=config["prefill_chunk_size"], **options)
@@ -573,9 +600,11 @@ def request(journal, model, prompt, budget, seed, config, stage, *, domain=None,
     return output
 
 
-def thought(journal, model, item, seed, config, budget, prefix, stage, *, full=False):
+def thought(journal, model, item, seed, config, budget, prefix, stage, *, full=False,
+            question=None, stop_text=None):
     tokenizer, spec = model.tokenizer, model.spec
-    prompt = think_prompt(tokenizer, spec, question_prompt(item, 3), prefix)
+    question = question if question is not None else question_prompt(item, 3)
+    prompt = think_prompt(tokenizer, spec, question, prefix)
     n_input = len(tokenizer.encode(prompt, add_special_tokens=False))
     # Reserve the actual forced-close delimiter plus the entire final answer.
     close_reserve = len(tokenizer.encode("\n" + spec.closing + "\n\n", add_special_tokens=False)) + 8
@@ -584,7 +613,7 @@ def thought(journal, model, item, seed, config, budget, prefix, stage, *, full=F
     if effective < 1 or effective > available:
         raise ContextBudgetError("풀이 예산과 최종 답변 예약 공간을 함께 확보할 수 없습니다")
     output = request(journal, model, prompt, effective, case_seed(seed, item["id"], spec.key),
-                     config, stage, stop_think=True)
+                     config, stage, stop_think=True, stop_text=stop_text)
     close_ids = tokenizer.encode(spec.closing, add_special_tokens=False)
     end = find_sequence(output["ids"], close_ids)
     natural = end >= 0
@@ -599,12 +628,14 @@ def thought(journal, model, item, seed, config, budget, prefix, stage, *, full=F
             raise Unavailable("invalid_thought_control_marker: " + str(error)) from error
     if not text.strip():
         journal.active["quality_flags"].append(stage + ":empty_thought")
-    if not natural and output["finish_reason"] != "length":
+    evidence_stop = bool(stop_text and output["finish_reason"] == "text_stop" and stop_text in text)
+    if not natural and not evidence_stop and output["finish_reason"] != "length":
         raise Unavailable("풀이 닫기 전에 EOS 등으로 생성이 중단되었습니다")
     if full and not natural:
         journal.active["quality_flags"].append(stage + ":full_thinking_limit")
     result = {"ids": ids, "text": text, "natural_close": natural,
-              "termination": "natural" if natural else "full_limit" if full else "planned_budget",
+              "termination": "natural" if natural else "evidence" if evidence_stop
+              else "full_limit" if full else "planned_budget",
               "requested_budget": budget, "effective_budget": effective,
               "generated_tokens": len(output["ids"]), "context_limit": context_limit(model),
               "prompt": prompt, "output": output}
@@ -734,19 +765,30 @@ def execute(journal, condition, item, config, models):
         if condition["kind"].startswith("offline_"):
             prefix = apply_source(journal, item, config, condition,
                                   {k: m.tokenizer for k, m in models.items()})
-        elif condition["kind"] in ("online", "online_self"):
-            source = thought(journal, models[condition["provider"]], item, condition["seed"], config,
-                             condition["donor_budget"], "", "donor_thought")
+        elif condition["kind"] in ("online", "online_self", "online_evidence"):
+            model = models[condition["provider"]]
+            evidence_only = condition["kind"] == "online_evidence"
+            source = thought(journal, model, item, condition["seed"], config,
+                             condition["donor_budget"], "", "donor_thought",
+                             question=donor_question(item) if config.get("evidence_pilot") else None,
+                             stop_text=EVIDENCE_CLOSE if evidence_only else None)
             if not source["text"].strip():
                 raise Unavailable("온라인 송신 풀이가 비었습니다")
-            try:
-                cut = cut_trace(source["ids"], models[condition["provider"]].tokenizer, 1.0, "token")
-            except PrefixIntegrityError as error:
-                raise IntegrityError(str(error)) from error
-            except ValueError as error:
-                raise Unavailable("온라인 전달의 유효한 문자 경계가 없습니다: " + str(error)) from error
-            journal.active["prefix"] = cut
-            prefix = cut["text"]
+            if evidence_only:
+                packet = evidence_packet(source["text"], model.tokenizer)
+                if source["termination"] != "evidence" or packet is None:
+                    raise Unavailable("예산 안에서 유효한 중간 근거 블록으로 중단하지 못했습니다")
+                journal.active["evidence_packet"] = packet
+                prefix = packet["text"]
+            else:
+                try:
+                    cut = cut_trace(source["ids"], model.tokenizer, 1.0, "token")
+                except PrefixIntegrityError as error:
+                    raise IntegrityError(str(error)) from error
+                except ValueError as error:
+                    raise Unavailable("온라인 전달의 유효한 문자 경계가 없습니다: " + str(error)) from error
+                journal.active["prefix"] = cut
+                prefix = cut["text"]
         if prefix:
             journal.active["transferred_text"] = prefix
             journal.active["exposure"] = exposure_audit(prefix, item["answer"], item["kind"])
@@ -804,7 +846,8 @@ def audit(directory):
         observations.update(row.get("observations", []))
         condition = row["condition"]
         item = item_index[condition["item_id"]]
-        if condition.get("answer_transition") and (prefix := row.get("transferred_text")):
+        pilot = config.get("evidence_pilot")
+        if (pilot or condition.get("answer_transition")) and (prefix := row.get("transferred_text")):
             if row.get("exposure") != exposure_audit(prefix, item["answer"], item["kind"]):
                 errors.append([path.stem, "exposure_evidence"])
         for stage in row["stages"]:
@@ -820,8 +863,8 @@ def audit(directory):
                 errors.append([path.stem, "actual_tokens_or_seed"])
             spec = MODELS[stage["model"]]
             if stage["name"] == "donor_thought":
-                expected = think_prompt(tok, spec, question_prompt(item, 3))
-                if condition.get("answer_transition") and row.get("donor_thought"):
+                expected = think_prompt(tok, spec, donor_question(item) if pilot else question_prompt(item, 3))
+                if (pilot or condition.get("answer_transition")) and row.get("donor_thought"):
                     thought_ids = row["donor_thought"]["ids"]
                     close_ids = tok.encode(spec.closing, add_special_tokens=False)
                     close_at = find_sequence(output["ids"], close_ids)
@@ -829,11 +872,27 @@ def audit(directory):
                     if (thought_ids != expected_ids or stage["budget"] != condition["donor_budget"]
                             or row["donor_thought"]["natural_close"] != (close_at >= 0)):
                         errors.append([path.stem, "actual_online_donor_tokens"])
+                if pilot:
+                    stop = EVIDENCE_CLOSE if condition["kind"] == "online_evidence" else None
+                    if (stage.get("stop_text") != stop or stage["model"] != condition["provider"]
+                            or stage["budget"] != condition["donor_budget"]):
+                        errors.append([path.stem, "planned_evidence_stop"])
+                    if condition["kind"] == "online_evidence" and row.get("transferred_text"):
+                        thought = row.get("donor_thought", {})
+                        packet = evidence_packet(tok.decode(output["ids"], skip_special_tokens=False), tok)
+                        if (output["finish_reason"] != "text_stop" or thought.get("termination") != "evidence"
+                                or packet is None or packet != row.get("evidence_packet")
+                                or packet["text"] != row["transferred_text"] or row.get("prefix")):
+                            errors.append([path.stem, "actual_evidence_packet"])
             else:
                 prefix = receiver_prefix(condition, row.get("transferred_text", ""))
                 expected = (think_prompt(tok, spec, question_prompt(item, 3), prefix)
                             if condition["receiver_budget"] != 0 else
                             make_prompt(tok, spec, question_prompt(item, 3), False, prefix if prefix else None))
+                if pilot and (stage["model"] != condition["receiver"]
+                              or stage["thinking_budget"] != (condition["receiver_budget"] or None)
+                              or (condition["provider"] is not None and not prefix)):
+                    errors.append([path.stem, "planned_evidence_receiver"])
             if expected != stage["prompt"]:
                 errors.append([path.stem, "actual_prompt_reconstruction"])
             elif stage["name"] == "receiver_solve" and condition.get("answer_transition") == "stop_instruction":
@@ -857,6 +916,10 @@ def audit(directory):
                     errors.append([path.stem, "quality_failure_denominator"])
         if row["cost"] != costs(row):
             errors.append([path.stem, "pipeline_cost"])
+        if pilot and row["status"] in ("completed", "quality_failure"):
+            stage_order = ["receiver_solve"] if condition["provider"] is None else ["donor_thought", "receiver_solve"]
+            if [stage["name"] for stage in row["stages"]] != stage_order:
+                errors.append([path.stem, "evidence_stage_order"])
         if row.get("prefix"):
             cut = row["prefix"]
             ratio = row["condition"]["ratio"] if row["condition"]["ratio"] is not None else 1.0
@@ -1100,7 +1163,10 @@ def hardware_probes(directory, plan, config, models, backend, items=()):
     item = {"id": "diagnostic/prefix-and-context", "dataset": "synthetic", "kind": "choice",
             "question": "Which option is a letter?\n(A) A\n(B) B", "answer": "A"}
     for key, model in models.items():
-        for kind in ("continuation_probe", "near_context_prefill_probe"):
+        probes = ("continuation_probe",) if config.get("evidence_pilot") else (
+            "continuation_probe", "near_context_prefill_probe"
+        )
+        for kind in probes:
             condition = case(item, 0, kind, key, 128 if kind == "continuation_probe" else 0)
             if row := journal.get(condition):
                 if row["status"] != "completed":
