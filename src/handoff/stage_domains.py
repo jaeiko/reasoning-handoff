@@ -19,6 +19,8 @@ from .aime25_inputs import (
 from .core import digest, validate_text
 
 
+OPEN = stage_stop.OPEN
+STOPS = stage_stop.STOPS
 COUNTS = {"aime2025": 30, "musr": 24, "supergpqa": 24}
 MASKS = Path(__file__).resolve().parents[2] / "manifests" / "stage_domain_masks.json"
 SOURCES = {
@@ -198,6 +200,8 @@ def prepare_rows(name, path):
 
 
 def donor_prompt(item):
+    if item.get("dataset", "mmlupro") == "mmlupro":
+        return stage_stop.donor_prompt(item)
     schema = item["stage_schema"]
     view = schema["view"]
     validate_text(view)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import time
 
+from . import aime_actionable
 from .core import MAX_MODEL_PARAMETERS, make_prompt
 from .contracts import FiniteAnswerGrammar, constraint_metadata, domain_values
 from .evidence import EVIDENCE_CLOSE, EVIDENCE_OPEN
@@ -13,11 +14,19 @@ class ContextBudgetError(ValueError):
 
 
 def generated_text_reached(tokenizer, ids, stop_text):
-    # In Qwen3 byte-level tokenization an ASCII marker needs at most as many
-    # tokens as it has characters. Include the entire last token for merges.
-    return bool(stop_text and stop_text in tokenizer.decode(
-        ids[-len(stop_text):], skip_special_tokens=False
-    ))
+    if not stop_text:
+        return False
+    marker = aime_actionable.NEXT if stop_text == aime_actionable.READY else stop_text
+    # Decode the full generated text only when a candidate delimiter is nearby.
+    tail = ids[-len(marker):]
+    tail_text = tokenizer.decode(tail.tolist() if hasattr(tail, "tolist") else tail,
+                                 skip_special_tokens=False)
+    if marker not in tail_text:
+        return False
+    if stop_text != aime_actionable.READY:
+        return True
+    raw = tokenizer.decode(ids.tolist() if hasattr(ids, "tolist") else ids, skip_special_tokens=False)
+    return aime_actionable.stop_seen(raw, stop_text)
 
 
 class MockTokenizer:
@@ -85,7 +94,11 @@ class MockBackend:
             bounded = {"limit": thinking_budget, "forced_close": forced,
                        "trace_tokens": len(trace_ids),
                        "termination": "budget" if forced else "natural"}
-        if stop_text and stop_text in text:
+        if stop_text == aime_actionable.READY:
+            prefix, sep, _ = text.partition(aime_actionable.NEXT)
+            if sep and aime_actionable.stop_seen(prefix + sep, stop_text):
+                text = prefix + sep
+        elif stop_text and stop_text in text:
             text = text.partition(stop_text)[0] + stop_text
         ids = self.tokenizer.encode(text)[:max_new_tokens]
         raw = self.tokenizer.decode(ids)
@@ -101,7 +114,7 @@ class MockBackend:
             "first_forward_seconds": None,
             "peak_allocated_bytes": None,
         }
-        if stop_text and stop_text in raw:
+        if aime_actionable.stop_seen(raw, stop_text):
             result["finish_reason"] = "text_stop"
         if answer_domain is not None:
             result["answer_constraint"] = constraint_metadata(answer_domain, thinking)
@@ -184,7 +197,8 @@ class TransformersBackend:
         )
 
         torch = self.torch
-        if stop_text is not None and (not stop_think or stop_text not in (EVIDENCE_CLOSE, "</plan>", "</relation>")):
+        allowed_stops = (EVIDENCE_CLOSE, "</plan>", aime_actionable.FIRST, aime_actionable.READY)
+        if stop_text is not None and (not stop_think or stop_text not in allowed_stops):
             raise ValueError("중간 근거 표시는 송신 풀이 중단 요청에서만 허용됩니다")
         started = time.perf_counter()
         inputs = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(
@@ -249,8 +263,7 @@ class TransformersBackend:
                 nonlocal text_stopped
                 size = input_ids.shape[-1]
                 if stop_text:
-                    tail = input_ids[0, max(input_len, size - len(stop_text)):].tolist()
-                    text_stopped = generated_text_reached(self_tokenizer, tail, stop_text)
+                    text_stopped = generated_text_reached(self_tokenizer, input_ids[0, input_len:], stop_text)
                     if text_stopped:
                         return True
                 return (

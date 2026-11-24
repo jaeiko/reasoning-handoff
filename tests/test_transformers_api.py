@@ -5,6 +5,7 @@ import pytest
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
+from handoff.aime_actionable import READY  # noqa: E402
 from handoff.backend import ContextBudgetError, MockTokenizer, TransformersBackend  # noqa: E402
 from handoff.core import MODELS  # noqa: E402
 from handoff.evidence import EVIDENCE_CLOSE  # noqa: E402
@@ -64,6 +65,7 @@ def tiny_model(family):
     ("qwen35_4b", None),
     ("gemma4_e2b", None),
     ("qwen3_4b", EVIDENCE_CLOSE),
+    ("qwen3_4b", READY),
 ])
 def test_actual_generate_api_and_stop_sequence(monkeypatch, key, stop_text):
     spec = MODELS[key]
@@ -90,6 +92,8 @@ def test_actual_generate_api_and_stop_sequence(monkeypatch, key, stop_text):
     prompt = "Q" + (stop_text or "")
     prompt_length = len(backend.tokenizer.encode(prompt))
     stopped = "trace" + (stop_text or spec.closing)
+    if stop_text == READY:
+        stopped = "a+b=n</relation><next>Sum counts over all choices of a.</next>"
     wanted = backend.tokenizer.encode(stopped + "ignored")
 
     class ForceTokens(transformers.LogitsProcessor):

@@ -32,7 +32,7 @@ from .evidence import EVIDENCE_CLOSE, EVIDENCE_OPEN, donor_question, evidence_pa
 from .exposure import exposure_audit
 from .prefix_budget import PrefixIntegrityError
 from .runner import case_seed, code_hash, locked, runtime_info
-from . import stage_domains, stage_stop
+from . import aime_actionable, stage_domains
 
 
 COUNTS = {"mmlupro": 70, "aime2025": 30, "zebralogic": 678}
@@ -76,11 +76,20 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def stage_protocol(config):
+    return aime_actionable if config.get("stage_protocol") == aime_actionable.PROTOCOL else stage_domains
+
+
 def validate(config):
     keys = {"schema_version", "models", "devices", "dtype", "boundary", "seeds", "sampling",
             "full_thinking_tokens", "answer_tokens", "receiver_budgets", "ratios",
             "short_ratio", "online_budgets", "online_short_source_budget",
             "prefill_chunk_size", "online_datasets"}
+    if "stage_protocol" in config:
+        if (config["stage_protocol"] != aime_actionable.PROTOCOL or not config.get("stage_pilot")
+                or config.get("online_datasets") != ["aime2025"]):
+            raise ValueError("The actionable-hint protocol requires the AIME stage experiment")
+        keys.add("stage_protocol")
     transition_modes = {"transition_ab", "offline_b_only", "evidence_pilot", "stage_pilot"} & set(config)
     if (set(config) - transition_modes != keys or len(transition_modes) > 1
             or any(config[mode] is not True for mode in transition_modes)
@@ -209,18 +218,19 @@ def receiver_prefix(condition, prefix):
 def plan_cases(config, items):
     """Sources precede dependents; every seed includes the whole frozen cohort."""
     if config.get("stage_pilot"):
+        protocol = stage_protocol(config)
         cap, = config["online_budgets"]
         jobs = []
         for item in items:
             if [item["dataset"]] != config["online_datasets"]:
                 raise ValueError("Stage item and dataset configuration differ")
-            stage_stop.donor_prompt(item)
+            protocol.donor_prompt(item)
         for seed in config["seeds"]:
             for item in items:
                 solo = case(item, seed, "online_solo", "qwen3_8b", cap)
                 direct = case(item, seed, "solo", "qwen3_8b", 0)
                 matched = [solo, {**direct, "stage_cut": "no_hint", "answer_transition": "stop_instruction"}]
-                for boundary in stage_stop.STOPS:
+                for boundary in protocol.STOPS:
                     c = case(item, seed, "online", "qwen3_8b", 0, "qwen3_4b", donor_budget=cap)
                     matched.append({**c, "stage_cut": boundary, "answer_transition": "stop_instruction"})
                 random.Random(case_seed(seed, item["id"], "stage_order")).shuffle(matched)
@@ -665,7 +675,7 @@ def thought(journal, model, item, seed, config, budget, prefix, stage, *, full=F
             raise Unavailable("invalid_thought_control_marker: " + str(error)) from error
     if not text.strip():
         journal.active["quality_flags"].append(stage + ":empty_thought")
-    evidence_stop = bool(stop_text and output["finish_reason"] == "text_stop" and stop_text in text)
+    evidence_stop = bool(output["finish_reason"] == "text_stop" and aime_actionable.stop_seen(text, stop_text))
     if not natural and not evidence_stop and output["finish_reason"] != "length":
         raise Unavailable("풀이 닫기 전에 EOS 등으로 생성이 중단되었습니다")
     if full and not natural:
@@ -800,13 +810,14 @@ def execute(journal, condition, item, config, models):
     try:
         prefix = ""
         if config.get("stage_pilot") and condition["provider"]:
+            protocol = stage_protocol(config)
             cut = condition["stage_cut"]
             model = models[condition["provider"]]
             try:
                 source = thought(journal, model, item, condition["seed"], config,
-                                 condition["donor_budget"], stage_stop.OPEN, "donor_thought",
-                                 question=stage_stop.donor_prompt(item), stop_text=stage_stop.STOPS[cut])
-                prefix, disposition = stage_domains.packet(source["text"], cut, item,
+                                 condition["donor_budget"], protocol.OPEN, "donor_thought",
+                                 question=protocol.donor_prompt(item), stop_text=protocol.STOPS[cut])
+                prefix, disposition = protocol.packet(source["text"], cut, item,
                                                         source["termination"] == "evidence")
             except Unavailable as error:
                 disposition = "unusable_donor: " + str(error)
@@ -924,21 +935,22 @@ def audit(directory):
             spec = MODELS[stage["model"]]
             if stage["name"] == "donor_thought":
                 if stage_pilot:
-                    expected = think_prompt(tok, spec, stage_stop.donor_prompt(item), stage_stop.OPEN)
+                    protocol = stage_protocol(config)
+                    expected = think_prompt(tok, spec, protocol.donor_prompt(item), protocol.OPEN)
                     cut = condition["stage_cut"]
                     stage_streams[item["id"], condition["seed"]][cut] = output["ids"]
-                    if (stage.get("stop_text") != stage_stop.STOPS[cut] or stage["model"] != condition["provider"]
+                    if (stage.get("stop_text") != protocol.STOPS[cut] or stage["model"] != condition["provider"]
                             or stage["budget"] != condition["donor_budget"]):
                         errors.append([path.stem, "stage_donor_settings"])
-                    marker = stage_stop.STOPS[cut]
-                    if marker and (marker in tok.decode(output["ids"][:-1], skip_special_tokens=False)
-                            or (marker in output["raw_text"]) != (output["finish_reason"] == "text_stop")):
+                    marker = protocol.STOPS[cut]
+                    if marker and (aime_actionable.stop_seen(tok.decode(output["ids"][:-1], skip_special_tokens=False), marker)
+                            or aime_actionable.stop_seen(output["raw_text"], marker) != (output["finish_reason"] == "text_stop")):
                         errors.append([path.stem, "did_not_stop_on_first_complete_marker"])
                     if row.get("donor_thought"):
                         close = tok.encode(spec.closing, add_special_tokens=False)
                         at = find_sequence(output["ids"], close)
                         ids = output["ids"][:at] if at >= 0 else output["ids"]
-                        packet, reason = stage_domains.packet(tok.decode(ids, skip_special_tokens=False),
+                        packet, reason = protocol.packet(tok.decode(ids, skip_special_tokens=False),
                             cut, item, output["finish_reason"] == "text_stop")
                         if (packet != row.get("transferred_text", "") or reason != row.get("stage_disposition")
                                 or bool(packet) == row.get("used_no_hint_fallback")):

@@ -10,7 +10,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import stage_domains
+from . import aime_actionable, stage_domains
 from .controlled import IntegrityError, Journal, audit, now, prepare, read_json, revision, verify
 from .core import atomic_json, digest
 from .stage_study import ROOT, report
@@ -38,10 +38,18 @@ def export(name, source_file, output):
         json.dump(meta, out, ensure_ascii=False, indent=2)
 
 
-def configure(inputs, output, session):
+def scheduled(protocol):
+    if protocol is None:
+        return JOBS
+    if protocol == aime_actionable.PROTOCOL:
+        return (("aime2025", 2048),)
+    raise IntegrityError("Unknown queue protocol")
+
+
+def configure(inputs, output, session, protocol=None):
     output.mkdir(parents=True, exist_ok=False)
     jobs = []
-    for name, cap in JOBS:
+    for name, cap in scheduled(protocol):
         tag = f"{name}-{cap}"
         conf = read_json(ROOT / "configs/pilot_mmlupro_evidence.json")
         del conf["evidence_pilot"]
@@ -52,6 +60,8 @@ def configure(inputs, output, session):
             online_short_source_budget=cap,
             online_datasets=[name],
         )
+        if protocol:
+            conf["stage_protocol"] = protocol
         cfg = output / (tag + ".config.json")
         atomic_json(cfg, conf)
         plan = prepare(
@@ -65,6 +75,8 @@ def configure(inputs, output, session):
         )
         jobs.append({"name": tag, "cases": len(plan["cases"]), "fingerprint": plan["fingerprint"]})
     queue = {"revision": revision(), "created": now(), "jobs": jobs}
+    if protocol:
+        queue["stage_protocol"] = protocol
     atomic_json(output / "queue.json", queue)
     return queue
 
@@ -83,7 +95,7 @@ def qualify(path, expected):
     outcomes = Counter()
     for r in rows:
         c = r["condition"]
-        if c.get("stage_cut") in ("plan", "relation", "fixed"):
+        if c["provider"] is not None:
             outcomes[(c["stage_cut"], r["stage_disposition"])] += 1
     # Preserve poor hints and zero yields as measured outcomes; correctness does not govern continuation.
     return {
@@ -127,7 +139,7 @@ def summarize_run(path):
 def run_queue(root):
     q = read_json(root / "queue.json")
     if q["revision"] != revision() or [j["name"] for j in q["jobs"]] != [
-        f"{n}-{c}" for n, c in JOBS
+        f"{n}-{c}" for n, c in scheduled(q.get("stage_protocol"))
     ]:
         raise IntegrityError("Queue revision or job order differs")
     # The caller holds the same exclusive lock as the running MMLU-Pro job.
@@ -145,7 +157,9 @@ def run_queue(root):
         name = j["name"]
         path = root / name
         try:
-            plan, _, _ = verify(path)
+            plan, config, _ = verify(path)
+            if q.get("stage_protocol") and config.get("stage_protocol") != q["stage_protocol"]:
+                raise IntegrityError("Prepared job uses a different stopping protocol")
             if plan["fingerprint"] != j["fingerprint"] or len(plan["cases"]) != j["cases"]:
                 raise IntegrityError("Prepared job fingerprint differs")
             status["jobs"][name] = "checking_gpu"
@@ -198,6 +212,7 @@ def main():
     prep.add_argument("inputs", type=Path)
     prep.add_argument("output", type=Path)
     prep.add_argument("--session")
+    prep.add_argument("--protocol", choices=[aime_actionable.PROTOCOL])
     work = sub.add_parser("run")
     work.add_argument("root", type=Path)
     work.add_argument(
@@ -207,7 +222,7 @@ def main():
     if args.cmd == "export":
         export(args.dataset, args.source, args.output)
     elif args.cmd == "prepare":
-        print(json.dumps(configure(args.inputs, args.output, args.session), indent=2))
+        print(json.dumps(configure(args.inputs, args.output, args.session, args.protocol), indent=2))
     else:
         # Publish a durable receipt before blocking on the running MMLU-Pro job.
         with (args.root / "queue-reservation.json").open("x", encoding="utf-8") as receipt:

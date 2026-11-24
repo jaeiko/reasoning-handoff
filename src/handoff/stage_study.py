@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import mean
 
-from .controlled import IntegrityError, Journal, audit, prepare, sha, verify
+from .controlled import IntegrityError, Journal, audit, prepare, sha, stage_protocol, verify
 from .core import atomic_json, digest, read_json
 from .data import HF_DATA, mmlu_choice
 from .stage_stop import donor_prompt
@@ -98,7 +98,8 @@ def report(directory, review=None):
         if prefix := row.get("transferred_text"):
             key = digest([pair[0], prefix])
             review_rows[key] = {"item_id": pair[0], "text": prefix}
-    complete = {p for p, rows in by_pair.items() if len(rows) == 5}
+    arms = ("solo_capped", "no_hint", *sorted(stage_protocol(config).STOPS))
+    complete = {p for p, rows in by_pair.items() if set(rows) == set(arms)}
     index = {i["id"]: i for i in items}
     decisions = {}
     if review:
@@ -111,7 +112,7 @@ def report(directory, review=None):
             decisions[k] = v["decision"]
     def matched(pairs):
         result = {}
-        for name in ("solo_capped", "no_hint", "fixed", "plan", "relation"):
+        for name in arms:
             rows = [by_pair[p][name] for p in sorted(pairs)]
             totals = measure(rows)
             if totals is not None:
