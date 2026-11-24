@@ -184,7 +184,7 @@ class TransformersBackend:
         )
 
         torch = self.torch
-        if stop_text is not None and (not stop_think or stop_text != EVIDENCE_CLOSE):
+        if stop_text is not None and (not stop_think or stop_text not in (EVIDENCE_CLOSE, "</plan>", "</relation>")):
             raise ValueError("중간 근거 표시는 송신 풀이 중단 요청에서만 허용됩니다")
         started = time.perf_counter()
         inputs = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(

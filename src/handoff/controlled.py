@@ -32,6 +32,7 @@ from .evidence import EVIDENCE_CLOSE, EVIDENCE_OPEN, donor_question, evidence_pa
 from .exposure import exposure_audit
 from .prefix_budget import PrefixIntegrityError
 from .runner import case_seed, code_hash, locked, runtime_info
+from . import stage_stop
 
 
 COUNTS = {"mmlupro": 70, "aime2025": 30, "zebralogic": 678}
@@ -80,7 +81,7 @@ def validate(config):
             "full_thinking_tokens", "answer_tokens", "receiver_budgets", "ratios",
             "short_ratio", "online_budgets", "online_short_source_budget",
             "prefill_chunk_size", "online_datasets"}
-    transition_modes = {"transition_ab", "offline_b_only", "evidence_pilot"} & set(config)
+    transition_modes = {"transition_ab", "offline_b_only", "evidence_pilot", "stage_pilot"} & set(config)
     if (set(config) - transition_modes != keys or len(transition_modes) > 1
             or any(config[mode] is not True for mode in transition_modes)
             or type(config["schema_version"]) is not int or config["schema_version"] != 4):
@@ -90,7 +91,7 @@ def validate(config):
     separate_devices = {"qwen3_4b": "cuda:0", "qwen3_8b": "cuda:1"}
     one_device = {"qwen3_4b": "cuda:0", "qwen3_8b": "cuda:0"}
     if (config["devices"] != separate_devices
-            and not (config.get("evidence_pilot") and config["devices"] == one_device)):
+            and not ((config.get("evidence_pilot") or config.get("stage_pilot")) and config["devices"] == one_device)):
         raise ValueError("기존 비교는 두 GPU, 중간 근거 비교는 한 GPU 또는 두 GPU 설정이 필요합니다")
     if (config["dtype"] != "bfloat16"
             and not (config.get("evidence_pilot") and config["dtype"] == "float16")):
@@ -126,7 +127,7 @@ def validate(config):
             or len(set(config["online_datasets"])) != len(config["online_datasets"])
             or not set(config["online_datasets"]) <= set(COUNTS)):
         raise ValueError("온라인 데이터셋 목록 오류")
-    if config.get("evidence_pilot") and (
+    if (config.get("evidence_pilot") or config.get("stage_pilot")) and (
         config["online_datasets"] != ["mmlupro"] or len(config["online_budgets"]) != 1
         or config["receiver_budgets"] != [0]
     ):
@@ -183,6 +184,10 @@ def offline_b_cases(cases):
 
 def receiver_prefix(condition, prefix):
     mode = condition.get("answer_transition")
+    if "stage_cut" in condition:
+        if mode != "stop_instruction" or condition["receiver_budget"] != 0:
+            raise IntegrityError("단계 중단 실험은 전환 문장과 즉답이 필요합니다")
+        return prefix.rstrip() + "\n\n" + STOP_INSTRUCTION if prefix else STOP_INSTRUCTION
     if mode is None:
         return prefix
     if (mode not in TRANSITION_MODES or condition["receiver_budget"] != 0
@@ -201,6 +206,22 @@ def receiver_prefix(condition, prefix):
 
 def plan_cases(config, items):
     """Sources precede dependents; every seed includes the whole frozen cohort."""
+    if config.get("stage_pilot"):
+        cap, = config["online_budgets"]
+        jobs = []
+        for item in items:
+            stage_stop.donor_prompt(item)
+        for seed in config["seeds"]:
+            for item in items:
+                solo = case(item, seed, "online_solo", "qwen3_8b", cap)
+                direct = case(item, seed, "solo", "qwen3_8b", 0)
+                matched = [solo, {**direct, "stage_cut": "no_hint", "answer_transition": "stop_instruction"}]
+                for boundary in stage_stop.STOPS:
+                    c = case(item, seed, "online", "qwen3_8b", 0, "qwen3_4b", donor_budget=cap)
+                    matched.append({**c, "stage_cut": boundary, "answer_transition": "stop_instruction"})
+                random.Random(case_seed(seed, item["id"], "stage_order")).shuffle(matched)
+                jobs.extend(matched)
+        return jobs
     if config.get("evidence_pilot"):
         if any(i["dataset"] != "mmlupro" or i["kind"] != "choice" for i in items):
             raise ValueError("중간 근거 파일럿은 MMLU-Pro 객관식 전용입니다")
@@ -357,7 +378,7 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
         raise ValueError("중복 없는 데이터셋 목록이 필요합니다")
     expected = {name: COUNTS[name] for name in selected}
     counts = expected if counts is None else counts
-    if set(counts) != set(selected) or purpose not in ("research", "canary"):
+    if set(counts) != set(selected) or purpose not in ("research", "canary", "stage_study"):
         raise ValueError("선택한 고정 입력과 실행 목적이 필요합니다")
     if purpose == "research" and counts != expected:
         raise ValueError("본 실험에는 선택한 데이터셋의 전체 개발 문항이 필요합니다")
@@ -367,6 +388,8 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
     if offline_b_only:
         config["offline_b_only"] = True
     validate(config)
+    if purpose == "stage_study" and (not config.get("stage_pilot") or counts != {"mmlupro": 24}):
+        raise ValueError("단계 비교 평가에는 고정한 MMLU-Pro 24문항이 필요합니다")
     if reuse_tag_only and (not config.get("transition_ab") or reuse_controls is None):
         raise ValueError("기존 태그만 조건을 재사용하려면 전환 비교와 참조 실행이 필요합니다")
     files = {f"inputs/{name}{suffix}": sha(Path(inputs) / (name + suffix))
@@ -382,6 +405,9 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
             raise IntegrityError("ZebraLogic 퍼즐 묶음 정보가 없습니다")
         if purpose == "research" and digest(items) != INPUT_DIGESTS[name]:
             raise IntegrityError("검증한 개발 문항 집합과 다릅니다: " + name)
+        if purpose == "stage_study" and (meta.get("cohort") != "test" or
+                any(not i["id"].startswith("mmlupro/test/") for i in items)):
+            raise IntegrityError("단계 비교 평가의 test 분할이 다릅니다")
         if purpose == "research" and name == "aime2025":
             validate_source_metadata(meta.get("source", {}))
         all_items.extend(items)
@@ -762,7 +788,25 @@ def execute(journal, condition, item, config, models):
     started = time.perf_counter()
     try:
         prefix = ""
-        if condition["kind"].startswith("offline_"):
+        if config.get("stage_pilot") and condition["provider"]:
+            cut = condition["stage_cut"]
+            model = models[condition["provider"]]
+            try:
+                source = thought(journal, model, item, condition["seed"], config,
+                                 condition["donor_budget"], stage_stop.OPEN, "donor_thought",
+                                 question=stage_stop.donor_prompt(item), stop_text=stage_stop.STOPS[cut])
+                prefix, disposition = stage_stop.packet(source["text"], cut, item["stage_schema"]["variables"],
+                                                        source["termination"] == "evidence")
+            except Unavailable as error:
+                disposition = "unusable_donor: " + str(error)
+            journal.active["stage_disposition"] = disposition
+            journal.active["used_no_hint_fallback"] = not bool(prefix)
+            if not prefix:
+                journal.active["observations"].append("stage:no_hint_fallback")
+                # Score the fallback answer as deployed. The donor failure is retained separately.
+                journal.active["quality_flags"] = [f for f in journal.active["quality_flags"]
+                                                   if f != "donor_thought:empty_thought"]
+        elif condition["kind"].startswith("offline_"):
             prefix = apply_source(journal, item, config, condition,
                                   {k: m.tokenizer for k, m in models.items()})
         elif condition["kind"] in ("online", "online_self", "online_evidence"):
@@ -828,6 +872,7 @@ def audit(directory):
     errors, tokenizers = [], {}
     saved, statuses, flags, observations = 0, Counter(), Counter(), Counter()
     verified_b_receivers = Counter()
+    stage_streams = defaultdict(dict)
     item_index = {i["id"]: i for i in items}
     def tokenizer(key, backend):
         if key not in tokenizers:
@@ -850,6 +895,7 @@ def audit(directory):
         condition = row["condition"]
         item = item_index[condition["item_id"]]
         pilot = config.get("evidence_pilot")
+        stage_pilot = config.get("stage_pilot")
         if (pilot or condition.get("answer_transition")) and (prefix := row.get("transferred_text")):
             if row.get("exposure") != exposure_audit(prefix, item["answer"], item["kind"]):
                 errors.append([path.stem, "exposure_evidence"])
@@ -866,8 +912,32 @@ def audit(directory):
                 errors.append([path.stem, "actual_tokens_or_seed"])
             spec = MODELS[stage["model"]]
             if stage["name"] == "donor_thought":
-                expected = (think_prompt(tok, spec, donor_question(item), EVIDENCE_OPEN) if pilot
-                            else think_prompt(tok, spec, question_prompt(item, 3)))
+                if stage_pilot:
+                    expected = think_prompt(tok, spec, stage_stop.donor_prompt(item), stage_stop.OPEN)
+                    cut = condition["stage_cut"]
+                    stage_streams[item["id"], condition["seed"]][cut] = output["ids"]
+                    if (stage.get("stop_text") != stage_stop.STOPS[cut] or stage["model"] != condition["provider"]
+                            or stage["budget"] != condition["donor_budget"]):
+                        errors.append([path.stem, "stage_donor_settings"])
+                    marker = stage_stop.STOPS[cut]
+                    if marker and (marker in tok.decode(output["ids"][:-1], skip_special_tokens=False)
+                            or (marker in output["raw_text"]) != (output["finish_reason"] == "text_stop")):
+                        errors.append([path.stem, "did_not_stop_on_first_complete_marker"])
+                    if row.get("donor_thought"):
+                        close = tok.encode(spec.closing, add_special_tokens=False)
+                        at = find_sequence(output["ids"], close)
+                        ids = output["ids"][:at] if at >= 0 else output["ids"]
+                        packet, reason = stage_stop.packet(tok.decode(ids, skip_special_tokens=False),
+                            cut, item["stage_schema"]["variables"], output["finish_reason"] == "text_stop")
+                        if (packet != row.get("transferred_text", "") or reason != row.get("stage_disposition")
+                                or bool(packet) == row.get("used_no_hint_fallback")):
+                            errors.append([path.stem, "stage_packet_or_fallback"])
+                    elif row["status"] == "completed" and (not row.get("used_no_hint_fallback")
+                            or row.get("transferred_text") or not row.get("stage_disposition", "").startswith("unusable_donor:")):
+                        errors.append([path.stem, "unlogged_donor_failure"])
+                else:
+                    expected = (think_prompt(tok, spec, donor_question(item), EVIDENCE_OPEN) if pilot
+                                else think_prompt(tok, spec, question_prompt(item, 3)))
                 if (pilot or condition.get("answer_transition")) and row.get("donor_thought"):
                     thought_ids = row["donor_thought"]["ids"]
                     close_ids = tok.encode(spec.closing, add_special_tokens=False)
@@ -897,6 +967,12 @@ def audit(directory):
                               or stage["thinking_budget"] != (condition["receiver_budget"] or None)
                               or (condition["provider"] is not None and not prefix)):
                     errors.append([path.stem, "planned_evidence_receiver"])
+                if stage_pilot and (stage["model"] != condition["receiver"]
+                        or stage.get("thinking_budget") != (condition["receiver_budget"] or None)
+                        or (condition.get("stage_cut") and (not stage["prompt"].endswith(
+                            STOP_INSTRUCTION + "\n</think>\n\n") or stage["prompt"].count(STOP_INSTRUCTION) != 1
+                            or output.get("answer_constraint", {}).get("activation") != "immediate"))):
+                    errors.append([path.stem, "receiver_did_not_answer_immediately_with_cue"])
             if expected != stage["prompt"]:
                 errors.append([path.stem, "actual_prompt_reconstruction"])
             elif stage["name"] == "receiver_solve" and condition.get("answer_transition") == "stop_instruction":
@@ -920,7 +996,7 @@ def audit(directory):
                     errors.append([path.stem, "quality_failure_denominator"])
         if row["cost"] != costs(row):
             errors.append([path.stem, "pipeline_cost"])
-        if pilot and row["status"] in ("completed", "quality_failure"):
+        if (pilot or stage_pilot) and row["status"] in ("completed", "quality_failure"):
             stage_order = ["receiver_solve"] if condition["provider"] is None else ["donor_thought", "receiver_solve"]
             if [stage["name"] for stage in row["stages"]] != stage_order:
                 errors.append([path.stem, "evidence_stage_order"])
@@ -961,12 +1037,19 @@ def audit(directory):
             for stage in row["stages"]:
                 if stage["name"].startswith("receiver_") and prefix not in stage["prompt"]:
                     errors.append([path.stem, "prefix_missing_in_actual_request"])
+    for pair, streams in stage_streams.items():
+        # All three arms saw exactly the same masked question, instruction and RNG seed.
+        # An earlier endpoint must be the actual prefix of the other generation.
+        baseline_ids = max(streams.values(), key=len)
+        for label, ids in streams.items():
+            if ids != baseline_ids[:len(ids)]:
+                errors.append([list(pair), label, "different_generated_donor_prefix"])
     result = {"at_utc": now(), "integrity_ok": not errors, "errors": errors,
               "planned": len(allowed), "saved": saved, "missing": len(allowed) - saved,
               "complete": saved == len(allowed), "statuses": dict(statuses),
               "quality_flags": dict(flags), "observations": dict(observations),
               "scope": "saved_provenance_requests_budgets_costs_not_proof_of_research_success"}
-    if config.get("offline_b_only"):
+    if config.get("offline_b_only") or config.get("stage_pilot"):
         result["stop_instruction_verified_requests_by_receiver"] = dict(verified_b_receivers)
     atomic_json(Path(directory) / "audit.json", result)
     return result
@@ -1006,6 +1089,8 @@ def summarize(directory):
     planned = Counter()
     def group(c):
         key = (c["dataset"], c["kind"], c["provider"], c["receiver"], c["receiver_budget"], c["ratio"], c["donor_budget"])
+        if config.get("stage_pilot"):
+            return (*key, c.get("stage_cut", "solo_capped"))
         return (*key, c.get("answer_transition")) if config.get("transition_ab") or config.get("offline_b_only") else key
     for c in plan["cases"]:
         planned[group(c)] += 1
@@ -1167,7 +1252,7 @@ def hardware_probes(directory, plan, config, models, backend, items=()):
     item = {"id": "diagnostic/prefix-and-context", "dataset": "synthetic", "kind": "choice",
             "question": "Which option is a letter?\n(A) A\n(B) B", "answer": "A"}
     for key, model in models.items():
-        probes = ("continuation_probe",) if config.get("evidence_pilot") else (
+        probes = ("continuation_probe",) if config.get("evidence_pilot") or config.get("stage_pilot") else (
             "continuation_probe", "near_context_prefill_probe"
         )
         for kind in probes:

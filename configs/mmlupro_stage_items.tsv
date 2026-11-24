@@ -1,0 +1,33 @@
+split	question_id	hidden_value	variables
+validation	10	50	aperture pupil
+validation	12	100	separation eyepiece
+validation	14	120	voltage current
+validation	36	0.2	intercept coefficient
+validation	40	10 cm	distance pole_one pole_two
+validation	41	100	turns length width torque flux_density
+validation	43	20	distance current
+validation	44	100	conductors resistance poles
+test	9496	120	voltage current hours rate
+test	8012	48,815	quartile mean
+test	6998	250,000	deposits excess reserve_rate
+test	186	226.50	price markup
+test	8996	15	extra shapes straws
+test	7352	21000	later_gdp earlier_gdp
+test	9137	100	mass stiffness
+test	9617	212	final_temp initial_temp mass
+test	7800	225	cutoff mean standard_deviation
+test	9666	1.52	refractive_index deviation
+test	8253	1.2	product coefficient
+test	8231	75	threshold standard_deviation tail_probability
+test	8408	13	balls boxes
+test	10238	100	voltage current hours rate
+test	593	300	principal months rate
+test	9536	6	mass voltage current efficiency
+test	9602	6	multiple distance
+test	792	3,550	sales salary rate weeks
+test	607	465,000	tax_needed assessed_value
+test	10036	45	final_speed initial_speed duration
+test	163	1,950	original_value rate years
+test	7955	4	red blue
+test	746	47.50	price markdown sales_tax
+test	9287	120	voltage resistance

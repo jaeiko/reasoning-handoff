@@ -37,6 +37,15 @@ def download(url):
         return response.read().decode("utf-8")
 
 
+def mmlu_choice(row):
+    options = {chr(65 + k): opt for k, opt in enumerate(row["options"]) if opt != "N/A"}
+    if row["answer"] not in options:
+        raise ValueError(f"MMLU-Pro 문항 {row.get('question_id')}의 정답이 실제 보기에 없습니다")
+    answer = chr(65 + list(options).index(row["answer"]))
+    displayed = "\n".join(f"({chr(65 + k)}) {opt}" for k, opt in enumerate(options.values()))
+    return row["question"] + "\n" + displayed, answer
+
+
 def load_items(path):
     rows = [
         json.loads(line)
@@ -143,18 +152,7 @@ def prepare(name, output, limit, seed, partition):
                 extra = {"puzzle_group_id": digest(" ".join(d["puzzle"].split()))}
             elif name == "mmlupro":
                 # Match the benchmark's real options and preserve the gold option's text.
-                options = {
-                    chr(65 + k): opt for k, opt in enumerate(d["options"]) if opt != "N/A"
-                }
-                original_answer = d["answer"]
-                if original_answer not in options:
-                    raise ValueError(
-                        f"MMLU-Pro 문항 {d.get('question_id', i)}의 정답이 실제 보기에 없습니다"
-                    )
-                answer = chr(65 + list(options).index(original_answer))
-                question += "\n" + "\n".join(
-                    f"({chr(65 + k)}) {opt}" for k, opt in enumerate(options.values())
-                )
+                question, answer = mmlu_choice(d)
                 kind = "choice"
                 extra = {"category": d.get("category")}
             else:
