@@ -1,0 +1,230 @@
+"""Prepare, qualify, and run the finite cross-dataset school GPU queue."""
+
+import argparse
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+from . import stage_domains
+from .controlled import IntegrityError, Journal, audit, now, prepare, read_json, revision, verify
+from .core import atomic_json, digest
+from .stage_study import ROOT, report
+
+
+JOBS = (("aime2025", 256), ("aime2025", 2048), ("musr", 256), ("supergpqa", 256))
+SEEDS = [17, 29, 43]
+
+
+def export(name, source_file, output):
+    items, source = stage_domains.prepare_rows(name, source_file)
+    meta = {
+        "source": source,
+        "content_sha256": digest(items),
+        "count": len(items),
+        "ids": [i["id"] for i in items],
+    }
+    stage_domains.verify_input(name, items, meta)
+    output.mkdir(parents=True, exist_ok=True)
+    file = output / (name + ".jsonl")
+    with file.open("x", encoding="utf-8") as out:
+        for item in items:
+            out.write(json.dumps(item, ensure_ascii=False) + "\n")
+    with Path(str(file) + ".meta.json").open("x", encoding="utf-8") as out:
+        json.dump(meta, out, ensure_ascii=False, indent=2)
+
+
+def configure(inputs, output, session):
+    output.mkdir(parents=True, exist_ok=False)
+    jobs = []
+    for name, cap in JOBS:
+        tag = f"{name}-{cap}"
+        conf = read_json(ROOT / "configs/pilot_mmlupro_evidence.json")
+        del conf["evidence_pilot"]
+        conf.update(
+            stage_pilot=True,
+            seeds=SEEDS,
+            online_budgets=[cap],
+            online_short_source_budget=cap,
+            online_datasets=[name],
+        )
+        cfg = output / (tag + ".config.json")
+        atomic_json(cfg, conf)
+        plan = prepare(
+            inputs,
+            cfg,
+            output / tag,
+            purpose="domain_stage",
+            datasets=[name],
+            counts={name: stage_domains.COUNTS[name]},
+            session=session,
+        )
+        jobs.append({"name": tag, "cases": len(plan["cases"]), "fingerprint": plan["fingerprint"]})
+    queue = {"revision": revision(), "created": now(), "jobs": jobs}
+    atomic_json(output / "queue.json", queue)
+    return queue
+
+
+def qualify(path, expected):
+    plan, cfg, _ = verify(path)
+    a = audit(path)
+    if (
+        not a["integrity_ok"]
+        or a["saved"] != expected
+        or set(a["statuses"]) - {"completed", "quality_failure"}
+        or a["stop_instruction_verified_requests_by_receiver"] != {"qwen3_8b": 4 * expected // 5}
+    ):
+        raise IntegrityError(f"Pilot protocol, count or generation check failed: {a}")
+    rows = [read_json(f) for f in (path / "records").glob("*.json")]
+    outcomes = Counter()
+    for r in rows:
+        c = r["condition"]
+        if c.get("stage_cut") in ("plan", "relation", "fixed"):
+            outcomes[(c["stage_cut"], r["stage_disposition"])] += 1
+    # Preserve poor hints and zero yields as measured outcomes; correctness does not govern continuation.
+    return {
+        "protocol": plan["fingerprint"],
+        "caps": cfg["online_budgets"],
+        "saved": a["saved"],
+        "generation_statuses": a["statuses"],
+        "cue_checked": 4 * expected // 5,
+        "donor_outcomes": {"/".join(k): v for k, v in outcomes.items()},
+    }
+
+
+def summarize_run(path):
+    a = audit(path)
+    if not a["integrity_ok"] or not a["complete"]:
+        raise IntegrityError("Incomplete or inconsistent run; see audit.json")
+    result, template = report(path)
+    atomic_json(path / "paired-results.json", result)
+    atomic_json(path / "exposure-review-template.json", template)
+    # Every row, including runtime failures, remains accessible, even before manual exposure review.
+    plan, _, _ = verify(path)
+    journal = Journal(path, plan, "transformers")
+    with (path / "paired-answers.jsonl").open("x", encoding="utf-8") as out:
+        for c in plan["cases"]:
+            r = journal.get(c)
+            item = {
+                "id": c["item_id"],
+                "seed": c["seed"],
+                "method": c.get("stage_cut", "solo_capped"),
+                "answer": r.get("evaluation", {}).get("answer"),
+                "correct": r.get("evaluation", {}).get("correct"),
+                "status": r["status"],
+                "donor": r.get("stage_disposition"),
+                "hint": r.get("transferred_text"),
+                "cost": r["cost"],
+                "record": r["record_digest"],
+            }
+            out.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+
+def run_queue(root):
+    q = read_json(root / "queue.json")
+    if q["revision"] != revision() or [j["name"] for j in q["jobs"]] != [
+        f"{n}-{c}" for n, c in JOBS
+    ]:
+        raise IntegrityError("Queue revision or job order differs")
+    # The caller holds the same exclusive lock as the running MMLU-Pro job.
+    # Children finish before the next is launched, including when one raises.
+    status = {
+        "revision": q["revision"],
+        "started": now(),
+        "jobs": {j["name"]: "waiting" for j in q["jobs"]},
+    }
+    state = root / "queue-status.json"
+    if state.exists():
+        raise FileExistsError("This queue has already started")
+    atomic_json(state, status)
+    for j in q["jobs"]:
+        name = j["name"]
+        path = root / name
+        try:
+            plan, _, _ = verify(path)
+            if plan["fingerprint"] != j["fingerprint"] or len(plan["cases"]) != j["cases"]:
+                raise IntegrityError("Prepared job fingerprint differs")
+            status["jobs"][name] = "checking_gpu"
+            atomic_json(state, status)
+            while subprocess.check_output(
+                ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits"],
+                text=True,
+            ).strip():
+                time.sleep(30)
+            command = [sys.executable, "-m", "handoff.controlled", "run", str(path)]
+            with (path / "launch.log").open("x", encoding="utf-8") as log:
+                status["jobs"][name] = "running_first_15"
+                atomic_json(state, status)
+                subprocess.run(
+                    command + ["--max-cases", "15"],
+                    check=True,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                )
+                atomic_json(path / "first-15-audit.json", qualify(path, 15))
+                status["jobs"][name] = "running_remaining"
+                atomic_json(state, status)
+                subprocess.run(
+                    command + ["--resume"], check=True, stdout=log, stderr=subprocess.STDOUT
+                )
+            summarize_run(path)
+            status["jobs"][name] = "complete"
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            status["jobs"][name] = "failed"
+            atomic_json(
+                path / "queue-error.json",
+                {"at": now(), "type": type(exc).__name__, "message": str(exc)},
+            )
+        status["updated"] = now()
+        atomic_json(state, status)
+    status["finished"] = now()
+    atomic_json(state, status)
+    if "failed" in status["jobs"].values():
+        raise RuntimeError("One or more jobs failed; individual records and errors are preserved")
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    sub = cli.add_subparsers(dest="cmd", required=True)
+    exp = sub.add_parser("export")
+    exp.add_argument("dataset", choices=stage_domains.COUNTS)
+    exp.add_argument("source", type=Path)
+    exp.add_argument("output", type=Path)
+    prep = sub.add_parser("prepare")
+    prep.add_argument("inputs", type=Path)
+    prep.add_argument("output", type=Path)
+    prep.add_argument("--session")
+    work = sub.add_parser("run")
+    work.add_argument("root", type=Path)
+    work.add_argument(
+        "--lock", type=Path, required=True, help="Shared school GPU lock used by all experiments"
+    )
+    args = cli.parse_args()
+    if args.cmd == "export":
+        export(args.dataset, args.source, args.output)
+    elif args.cmd == "prepare":
+        print(json.dumps(configure(args.inputs, args.output, args.session), indent=2))
+    else:
+        # Publish a durable receipt before blocking on the running MMLU-Pro job.
+        with (args.root / "queue-reservation.json").open("x", encoding="utf-8") as receipt:
+            json.dump(
+                {
+                    "reserved": now(),
+                    "pid": os.getpid(),
+                    "revision": revision(),
+                    "lock": str(args.lock.resolve()),
+                },
+                receipt,
+                indent=2,
+            )
+        with args.lock.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            run_queue(args.root)
+
+
+if __name__ == "__main__":
+    main()

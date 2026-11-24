@@ -1,0 +1,399 @@
+{
+  "aime2025": {
+    "0": [
+      [
+        "97_b",
+        "[dividend]_b",
+        1
+      ]
+    ],
+    "1": [
+      [
+        "288",
+        "[given_area]",
+        1
+      ]
+    ],
+    "2": [
+      [
+        "$9$ members",
+        "$[team_size]$ members",
+        1
+      ]
+    ],
+    "3": [
+      [
+        "-100",
+        "-[bound]",
+        1
+      ],
+      [
+        "$100$",
+        "$[bound]$",
+        1
+      ]
+    ],
+    "4": [
+      [
+        "2025",
+        "[offset]",
+        1
+      ]
+    ],
+    "5": [
+      [
+        "$72$",
+        "$[given_area]$",
+        1
+      ]
+    ],
+    "6": [
+      [
+        "last word listed contains $G$",
+        "last word listed contains a [target_letter]",
+        1
+      ]
+    ],
+    "7": [
+      [
+        "25 + 20i",
+        "[center_real] + 20i",
+        1
+      ]
+    ],
+    "8": [
+      [
+        "60^",
+        "[rotation_angle]^",
+        1
+      ]
+    ],
+    "9": [
+      [
+        "p \\cdot a + q \\cdot b + r \\cdot c + s \\cdot d",
+        "[requested_weighted_combination]",
+        1
+      ]
+    ],
+    "10": [
+      [
+        "34y",
+        "[coefficient]y",
+        1
+      ]
+    ],
+    "11": [
+      [
+        "z=75",
+        "z=[plane_constant]",
+        1
+      ]
+    ],
+    "12": [
+      [
+        "$25$ more",
+        "$[extra_segments]$ more",
+        1
+      ],
+      [
+        "$27$ line segments",
+        "line segments",
+        1
+      ]
+    ],
+    "13": [
+      [
+        "CD=24",
+        "CD=[side_length]",
+        1
+      ]
+    ],
+    "14": [
+      [
+        "3^6",
+        "3^[bound_exponent]",
+        1
+      ]
+    ],
+    "15": [
+      [
+        "CG=40",
+        "CG=[length_cg]",
+        1
+      ]
+    ],
+    "16": [
+      [
+        "n + 2",
+        "n + [divisor_offset]",
+        1
+      ]
+    ],
+    "17": [
+      [
+        "$2$ red sides and $2$ blue sides",
+        "[required_color_counts]",
+        1
+      ]
+    ],
+    "18": [
+      [
+        "^{63}",
+        "^{[upper_index]}",
+        1
+      ]
+    ],
+    "19": [
+      [
+        "3\\cdot \\overarc{FG}",
+        "[arc_weight]\\cdot \\overarc{FG}",
+        1
+      ]
+    ],
+    "20": [
+      [
+        "radius $15$",
+        "radius $[outer_radius]$",
+        1
+      ]
+    ],
+    "21": [
+      [
+        "$2025$",
+        "$[target_lcm]$",
+        2
+      ]
+    ],
+    "22": [
+      [
+        "$1000$ inclusive",
+        "$[upper_bound]$ inclusive",
+        1
+      ]
+    ],
+    "23": [
+      [
+        "sin(5x)",
+        "sin([frequency]x)",
+        1
+      ]
+    ],
+    "24": [
+      [
+        "Eight people",
+        "[party_size] people",
+        1
+      ]
+    ],
+    "25": [
+      [
+        "$24$-gon",
+        "$[vertex_count]$-gon",
+        1
+      ],
+      [
+        "$12$ segments",
+        "[half_the_vertex_count] segments",
+        2
+      ]
+    ],
+    "26": [
+      [
+        "is $20$",
+        "is $[perimeter]$",
+        1
+      ]
+    ],
+    "27": [
+      [
+        "x_{2025}",
+        "x_{[term_index]}",
+        1
+      ]
+    ],
+    "28": [
+      [
+        "BC = 38",
+        "BC = [hypotenuse]",
+        1
+      ]
+    ],
+    "29": [
+      [
+        "x-98",
+        "x-[third_root]",
+        1
+      ]
+    ]
+  },
+  "supergpqa": {
+    "b2db67f7fbf94e2d90c3220b1167db0c": [
+      [
+        "\\sqrt{17}/17",
+        "[argument]",
+        1
+      ]
+    ],
+    "0b91e8f155ab4c159be67ec7d84a6f87": [
+      [
+        "AP = 136",
+        "AP = [segment_ap]",
+        1
+      ]
+    ],
+    "753b9bb15f1c4875b1ebd8a4f0e8ad61": [
+      [
+        "49 ",
+        "[cosine_weight] ",
+        1
+      ]
+    ],
+    "639cd64588574c4092a311de36520bdc": [
+      [
+        "13357",
+        "[threshold]",
+        1
+      ]
+    ],
+    "8af0e84039dd405fa8f21f62047e7aff": [
+      [
+        "equals 11",
+        "equals [longest_side]",
+        1
+      ]
+    ],
+    "2e0a1bdc84054c3886f8f6dcad5d123d": [
+      [
+        "100",
+        "[upper_bound]",
+        2
+      ]
+    ],
+    "efb277bc10944110b91475888e1e6717": [
+      [
+        "n=5",
+        "n=[index]",
+        1
+      ]
+    ],
+    "75b90decbc5d43ea8adf9661a86c3c6b": [
+      [
+        "126^",
+        "[total_angle]^",
+        1
+      ]
+    ],
+    "d0004a6586604fb097d29b2a9e2fafba": [
+      [
+        "f_{40}",
+        "f_{[index]}",
+        1
+      ]
+    ],
+    "8772b81b54f04c21a4b56b1be0039392": [
+      [
+        "= 563",
+        "= [constant]",
+        1
+      ]
+    ],
+    "a0b73b031c0a41f68a6a1444736e45c3": [
+      [
+        "+40",
+        "+[constant]",
+        2
+      ]
+    ],
+    "977ff85f180041d580ef5bc405838697": [
+      [
+        "AB = 68",
+        "AB = [side_ab]",
+        1
+      ]
+    ],
+    "350af62b34c844cfaf34d9e736761cec": [
+      [
+        "0.04",
+        "[thickness]",
+        1
+      ]
+    ],
+    "9f9b8ac093514838a3f1bbdba19885bc": [
+      [
+        "2013",
+        "[ratio]",
+        2
+      ]
+    ],
+    "a77dfae501b3430399b2ac6fc26e7885": [
+      [
+        "period $4$",
+        "period $[period]$",
+        1
+      ]
+    ],
+    "eda0440b4eef47649bb52e27dc4a0d4a": [
+      [
+        "1565",
+        "[upper_index]",
+        1
+      ]
+    ],
+    "2e47c3287fcb40df94cc8b6fc1b64818": [
+      [
+        "30!",
+        "[factorial_index]!",
+        1
+      ]
+    ],
+    "1cb791478fe7470fb3a96ec4d3d9f534": [
+      [
+        "= 31",
+        "= [sum_constant]",
+        1
+      ]
+    ],
+    "c918b6554f4b41c79649b02ce61fcd75": [
+      [
+        "64",
+        "[upper_bound]",
+        1
+      ]
+    ],
+    "c1868981f111480bb1994e4dce8001b9": [
+      [
+        "AP=23",
+        "AP=[segment_ap]",
+        1
+      ]
+    ],
+    "1aba69992992430b8392bfce8df0b10c": [
+      [
+        "is 45",
+        "is [given_integer]",
+        1
+      ]
+    ],
+    "98d54bdabc204c2fbef7bd3328276ae6": [
+      [
+        "$13$ points",
+        "$[point_count]$ points",
+        1
+      ]
+    ],
+    "7f908f603f96458a941f35790fc186fc": [
+      [
+        "720",
+        "[base_integer]",
+        2
+      ]
+    ],
+    "f925e90c94e64fe79e81ec57363d4c88": [
+      [
+        "-3456",
+        "[product]",
+        1
+      ]
+    ]
+  }
+}

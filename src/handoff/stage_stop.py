@@ -21,6 +21,9 @@ PLAN_ACTION = re.compile(r"\b(?:compar|calculat|relat|combin|express|convert|sca
 
 
 def donor_prompt(item):
+    if item.get("dataset", "mmlupro") != "mmlupro":
+        from .stage_domains import donor_prompt as domain_prompt
+        return domain_prompt(item)
     stem, choices, _ = item["question"].partition("\n(A) ")
     schema = item["stage_schema"]
     names = schema["variables"]

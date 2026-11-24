@@ -32,7 +32,7 @@ from .evidence import EVIDENCE_CLOSE, EVIDENCE_OPEN, donor_question, evidence_pa
 from .exposure import exposure_audit
 from .prefix_budget import PrefixIntegrityError
 from .runner import case_seed, code_hash, locked, runtime_info
-from . import stage_stop
+from . import stage_domains, stage_stop
 
 
 COUNTS = {"mmlupro": 70, "aime2025": 30, "zebralogic": 678}
@@ -123,15 +123,17 @@ def validate(config):
             or params["temperature"] <= 0 or not 0 < params["top_p"] <= 1
             or type(params["top_k"]) is not int or params["top_k"] < 0):
         raise ValueError("공통 sampling 설정이 잘못되었습니다")
-    if (not isinstance(config["online_datasets"], list)
-            or len(set(config["online_datasets"])) != len(config["online_datasets"])
-            or not set(config["online_datasets"]) <= set(COUNTS)):
+    online = config["online_datasets"]
+    allowed = set(COUNTS)
+    if config.get("stage_pilot"):
+        allowed.update(stage_domains.COUNTS)
+    if not isinstance(online, list) or len(set(online)) != len(online) or not set(online) <= allowed:
         raise ValueError("온라인 데이터셋 목록 오류")
-    if (config.get("evidence_pilot") or config.get("stage_pilot")) and (
-        config["online_datasets"] != ["mmlupro"] or len(config["online_budgets"]) != 1
-        or config["receiver_budgets"] != [0]
-    ):
-        raise ValueError("중간 근거 비교에는 MMLU-Pro와 하나의 풀이 상한, 수신 즉답이 필요합니다")
+    if config.get("evidence_pilot") or config.get("stage_pilot"):
+        stage_names = {"mmlupro"} | (set(stage_domains.COUNTS) if config.get("stage_pilot") else set())
+        if (len(online) != 1 or online[0] not in stage_names
+                or len(config["online_budgets"]) != 1 or config["receiver_budgets"] != [0]):
+            raise ValueError("중간 근거 비교에는 단일 데이터셋과 하나의 풀이 상한, 수신 즉답이 필요합니다")
     return config
 
 
@@ -210,6 +212,8 @@ def plan_cases(config, items):
         cap, = config["online_budgets"]
         jobs = []
         for item in items:
+            if [item["dataset"]] != config["online_datasets"]:
+                raise ValueError("Stage item and dataset configuration differ")
             stage_stop.donor_prompt(item)
         for seed in config["seeds"]:
             for item in items:
@@ -373,12 +377,14 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
             datasets=None, transition_ab=False, reuse_controls=None, reuse_tag_only=False,
             offline_b_only=False):
     selected = list(COUNTS) if datasets is None else datasets
+    extra_stage = purpose == "domain_stage"
+    known = stage_domains.COUNTS if extra_stage else COUNTS
     if (not isinstance(selected, list) or not selected or len(set(selected)) != len(selected)
-            or not set(selected) <= set(COUNTS)):
+            or not set(selected) <= set(known)):
         raise ValueError("중복 없는 데이터셋 목록이 필요합니다")
-    expected = {name: COUNTS[name] for name in selected}
+    expected = {name: known[name] for name in selected}
     counts = expected if counts is None else counts
-    if set(counts) != set(selected) or purpose not in ("research", "canary", "stage_study"):
+    if set(counts) != set(selected) or purpose not in ("research", "canary", "stage_study", "domain_stage"):
         raise ValueError("선택한 고정 입력과 실행 목적이 필요합니다")
     if purpose == "research" and counts != expected:
         raise ValueError("본 실험에는 선택한 데이터셋의 전체 개발 문항이 필요합니다")
@@ -388,6 +394,9 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
     if offline_b_only:
         config["offline_b_only"] = True
     validate(config)
+    if extra_stage and (not config.get("stage_pilot") or selected != config["online_datasets"]
+                        or counts != expected or config["seeds"] != [17, 29, 43]):
+        raise ValueError("Wrong frozen dataset, item count or seeds for the cross-dataset comparison")
     if purpose == "stage_study" and (not config.get("stage_pilot") or counts != {"mmlupro": 24}):
         raise ValueError("단계 비교 평가에는 고정한 MMLU-Pro 24문항이 필요합니다")
     if reuse_tag_only and (not config.get("transition_ab") or reuse_controls is None):
@@ -401,6 +410,8 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
         if (len(items) != count or digest(items) != meta.get("content_sha256")
                 or any(i["dataset"] != name for i in items)):
             raise IntegrityError("입력 개수·자료 해시·데이터셋이 맞지 않습니다: " + name)
+        if extra_stage:
+            stage_domains.verify_input(name, items, meta)
         if name == "zebralogic" and any(not i.get("puzzle_group_id") for i in items):
             raise IntegrityError("ZebraLogic 퍼즐 묶음 정보가 없습니다")
         if purpose == "research" and digest(items) != INPUT_DIGESTS[name]:
@@ -795,7 +806,7 @@ def execute(journal, condition, item, config, models):
                 source = thought(journal, model, item, condition["seed"], config,
                                  condition["donor_budget"], stage_stop.OPEN, "donor_thought",
                                  question=stage_stop.donor_prompt(item), stop_text=stage_stop.STOPS[cut])
-                prefix, disposition = stage_stop.packet(source["text"], cut, item["stage_schema"]["variables"],
+                prefix, disposition = stage_domains.packet(source["text"], cut, item,
                                                         source["termination"] == "evidence")
             except Unavailable as error:
                 disposition = "unusable_donor: " + str(error)
@@ -927,8 +938,8 @@ def audit(directory):
                         close = tok.encode(spec.closing, add_special_tokens=False)
                         at = find_sequence(output["ids"], close)
                         ids = output["ids"][:at] if at >= 0 else output["ids"]
-                        packet, reason = stage_stop.packet(tok.decode(ids, skip_special_tokens=False),
-                            cut, item["stage_schema"]["variables"], output["finish_reason"] == "text_stop")
+                        packet, reason = stage_domains.packet(tok.decode(ids, skip_special_tokens=False),
+                            cut, item, output["finish_reason"] == "text_stop")
                         if (packet != row.get("transferred_text", "") or reason != row.get("stage_disposition")
                                 or bool(packet) == row.get("used_no_hint_fallback")):
                             errors.append([path.stem, "stage_packet_or_fallback"])
