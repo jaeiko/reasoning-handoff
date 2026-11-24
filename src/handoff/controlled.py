@@ -90,6 +90,11 @@ def validate(config):
                 or config.get("online_datasets") != ["aime2025"]):
             raise ValueError("The actionable-hint protocol requires the AIME stage experiment")
         keys.add("stage_protocol")
+    if "stage_provider" in config:
+        if (config.get("stage_protocol") != aime_actionable.PROTOCOL
+                or config["stage_provider"] not in ("qwen3_4b", "qwen3_8b")):
+            raise ValueError("An explicit provider requires the Qwen3 AIME stage experiment")
+        keys.add("stage_provider")
     transition_modes = {"transition_ab", "offline_b_only", "evidence_pilot", "stage_pilot"} & set(config)
     if (set(config) - transition_modes != keys or len(transition_modes) > 1
             or any(config[mode] is not True for mode in transition_modes)
@@ -219,6 +224,8 @@ def plan_cases(config, items):
     """Sources precede dependents; every seed includes the whole frozen cohort."""
     if config.get("stage_pilot"):
         protocol = stage_protocol(config)
+        provider = config.get("stage_provider", "qwen3_4b")
+        receiver = next(model for model in config["models"] if model != provider)
         cap, = config["online_budgets"]
         jobs = []
         for item in items:
@@ -227,11 +234,11 @@ def plan_cases(config, items):
             protocol.donor_prompt(item)
         for seed in config["seeds"]:
             for item in items:
-                solo = case(item, seed, "online_solo", "qwen3_8b", cap)
-                direct = case(item, seed, "solo", "qwen3_8b", 0)
+                solo = case(item, seed, "online_solo", receiver, cap)
+                direct = case(item, seed, "solo", receiver, 0)
                 matched = [solo, {**direct, "stage_cut": "no_hint", "answer_transition": "stop_instruction"}]
                 for boundary in protocol.STOPS:
-                    c = case(item, seed, "online", "qwen3_8b", 0, "qwen3_4b", donor_budget=cap)
+                    c = case(item, seed, "online", receiver, 0, provider, donor_budget=cap)
                     matched.append({**c, "stage_cut": boundary, "answer_transition": "stop_instruction"})
                 random.Random(case_seed(seed, item["id"], "stage_order")).shuffle(matched)
                 jobs.extend(matched)

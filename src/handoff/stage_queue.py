@@ -46,7 +46,9 @@ def scheduled(protocol):
     raise IntegrityError("Unknown queue protocol")
 
 
-def configure(inputs, output, session, protocol=None):
+def configure(inputs, output, session, protocol=None, provider=None):
+    if provider is not None and protocol != aime_actionable.PROTOCOL:
+        raise ValueError("An explicit provider requires the AIME stopping protocol")
     output.mkdir(parents=True, exist_ok=False)
     jobs = []
     for name, cap in scheduled(protocol):
@@ -62,6 +64,8 @@ def configure(inputs, output, session, protocol=None):
         )
         if protocol:
             conf["stage_protocol"] = protocol
+        if provider is not None:
+            conf["stage_provider"] = provider
         cfg = output / (tag + ".config.json")
         atomic_json(cfg, conf)
         plan = prepare(
@@ -77,6 +81,8 @@ def configure(inputs, output, session, protocol=None):
     queue = {"revision": revision(), "created": now(), "jobs": jobs}
     if protocol:
         queue["stage_protocol"] = protocol
+    if provider is not None:
+        queue["stage_provider"] = provider
     atomic_json(output / "queue.json", queue)
     return queue
 
@@ -84,11 +90,13 @@ def configure(inputs, output, session, protocol=None):
 def qualify(path, expected):
     plan, cfg, _ = verify(path)
     a = audit(path)
+    expected_cues = Counter(c["receiver"] for c in plan["cases"][:expected]
+                            if c.get("answer_transition") == "stop_instruction")
     if (
         not a["integrity_ok"]
         or a["saved"] != expected
         or set(a["statuses"]) - {"completed", "quality_failure"}
-        or a["stop_instruction_verified_requests_by_receiver"] != {"qwen3_8b": 4 * expected // 5}
+        or a["stop_instruction_verified_requests_by_receiver"] != dict(expected_cues)
     ):
         raise IntegrityError(f"Pilot protocol, count or generation check failed: {a}")
     rows = [read_json(f) for f in (path / "records").glob("*.json")]
@@ -103,7 +111,7 @@ def qualify(path, expected):
         "caps": cfg["online_budgets"],
         "saved": a["saved"],
         "generation_statuses": a["statuses"],
-        "cue_checked": 4 * expected // 5,
+        "cue_checked": sum(expected_cues.values()),
         "donor_outcomes": {"/".join(k): v for k, v in outcomes.items()},
     }
 
@@ -158,8 +166,9 @@ def run_queue(root):
         path = root / name
         try:
             plan, config, _ = verify(path)
-            if q.get("stage_protocol") and config.get("stage_protocol") != q["stage_protocol"]:
-                raise IntegrityError("Prepared job uses a different stopping protocol")
+            if (config.get("stage_protocol") != q.get("stage_protocol")
+                    or config.get("stage_provider") != q.get("stage_provider")):
+                raise IntegrityError("Prepared job uses a different stopping protocol or provider")
             if plan["fingerprint"] != j["fingerprint"] or len(plan["cases"]) != j["cases"]:
                 raise IntegrityError("Prepared job fingerprint differs")
             status["jobs"][name] = "checking_gpu"
@@ -213,6 +222,8 @@ def main():
     prep.add_argument("output", type=Path)
     prep.add_argument("--session")
     prep.add_argument("--protocol", choices=[aime_actionable.PROTOCOL])
+    prep.add_argument("--provider", choices=["qwen3_4b", "qwen3_8b"],
+                      help="Model producing the unfinished AIME hint")
     work = sub.add_parser("run")
     work.add_argument("root", type=Path)
     work.add_argument(
@@ -222,7 +233,8 @@ def main():
     if args.cmd == "export":
         export(args.dataset, args.source, args.output)
     elif args.cmd == "prepare":
-        print(json.dumps(configure(args.inputs, args.output, args.session, args.protocol), indent=2))
+        print(json.dumps(configure(args.inputs, args.output, args.session, args.protocol,
+                                   args.provider), indent=2))
     else:
         # Publish a durable receipt before blocking on the running MMLU-Pro job.
         with (args.root / "queue-reservation.json").open("x", encoding="utf-8") as receipt:

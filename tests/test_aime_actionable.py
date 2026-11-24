@@ -7,7 +7,7 @@ from handoff import aime_actionable as hints
 from handoff.backend import MockBackend, MockTokenizer, generated_text_reached
 from handoff.controlled import Journal, STOP_INSTRUCTION, audit, prepare, run, validate
 from handoff.core import atomic_json, digest, read_json
-from handoff.stage_queue import scheduled
+from handoff.stage_queue import qualify, scheduled
 from handoff.stage_study import report
 
 
@@ -59,7 +59,9 @@ def test_fixed_and_first_conditions_do_not_expose_declared_answers():
 
 
 @pytest.mark.parametrize("give_next", [True, False])
-def test_normal_runner_audits_all_five_conditions_and_costs_failed_hints(tmp_path, monkeypatch, give_next):
+@pytest.mark.parametrize(("provider", "receiver"), [(None, "qwen3_8b"), ("qwen3_8b", "qwen3_4b")])
+def test_normal_runner_audits_all_five_conditions_and_costs_failed_hints(
+        tmp_path, monkeypatch, give_next, provider, receiver):
     original = MockBackend.generate
 
     def generate(self, prompt, max_new_tokens, *args, **kwargs):
@@ -80,8 +82,12 @@ def test_normal_runner_audits_all_five_conditions_and_costs_failed_hints(tmp_pat
     cfg = read_json(root / "configs/pilot_mmlupro_evidence.json")
     del cfg["evidence_pilot"]
     cfg.update(stage_pilot=True, stage_protocol=hints.PROTOCOL, online_datasets=["aime2025"])
+    if provider:
+        cfg["stage_provider"] = provider
     with pytest.raises(ValueError):
         validate({**cfg, "online_datasets": ["musr"]})
+    with pytest.raises(ValueError):
+        validate({**cfg, "stage_provider": "qwen3_0_6b"})
     assert scheduled(hints.PROTOCOL) == (("aime2025", 2048),)
     atomic_json(tmp_path / "config.json", cfg)
     (tmp_path / "aime2025.jsonl").write_text(json.dumps(ITEM) + "\n")
@@ -89,16 +95,21 @@ def test_normal_runner_audits_all_five_conditions_and_costs_failed_hints(tmp_pat
     path = tmp_path / "run"
     plan = prepare(tmp_path, tmp_path / "config.json", path, datasets=["aime2025"],
                    counts={"aime2025": 1}, purpose="canary")
+    expected_provider = provider or "qwen3_4b"
+    assert {c["receiver"] for c in plan["cases"]} == {receiver}
+    assert {c["provider"] for c in plan["cases"]} == {None, expected_provider}
     run(path, "mock")
     check = audit(path)
     assert check["integrity_ok"] and check["complete"]
-    assert check["stop_instruction_verified_requests_by_receiver"] == {"qwen3_8b": 4}
+    assert check["stop_instruction_verified_requests_by_receiver"] == {receiver: 4}
+    assert qualify(path, 5)["cue_checked"] == 4
     journal = Journal(path, plan, "mock")
     rows = {c.get("stage_cut", "solo_capped"): journal.get(c) for c in plan["cases"]}
     assert set(rows) == {"fixed", "relation", "ready", "no_hint", "solo_capped"}
     r = rows["ready"]
     assert r["used_no_hint_fallback"] is not give_next
     assert len(r["stages"]) == 2 and r["cost"]["output_tokens"] == sum(s["generation"]["output_tokens"] for s in r["stages"])
+    assert [s["model"] for s in r["stages"]] == [expected_provider, receiver]
     assert r["stages"][0]["prompt"] == rows["relation"]["stages"][0]["prompt"]
     assert r["stages"][0]["seed"] == rows["fixed"]["stages"][0]["seed"]
     assert r["stages"][1]["prompt"].endswith(STOP_INSTRUCTION + "\n</think>\n\n")
