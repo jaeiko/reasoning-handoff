@@ -1,0 +1,209 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from handoff import verified_handoff as verified
+from handoff.backend import MockBackend, MockTokenizer
+from handoff.controlled import (
+    IntegrityError, Journal, STOP_INSTRUCTION, audit, plan_cases, prepare, run, validate,
+)
+from handoff.core import MODELS, atomic_json, digest, read_json
+from handoff.stage_queue import qualify, review_verified
+
+
+ITEM = {
+    "id": "aime2025/test/0", "dataset": "aime2025", "kind": "integer",
+    "question": "Find the sum of the sizes of the two disjoint groups.", "answer": "13",
+}
+NEEDED = "The disjoint group sizes are 9 and 4."
+
+
+def config(provider, dataset="aime2025"):
+    cfg = read_json(Path(__file__).resolve().parents[1] / "configs/pilot_mmlupro_evidence.json")
+    del cfg["evidence_pilot"]
+    cfg.update(stage_pilot=True, stage_protocol=verified.PROTOCOL, stage_provider=provider,
+               online_datasets=[dataset], online_budgets=[],
+               online_short_source_budget=None, full_thinking_tokens=None)
+    return cfg
+
+
+def first_stop(watcher, ids):
+    return next(i for i in range(1, len(ids) + 1) if watcher(ids[:i]))
+
+
+def test_independent_verifier_stops_before_answer_past_2048_without_marker():
+    tok = MockTokenizer()
+    trace = "A possible setup still leaves the group counts unresolved.\n" * 48 + NEEDED
+    stream = tok.encode("<think>\n" + trace + " The answer is 13.")
+    spec = MODELS["qwen3_4b"]
+
+    watcher = verified.LiveVerifier(tok, spec, ITEM, lambda _: None)
+    stop = first_stop(watcher, stream)
+    assert stop == len(tok.encode("<think>\n" + trace + " ")) > 2048
+    assert watcher.selected == trace.strip()
+    assert verified.packet(watcher.selected, ITEM, watcher.reason, trace)[1] == verified.ACCEPTED
+
+
+def test_inline_arithmetic_boundary_and_already_generated_answer_are_distinct():
+    tok = MockTokenizer()
+    spec = MODELS["qwen3_4b"]
+    expression = "The answer is 9 + 4"
+    watcher = verified.LiveVerifier(tok, spec, ITEM, lambda _: None)
+    actual = "<think>\n" + expression + " ="
+    stop = first_stop(watcher, tok.encode(actual + " 13."))
+    assert stop == len(tok.encode(actual))
+    assert watcher.selected == expression
+    assert verified.packet(expression, ITEM, "ready", expression + " = 13")[0] == ""
+    assert verified.certificate(ITEM, expression) == verified.certificate(
+        {**ITEM, "answer": "999"}, expression,
+    )
+
+
+def test_live_numeric_boundary_does_not_split_decimal_operands():
+    tok = MockTokenizer()
+    spec = MODELS["qwen3_8b"]
+    item = {"dataset": "mmlupro", "kind": "choice", "answer": "C",
+            "question": "Find the unconditional mean.\n(A) 0.2\n(B) 0.4\n(C) 0.33\n(D) 0.3"}
+    setup = "<think>\nμ = 0.2 + 0.4 μ\nSolve the equation for the mean:\n"
+    expression = "μ = 0.2 / 0.6"
+    watcher = verified.LiveVerifier(tok, spec, item, lambda _: None)
+    stop = first_stop(watcher, tok.encode(setup + expression + " = 0.33."))
+    assert stop == len(tok.encode(setup + expression + " ="))
+    assert watcher.events[0]["proof"]["derived"] == "C"
+
+
+def test_numeric_choice_needs_the_requested_subpopulation_and_not_its_complement():
+    item = {"dataset": "mmlupro", "kind": "choice", "answer": "B",
+            "question": "Find the proportion of individuals who carry the allele without disease.\n"
+                        "(A) 1/400\n(B) 38/400"}
+    setup = "The frequency of the disease is q² = 1/400."
+    assert verified.certificate(item, setup) is None
+    assert verified.certificate(item, setup + "\nThus 2pq = 2*(19/20)*(1/20).")["derived"] == "B"
+    assert verified.gold_surface(item, r"This is \frac{19}{200}.")
+    assert not verified.gold_surface(item, "The remaining calculation is 2*(19/20)*(1/20).")
+
+
+def test_gold_number_detection_preserves_unevaluated_division():
+    assert verified.gold_surface(ITEM, "The requested sum equals 13.0.")
+    assert not verified.gold_surface(ITEM, "The requested sum is 39/3.")
+
+
+@pytest.mark.parametrize("dataset", ["mmlupro", "supergpqa"])
+def test_calculation_choices_require_unique_mapping_and_hide_the_chosen_option(dataset):
+    item = {"dataset": dataset, "kind": "choice", "answer": "B",
+            "question": "Find the area.\n(A) 600\n(B) 1,200\n(C) 1,400"}
+    prefix = "The requested area is 60 * 20."
+    proof = verified.certificate(item, prefix)
+    assert proof["derived"] == "B"
+    assert verified.certificate({**item, "answer": "A"}, prefix) == proof
+    assert verified.packet(prefix, item, "ready", prefix) == (prefix, verified.ACCEPTED)
+    assert verified.packet(prefix, item, "ready", prefix + " Thus it is 1200.")[0] == ""
+    assert verified.certificate({**item, "question": item["question"] + "\n(D) 1,200"}, prefix) is None
+
+
+def test_choice_combinations_are_checked_without_calculating_them_in_the_trace():
+    item = {
+        "dataset": "supergpqa", "kind": "choice", "answer": "B",
+        "question": "Find the number of valid sets.\n(A) 34\n(B) 35\n(C) 36",
+    }
+    trace = r"The total number of valid sets is 2\binom{7}{3}/2."
+    assert verified.certificate(item, trace)["derived"] == "B"
+    assert not verified.gold_surface(item, trace)
+
+
+def test_symbolic_choice_needs_every_numeric_binding():
+    item = {"dataset": "supergpqa", "kind": "choice", "answer": "C",
+            "question": r"Find $\lfloor \frac{S}{10^{n-2}}\rfloor$" + "\n(A) 19\n(B) 21\n(C) 20"}
+    assert verified.certificate(item, "Therefore, S = 2098.") is None
+    proof = verified.certificate(item, "Therefore, S = 2098 and n = 4.")
+    assert proof["inputs"] == {"S": "2098", "n": "4"}
+    assert proof["derived"] == "C"
+
+
+def test_intermediate_divisors_and_unrelated_geometry_are_not_finishable_targets():
+    base = {**ITEM, "question": "Find the sum of all admissible bases b.", "answer": "70"}
+    setup = "The possible D values are 28 and 56."
+    assert verified.certificate(base, setup) is None
+    assert verified.certificate(base, setup + "\nThe possible bases are 21 and 49.")["derived"] == "70"
+
+    geometry = {**ITEM, "question": "Given a triangle ABC, find the area of heptagon AFNBCEM.",
+                "answer": "588"}
+    earlier = "I need the area of the heptagon AFNBCEM. Thus AB is AD + DE + EB = 4 + 16 + 8"
+    assert verified.certificate(geometry, earlier) is None
+    assert verified.certificate(
+        geometry, "For area of the heptagon, point M is at (2p/7 - 4,",
+    ) is None
+    assert verified.certificate(
+        geometry, earlier + "\nThe area of heptagon AFNBCEM is 288*49/24.",
+    )["derived"] == "588"
+
+
+@pytest.mark.parametrize("dataset", list(verified.DATASETS))
+def test_first_five_handoffs_and_direct_controls_precede_solo_generation(dataset):
+    cfg = validate(config("qwen3_8b", dataset))
+    items = [{**ITEM, "dataset": dataset, "id": f"{dataset}/test/{i}"} for i in range(6)]
+    if dataset != "aime2025":
+        for item in items:
+            item.update(kind="choice", question="Find the area.\n(A) 12\n(B) 13", answer="B")
+    planned = plan_cases(cfg, items)
+    tags = [condition.get("stage_cut") for condition in planned]
+    assert tags[:10] == [verified.METHOD, "no_hint"] * 5
+    assert len(planned) == 18
+    assert sum(condition["kind"] == "online_solo" for condition in planned) == 6
+
+
+@pytest.mark.parametrize("provider", ["qwen3_4b", "qwen3_8b"])
+@pytest.mark.parametrize("ready", [False, True])
+def test_verified_queue_requires_a_real_packet_and_preserves_receiver_contract(
+        tmp_path, monkeypatch, provider, ready):
+    original_generate = MockBackend.generate
+    original_template = MockTokenizer.apply_chat_template
+
+    def native_qwen(self, *args, **kwargs):
+        rendered = original_template(self, *args, **kwargs)
+        return rendered.removesuffix("<think>\n") if kwargs.get("enable_thinking") else rendered
+
+    def generate(self, prompt, cap, *args, watch_thought=None, **kwargs):
+        result = original_generate(self, prompt, cap, *args, **kwargs)
+        if watch_thought is not None:
+            draft = NEEDED if ready else "One group count still has to be derived."
+            raw = self.spec.opening + "\n" + draft + " The answer is 13."
+            ids = self.tokenizer.encode(raw)
+            ids = ids[:first_stop(watch_thought, ids)]
+            raw = self.tokenizer.decode(ids)
+            result.update(ids=ids, raw_text=raw, text=raw, output_tokens=len(ids),
+                          finish_reason="observer_stop")
+        return result
+
+    monkeypatch.setattr(MockTokenizer, "apply_chat_template", native_qwen)
+    monkeypatch.setattr(MockBackend, "generate", generate)
+    cfg = config(provider)
+    atomic_json(tmp_path / "config.json", cfg)
+    (tmp_path / "aime2025.jsonl").write_text(json.dumps(ITEM) + "\n")
+    atomic_json(tmp_path / "aime2025.jsonl.meta.json", {"content_sha256": digest([ITEM])})
+    path = tmp_path / "run"
+    plan = prepare(tmp_path, tmp_path / "config.json", path, datasets=["aime2025"],
+                   counts={"aime2025": 1}, purpose="canary")
+    run(path, "mock", max_cases=2)
+    assert audit(path)["integrity_ok"]
+    handoff = Journal(path, plan, "mock").get(plan["cases"][0])
+    donor, receiver = handoff["stages"]
+    assert donor["budget"] == donor["context_limit"] - donor["input_tokens"]
+    assert receiver["prompt"].endswith(STOP_INSTRUCTION + "\n</think>\n\n")
+    assert handoff["cost"]["verification_input_tokens"] == 0
+    assert handoff["cost"]["input_tokens"] == (
+        sum(s["input_tokens"] for s in handoff["stages"]) + handoff["cost"]["verification_input_tokens"]
+    )
+    if ready:
+        assert handoff["transferred_text"] == NEEDED
+        assert handoff["handoff_verification"]["certificates"][0]["proof"]["derived"] == "13"
+        qualification = qualify(path, 2)
+        assert qualification["verified_records"] == [handoff["record_digest"]]
+        assert qualification["initial_results"][verified.METHOD]["delivered_hints"] == 1
+        review_verified(path, "Both disjoint counts are known; only addition remains.")
+        assert read_json(path / "semantic-review.json")["protocol"] == plan["fingerprint"]
+    else:
+        assert handoff["used_no_hint_fallback"]
+        with pytest.raises(IntegrityError, match="No verified hint reached"):
+            qualify(path, 2)

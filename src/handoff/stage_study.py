@@ -8,7 +8,9 @@ from pathlib import Path
 from statistics import mean
 
 from . import aime_core_handoff
-from .controlled import IntegrityError, Journal, audit, prepare, sha, stage_protocol, verify
+from .controlled import (
+    CONTEXT_STAGE_PROTOCOLS, IntegrityError, Journal, audit, prepare, sha, stage_protocol, verify,
+)
 from .core import atomic_json, digest, read_json
 from .data import HF_DATA, mmlu_choice
 from .stage_stop import donor_prompt
@@ -107,7 +109,7 @@ def report(directory, review=None):
             key = digest([pair[0], prefix])
             review_rows[key] = {"item_id": pair[0], "text": prefix}
     protocol = stage_protocol(config)
-    solo = "solo_full" if protocol is aime_core_handoff else "solo_capped"
+    solo = "solo_full" if protocol in CONTEXT_STAGE_PROTOCOLS else "solo_capped"
     arms = (solo, "no_hint", *sorted(protocol.STOPS))
     complete = {p for p, rows in by_pair.items() if set(rows) == set(arms)}
     index = {i["id"]: i for i in items}

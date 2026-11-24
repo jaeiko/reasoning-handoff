@@ -32,7 +32,7 @@ from .evidence import EVIDENCE_CLOSE, EVIDENCE_OPEN, donor_question, evidence_pa
 from .exposure import exposure_audit
 from .prefix_budget import PrefixIntegrityError
 from .runner import case_seed, code_hash, locked, runtime_info
-from . import aime_actionable, aime_core_handoff, stage_domains
+from . import aime_actionable, aime_core_handoff, verified_handoff, stage_domains
 
 
 COUNTS = {"mmlupro": 70, "aime2025": 30, "zebralogic": 678}
@@ -46,7 +46,9 @@ TRANSITION_MODES = ("tag_only", "stop_instruction")
 AIME_STAGE_PROTOCOLS = {
     aime_actionable.PROTOCOL: aime_actionable,
     aime_core_handoff.PROTOCOL: aime_core_handoff,
+    verified_handoff.PROTOCOL: verified_handoff,
 }
+CONTEXT_STAGE_PROTOCOLS = (aime_core_handoff, verified_handoff)
 STOP_INSTRUCTION = (
     "Considering the limited time by the user, I have to give the solution based on the thinking directly now."
 )
@@ -85,7 +87,9 @@ def stage_protocol(config):
 
 
 def validate(config):
-    content_stop = config.get("stage_protocol") == aime_core_handoff.PROTOCOL
+    protocol_name = config.get("stage_protocol")
+    content_stop = (isinstance(protocol_name, str)
+                    and stage_protocol(config) in CONTEXT_STAGE_PROTOCOLS)
     keys = {"schema_version", "models", "devices", "dtype", "boundary", "seeds", "sampling",
             "full_thinking_tokens", "answer_tokens", "receiver_budgets", "ratios",
             "short_ratio", "online_budgets", "online_short_source_budget",
@@ -93,7 +97,11 @@ def validate(config):
     if "stage_protocol" in config:
         if (not isinstance(config["stage_protocol"], str)
                 or config["stage_protocol"] not in AIME_STAGE_PROTOCOLS or not config.get("stage_pilot")
-                or config.get("online_datasets") != ["aime2025"]):
+                or not isinstance(config.get("online_datasets"), list)
+                or len(config["online_datasets"]) != 1
+                or config["online_datasets"][0] not in (
+                    tuple(verified_handoff.DATASETS) if protocol_name == verified_handoff.PROTOCOL else ("aime2025",)
+                )):
             raise ValueError("The actionable-hint protocol requires the AIME stage experiment")
         keys.add("stage_protocol")
     if "stage_provider" in config:
@@ -242,10 +250,11 @@ def plan_cases(config, items):
         protocol = stage_protocol(config)
         provider = config.get("stage_provider", "qwen3_4b")
         receiver = next(model for model in config["models"] if model != provider)
-        content_stop = protocol is aime_core_handoff
+        content_stop = protocol in CONTEXT_STAGE_PROTOCOLS
         if content_stop:
             cap = aime_core_handoff.CONTEXT
-            items = sorted(items, key=lambda item: int(item["id"].rsplit("/", 1)[-1]))
+            if config["online_datasets"] == ["aime2025"]:
+                items = sorted(items, key=lambda item: int(item["id"].rsplit("/", 1)[-1]))
         else:
             cap, = config["online_budgets"]
         jobs = []
@@ -253,6 +262,7 @@ def plan_cases(config, items):
             if [item["dataset"]] != config["online_datasets"]:
                 raise ValueError("Stage item and dataset configuration differ")
             protocol.donor_prompt(item)
+        qualification = []
         for seed in config["seeds"]:
             for index, item in enumerate(items):
                 solo = case(item, seed, "online_solo", receiver, cap)
@@ -261,13 +271,18 @@ def plan_cases(config, items):
                 for boundary in protocol.STOPS:
                     c = case(item, seed, "online", receiver, 0, provider, donor_budget=cap)
                     matched.append({**c, "stage_cut": boundary, "answer_transition": "stop_instruction"})
+                if (protocol is verified_handoff and seed == config["seeds"][0]
+                        and index < verified_handoff.FIRST_PAIRS):
+                    qualification.extend(reversed(matched[1:]))
+                    jobs.append(solo)
+                    continue
                 if content_stop and index == 0:
                     # Verify the actual handoff path and its direct control before the long solo run.
                     matched.reverse()
                 else:
                     random.Random(case_seed(seed, item["id"], "stage_order")).shuffle(matched)
                 jobs.extend(matched)
-        return jobs
+        return qualification + jobs
     if config.get("evidence_pilot"):
         if any(i["dataset"] != "mmlupro" or i["kind"] != "choice" for i in items):
             raise ValueError("중간 근거 파일럿은 MMLU-Pro 객관식 전용입니다")
@@ -498,6 +513,14 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
             "timing_regime": "two_models_resident_warm_single_pass_bounded_thinking_and_answer",
             "full_thinking_limit_policy": "reserve_answer_space_mark_incomplete_as_quality_failure",
             "success_margin": None, "no_automatic_research_success_claim": True}
+    if stage_protocol(config) is verified_handoff:
+        plan["live_verification"] = {
+            "model": None,
+            "boundary": "first_verified_sentence_or_expression_before_final_answer",
+            "cost": "symbolic_verification_wall_time_charged_no_model_tokens",
+            "qualification_pairs": verified_handoff.FIRST_PAIRS,
+            "max_consecutive_failed_handoffs": verified_handoff.MAX_CONSECUTIVE_NO_TRANSFER,
+        }
     if reference is not None:
         source_results = "verified_reference_controls_and_tag_only" if reuse_tag_only else "verified_reference_controls"
         plan.update(control_reference=reference, source_results=source_results)
@@ -626,7 +649,7 @@ def costs(row):
                and (not has_source or source.get("request_seconds") is not None) else None)
     wall = row.get("observed_wall_seconds")
     source_wall = source.get("observed_pipeline_seconds")
-    return {"input_tokens": sum(g["input_tokens"] for g in generations) + source.get("input_tokens", 0),
+    result = {"input_tokens": sum(g["input_tokens"] for g in generations) + source.get("input_tokens", 0),
             "output_tokens": sum(g["output_tokens"] for g in generations) + source.get("output_tokens", 0),
             "request_seconds": seconds, "metrics_complete": complete and source.get("metrics_complete", True),
             "observed_pipeline_seconds": wall + (source_wall or 0)
@@ -634,6 +657,12 @@ def costs(row):
             "offline_source_charged_in_full": has_source,
             "request_time_scope": "sum_backend_tokenization_prefill_decode_excludes_prompt_assembly_disk_grading_load",
             "wall_time_scope": "case_start_journal_to_before_final_save_includes_intermediate_journaling;offline_sums_source_and_receiver"}
+    if verification := row.get("handoff_verification"):
+        result["verification_input_tokens"] = 0
+        result["verification_wall_seconds_included"] = (
+            verification["wall_seconds"] if row["backend"] != "mock" else None
+        )
+    return result
 
 
 def context_limit(model):
@@ -648,7 +677,7 @@ def context_limit(model):
 
 
 def request(journal, model, prompt, budget, seed, config, stage, *, domain=None, stop_think=False,
-            thinking_budget=None, stop_text=None):
+            thinking_budget=None, stop_text=None, watch_thought=None):
     tokenizer = model.tokenizer
     n_input = len(tokenizer.encode(prompt, add_special_tokens=False))
     limit = context_limit(model)
@@ -666,6 +695,8 @@ def request(journal, model, prompt, budget, seed, config, stage, *, domain=None,
     options = {"thinking_budget": thinking_budget} if thinking_budget is not None else {}
     if stop_text is not None:
         options["stop_text"] = stop_text
+    if watch_thought is not None:
+        options["watch_thought"] = watch_thought
     output = model.generate(prompt, budget, seed, config["sampling"], stop_think=stop_think,
                             answer_domain=domain, thinking=thinking_budget is not None, fit_context=False,
                             prefill_chunk_size=config["prefill_chunk_size"], **options)
@@ -686,19 +717,19 @@ def donor_context_budget(tokenizer, spec, limit, input_tokens, answer_tokens):
     return limit - input_tokens - answer_tokens - close_reserve
 
 
-def donor_prompt_for_stop(tokenizer, spec, question, prefix, stop_text):
-    if stop_text == aime_core_handoff.MARKER:
+def donor_prompt_for_stop(tokenizer, spec, question, prefix, stop_text, *, verified=False):
+    if verified or stop_text == aime_core_handoff.MARKER:
         return make_prompt(tokenizer, spec, question, True)
     return think_prompt(tokenizer, spec, question, prefix)
 
 
-def donor_trace(tokenizer, spec, prompt, ids, stop_text):
+def donor_trace(tokenizer, spec, prompt, ids, stop_text, *, verified=False):
     close_ids = tokenizer.encode(spec.closing, add_special_tokens=False)
     end = find_sequence(ids, close_ids)
     natural = end >= 0
     if natural and end + len(close_ids) != len(ids):
         raise IntegrityError("풀이 종료 뒤의 출력이 추론 중단 요청에 섞였습니다")
-    if stop_text == aime_core_handoff.MARKER:
+    if verified or stop_text == aime_core_handoff.MARKER:
         trace = parse_trace(ids, tokenizer, spec, prompt, allow_partial=True, allow_empty=True)
         if trace["status"] not in ("partial", "complete", "empty"):
             raise Unavailable("provider_thought_" + trace["status"])
@@ -708,10 +739,11 @@ def donor_trace(tokenizer, spec, prompt, ids, stop_text):
 
 
 def thought(journal, model, item, seed, config, budget, prefix, stage, *, full=False,
-            question=None, stop_text=None):
+            question=None, stop_text=None, watch_thought=None):
     tokenizer, spec = model.tokenizer, model.spec
     question = question if question is not None else question_prompt(item, 3)
-    prompt = donor_prompt_for_stop(tokenizer, spec, question, prefix, stop_text)
+    verified = watch_thought is not None
+    prompt = donor_prompt_for_stop(tokenizer, spec, question, prefix, stop_text, verified=verified)
     n_input = len(tokenizer.encode(prompt, add_special_tokens=False))
     limit = context_limit(model)
     context_only = budget == aime_core_handoff.CONTEXT
@@ -722,8 +754,9 @@ def thought(journal, model, item, seed, config, budget, prefix, stage, *, full=F
     if effective < 1 or effective > available:
         raise ContextBudgetError("풀이 예산과 최종 답변 예약 공간을 함께 확보할 수 없습니다")
     output = request(journal, model, prompt, effective, case_seed(seed, item["id"], spec.key),
-                     config, stage, stop_think=True, stop_text=stop_text)
-    ids, text, natural = donor_trace(tokenizer, spec, prompt, output["ids"], stop_text)
+                     config, stage, stop_think=True, stop_text=stop_text, watch_thought=watch_thought)
+    ids, text, natural = donor_trace(tokenizer, spec, prompt, output["ids"], stop_text,
+                                    verified=verified)
     if text.strip():
         try:
             validate_text(text)
@@ -732,12 +765,13 @@ def thought(journal, model, item, seed, config, budget, prefix, stage, *, full=F
     if not text.strip():
         journal.active["quality_flags"].append(stage + ":empty_thought")
     evidence_stop = bool(output["finish_reason"] == "text_stop" and text_stop_seen(text, stop_text))
-    if not natural and not evidence_stop and output["finish_reason"] != "length":
+    verified_stop = output["finish_reason"] == "observer_stop"
+    if not natural and not evidence_stop and not verified_stop and output["finish_reason"] != "length":
         raise Unavailable("풀이 닫기 전에 EOS 등으로 생성이 중단되었습니다")
     if full and not natural:
         journal.active["quality_flags"].append(stage + ":full_thinking_limit")
     result = {"ids": ids, "text": text, "natural_close": natural,
-              "termination": "natural" if natural else "evidence" if evidence_stop
+              "termination": "verification" if verified_stop else "natural" if natural else "evidence" if evidence_stop
               else "context_limit" if context_only else "full_limit" if full else "planned_budget",
               "requested_budget": budget, "effective_budget": effective,
               "generated_tokens": len(output["ids"]), "context_limit": context_limit(model),
@@ -863,6 +897,19 @@ def apply_source(journal, item, config, condition, tokenizers):
     return cut["text"]
 
 
+def live_verifier(journal, provider, item):
+    def record(verifier):
+        journal.active["handoff_verification"] = {
+            "reason": verifier.reason, "checks": verifier.checks,
+            "wall_seconds": verifier.seconds, "certificates": verifier.events,
+        }
+        journal.checkpoint()
+
+    verifier = verified_handoff.LiveVerifier(provider.tokenizer, provider.spec, item, record)
+    record(verifier)
+    return verifier
+
+
 def execute(journal, condition, item, config, models):
     journal.start(condition)
     started = time.perf_counter()
@@ -872,12 +919,21 @@ def execute(journal, condition, item, config, models):
             protocol = stage_protocol(config)
             cut = condition["stage_cut"]
             model = models[condition["provider"]]
+            verifier = (live_verifier(journal, model, item)
+                        if protocol is verified_handoff else None)
             try:
                 source = thought(journal, model, item, condition["seed"], config,
                                  condition["donor_budget"], protocol.OPEN, "donor_thought",
-                                 question=protocol.donor_prompt(item), stop_text=protocol.STOPS[cut])
-                prefix, disposition = protocol.packet(source["text"], cut, item,
-                                                        source["termination"] == "evidence")
+                                 question=protocol.donor_prompt(item), stop_text=protocol.STOPS[cut],
+                                 watch_thought=verifier)
+                if verifier is None:
+                    prefix, disposition = protocol.packet(source["text"], cut, item,
+                                                            source["termination"] == "evidence")
+                else:
+                    verifier.record(verifier)
+                    prefix, disposition = protocol.packet(
+                        verifier.selected, item, verifier.reason, source["text"],
+                    )
             except Unavailable as error:
                 disposition = "unusable_donor: " + str(error)
             journal.active["stage_disposition"] = disposition
@@ -942,6 +998,28 @@ def execute(journal, condition, item, config, models):
         raise
 
 
+def audit_live_packet(row, stage, item, trace):
+    verifier = row.get("handoff_verification", {})
+    if (type(verifier.get("checks")) is not int or verifier["checks"] < 0
+            or not 0 <= verifier.get("wall_seconds", -1)
+            or len(verifier.get("certificates", ())) > 1):
+        raise IntegrityError("Invalid live verification accounting")
+    selected = ""
+    for event in verifier.get("certificates", ()):
+        at = event["trace_chars"]
+        if not 0 < at <= len(trace) or event["donor_tokens"] != stage["generation"]["output_tokens"]:
+            raise IntegrityError("Donor did not stop on the recorded certificate")
+        prefix = trace[:at].strip()
+        if event["prefix_digest"] != digest(prefix) or event["proof"] != verified_handoff.certificate(item, prefix):
+            raise IntegrityError("Could not reproduce the calculation from the original prefix")
+        selected = prefix
+    reason = verifier["reason"]
+    if bool(selected) != (reason == "ready") or (
+            reason != "no_verified_boundary" and stage["generation"]["finish_reason"] != "observer_stop"):
+        raise IntegrityError("The saved trace does not match its verified stop")
+    return verified_handoff.packet(selected, item, reason, trace)
+
+
 def audit(directory):
     plan, config, items = verify(directory)
     journal = Journal(directory, plan, "transformers")
@@ -1000,8 +1078,9 @@ def audit(directory):
                     protocol = stage_protocol(config)
                     cut = condition["stage_cut"]
                     marker = protocol.STOPS[cut]
+                    verified = protocol is verified_handoff
                     expected = donor_prompt_for_stop(tok, spec, protocol.donor_prompt(item),
-                                                     protocol.OPEN, marker)
+                                                     protocol.OPEN, marker, verified=verified)
                     stage_streams[item["id"], condition["seed"]][cut] = output["ids"]
                     if (stage.get("stop_text") != marker or stage["model"] != condition["provider"]
                             or stage["budget"] != expected_donor_budget):
@@ -1011,10 +1090,14 @@ def audit(directory):
                         errors.append([path.stem, "did_not_stop_on_first_complete_marker"])
                     if thought_row := row.get("donor_thought"):
                         try:
-                            ids, trace, natural = donor_trace(tok, spec, expected, output["ids"], marker)
-                            packet, reason = protocol.packet(
-                                trace, cut, item, output["finish_reason"] == "text_stop",
-                            )
+                            ids, trace, natural = donor_trace(tok, spec, expected, output["ids"], marker,
+                                                              verified=verified)
+                            if verified:
+                                packet, reason = audit_live_packet(row, stage, item, trace)
+                            else:
+                                packet, reason = protocol.packet(
+                                    trace, cut, item, output["finish_reason"] == "text_stop",
+                                )
                         except (Unavailable, ValueError):
                             errors.append([path.stem, "stage_packet_or_fallback"])
                         else:
@@ -1411,6 +1494,20 @@ def hardware_probes(directory, plan, config, models, backend, items=()):
                 raise
 
 
+def monitor_live_handoff(directory, row, monitor, *, enforce=True):
+    if row["condition"].get("stage_cut") != verified_handoff.METHOD:
+        return
+    received = bool(row.get("transferred_text"))
+    monitor["attempted"] += 1
+    monitor["delivered"] += received
+    monitor["consecutive_without_transfer"] = 0 if received else monitor["consecutive_without_transfer"] + 1
+    monitor.update(at=now(), condition=row["condition"], record=row["record_digest"],
+                   last_outcome=row.get("stage_disposition"))
+    atomic_json(directory / "handoff-verification-progress.json", monitor)
+    if enforce and monitor["consecutive_without_transfer"] >= verified_handoff.MAX_CONSECUTIVE_NO_TRANSFER:
+        raise IntegrityError("Repeated live handoffs without an actual verified trace. Inspect the saved cases.")
+
+
 def run(directory, backend="transformers", *, resume=False, max_cases=None):
     directory = Path(directory).resolve()
     plan, config, items = verify(directory)
@@ -1472,12 +1569,17 @@ def run(directory, backend="transformers", *, resume=False, max_cases=None):
             hardware_probes(directory, plan, config, models, backend, items)
             journal.event("hardware_probes_passed", code_revision=revision(), code_digest=code_hash())
             done = 0
+            monitor = {"attempted": 0, "delivered": 0, "consecutive_without_transfer": 0}
             for condition in plan["cases"]:
-                if journal.get(condition):
+                if existing := journal.get(condition):
+                    if stage_protocol(config) is verified_handoff:
+                        monitor_live_handoff(directory, existing, monitor, enforce=False)
                     continue
                 if shutil.disk_usage(directory).free < 512 * 1024**2:
                     raise OSError("결과 보존 공간이 512 MiB 미만이므로 다음 문항 전에 중단합니다")
-                execute(journal, condition, index[condition["item_id"]], config, models)
+                row = execute(journal, condition, index[condition["item_id"]], config, models)
+                if stage_protocol(config) is verified_handoff:
+                    monitor_live_handoff(directory, row, monitor, enforce=max_cases is None)
                 done += 1
                 if done % 50 == 0:
                     atomic_json(directory / "progress.json", {"at_utc": now(), "last_condition": condition,

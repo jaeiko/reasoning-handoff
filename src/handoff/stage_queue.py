@@ -7,15 +7,15 @@ import os
 import subprocess
 import sys
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
-from . import aime_actionable, aime_core_handoff, stage_domains
+from . import aime_actionable, aime_core_handoff, verified_handoff, stage_domains
 from .controlled import (
     AIME_STAGE_PROTOCOLS, IntegrityError, Journal, audit, now, prepare, read_json, revision, verify,
 )
 from .core import atomic_json, digest
-from .stage_study import ROOT, report, stage_method
+from .stage_study import ROOT, measure, report, stage_method
 
 
 JOBS = (("aime2025", 256), ("aime2025", 2048), ("musr", 256), ("supergpqa", 256))
@@ -47,6 +47,8 @@ def scheduled(protocol):
         return (("aime2025", 2048),)
     if protocol == aime_core_handoff.PROTOCOL:
         return (("aime2025", aime_core_handoff.CONTEXT),)
+    if protocol == verified_handoff.PROTOCOL:
+        return tuple((name, aime_core_handoff.CONTEXT) for name in verified_handoff.DATASETS)
     raise IntegrityError("Unknown queue protocol")
 
 
@@ -78,9 +80,9 @@ def configure(inputs, output, session, protocol=None, provider=None):
             inputs,
             cfg,
             output / tag,
-            purpose="domain_stage",
+            purpose="stage_study" if name == "mmlupro" else "domain_stage",
             datasets=[name],
-            counts={name: stage_domains.COUNTS[name]},
+            counts={name: 24 if name == "mmlupro" else stage_domains.COUNTS[name]},
             session=session,
         )
         jobs.append({"name": tag, "cases": len(plan["cases"]), "fingerprint": plan["fingerprint"]})
@@ -107,12 +109,20 @@ def qualify(path, expected):
         raise IntegrityError(f"Pilot protocol, count or generation check failed: {a}")
     rows = [read_json(f) for f in (path / "records").glob("*.json")]
     outcomes = Counter()
+    verified_records = []
+    by_method = defaultdict(list)
     for r in rows:
         c = r["condition"]
+        by_method[stage_method(c)].append(r)
         if c["provider"] is not None:
             outcomes[(c["stage_cut"], r["stage_disposition"])] += 1
-    # Preserve poor hints and zero yields as measured outcomes; correctness does not govern continuation.
-    return {
+            if (r.get("stage_disposition") == verified_handoff.ACCEPTED
+                    and r.get("transferred_text")):
+                verified_records.append(r["record_digest"])
+    inspected = cfg.get("stage_protocol") == verified_handoff.PROTOCOL
+    if inspected and not verified_records:
+        raise IntegrityError(f"No verified hint reached the receiver in the initial cases: {outcomes}")
+    result = {
         "protocol": plan["fingerprint"],
         "caps": cfg["online_budgets"],
         "saved": a["saved"],
@@ -120,6 +130,22 @@ def qualify(path, expected):
         "cue_checked": sum(expected_cues.values()),
         "donor_outcomes": {"/".join(k): v for k, v in outcomes.items()},
     }
+    if inspected:
+        result["verified_records"] = sorted(verified_records)
+        result["initial_results"] = {name: measure(records) for name, records in by_method.items()}
+    return result
+
+
+def review_verified(path, note):
+    plan, cfg, _ = verify(path)
+    if cfg.get("stage_protocol") != verified_handoff.PROTOCOL or not note.strip():
+        raise ValueError("A written review of the actual verified hint is required")
+    first = 2 * min(verified_handoff.FIRST_PAIRS, sum(plan["counts"].values()))
+    checked = qualify(path, first)
+    with (path / "semantic-review.json").open("x", encoding="utf-8") as out:
+        json.dump({"at": now(), "protocol": plan["fingerprint"],
+                   "reviewed_records": checked["verified_records"],
+                   "content_review": note.strip()}, out, indent=2, ensure_ascii=False)
 
 
 def summarize_run(path):
@@ -150,7 +176,7 @@ def summarize_run(path):
             out.write(json.dumps(item, ensure_ascii=False) + "\n")
 
 
-def run_queue(root):
+def run_queue(root, *, resume_verified=False):
     q = read_json(root / "queue.json")
     if q["revision"] != revision() or [j["name"] for j in q["jobs"]] != [
         f"{n}-{c}" for n, c in scheduled(q.get("stage_protocol"))
@@ -158,13 +184,22 @@ def run_queue(root):
         raise IntegrityError("Queue revision or job order differs")
     # The caller holds the same exclusive lock as the running MMLU-Pro job.
     # Children finish before the next is launched, including when one raises.
+    verified_queue = q.get("stage_protocol") == verified_handoff.PROTOCOL
     status = {
         "revision": q["revision"],
         "started": now(),
         "jobs": {j["name"]: "waiting" for j in q["jobs"]},
     }
     state = root / "queue-status.json"
-    if state.exists():
+    if resume_verified:
+        if not verified_queue:
+            raise IntegrityError("Only the reviewed live-verification queue can resume here")
+        status = read_json(state)
+        if set(status["jobs"].values()) != {"awaiting_semantic_review"}:
+            raise IntegrityError("The live qualification phase has not passed")
+        status.pop("finished", None)
+        status["main_started"] = now()
+    elif state.exists():
         raise FileExistsError("This queue has already started")
     atomic_json(state, status)
     for j in q["jobs"]:
@@ -177,6 +212,15 @@ def run_queue(root):
                 raise IntegrityError("Prepared job uses a different stopping protocol or provider")
             if plan["fingerprint"] != j["fingerprint"] or len(plan["cases"]) != j["cases"]:
                 raise IntegrityError("Prepared job fingerprint differs")
+            first = (2 * verified_handoff.FIRST_PAIRS if verified_queue
+                     else 2 if q.get("stage_protocol") == aime_core_handoff.PROTOCOL else 15)
+            if resume_verified:
+                reviewed = read_json(path / "semantic-review.json")
+                checked = qualify(path, first)
+                if (reviewed["protocol"] != plan["fingerprint"]
+                        or reviewed["reviewed_records"] != checked["verified_records"]
+                        or not reviewed["content_review"].strip()):
+                    raise IntegrityError("The review does not cover the actual transferred trace")
             status["jobs"][name] = "checking_gpu"
             atomic_json(state, status)
             while subprocess.check_output(
@@ -185,17 +229,21 @@ def run_queue(root):
             ).strip():
                 time.sleep(30)
             command = [sys.executable, "-m", "handoff.controlled", "run", str(path)]
-            first = 2 if config.get("stage_protocol") == aime_core_handoff.PROTOCOL else 15
-            with (path / "launch.log").open("x", encoding="utf-8") as log:
-                status["jobs"][name] = f"running_first_{first}"
-                atomic_json(state, status)
-                subprocess.run(
-                    command + ["--max-cases", str(first)],
-                    check=True,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                )
-                atomic_json(path / f"first-{first}-audit.json", qualify(path, first))
+            with (path / "launch.log").open("a" if resume_verified else "x", encoding="utf-8") as log:
+                if not resume_verified:
+                    status["jobs"][name] = f"running_first_{first}"
+                    atomic_json(state, status)
+                    subprocess.run(
+                        command + ["--max-cases", str(first)],
+                        check=True,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                    )
+                    atomic_json(path / f"first-{first}-audit.json", qualify(path, first))
+                    if verified_queue:
+                        status["jobs"][name] = "awaiting_semantic_review"
+                        atomic_json(state, status)
+                        continue
                 status["jobs"][name] = "running_remaining"
                 atomic_json(state, status)
                 subprocess.run(
@@ -236,15 +284,22 @@ def main():
     work.add_argument(
         "--lock", type=Path, required=True, help="Shared school GPU lock used by all experiments"
     )
+    work.add_argument("--resume-verified", action="store_true")
+    review = sub.add_parser("review")
+    review.add_argument("job", type=Path)
+    review.add_argument("--note", required=True)
     args = cli.parse_args()
     if args.cmd == "export":
         export(args.dataset, args.source, args.output)
     elif args.cmd == "prepare":
         print(json.dumps(configure(args.inputs, args.output, args.session, args.protocol,
                                    args.provider), indent=2))
+    elif args.cmd == "review":
+        review_verified(args.job, args.note)
     else:
         # Publish a durable receipt before blocking on the running MMLU-Pro job.
-        with (args.root / "queue-reservation.json").open("x", encoding="utf-8") as receipt:
+        reservation = "main-reservation.json" if args.resume_verified else "queue-reservation.json"
+        with (args.root / reservation).open("x", encoding="utf-8") as receipt:
             json.dump(
                 {
                     "reserved": now(),
@@ -257,7 +312,7 @@ def main():
             )
         with args.lock.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            run_queue(args.root)
+            run_queue(args.root, resume_verified=args.resume_verified)
 
 
 if __name__ == "__main__":

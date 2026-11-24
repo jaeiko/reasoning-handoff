@@ -1,0 +1,434 @@
+"""Verify a concrete pre-answer calculation at live reasoning boundaries."""
+
+import ast
+import math
+import operator
+import re
+import time
+from decimal import Decimal, DecimalException, localcontext
+
+from .core import digest, validate_text
+from .exposure import exposure_audit
+
+
+PROTOCOL = "verified_pre_answer_v1"
+METHOD = "verified_handoff"
+STOPS = {METHOD: None}
+OPEN = ""
+ACCEPTED = "accepted_verified_pre_answer"
+MAX_CONSECUTIVE_NO_TRANSFER = 3
+FIRST_PAIRS = 5
+DATASETS = {"aime2025": 30, "mmlupro": 24, "supergpqa": 24}
+OPTION = re.compile(r"(?m)^\(([A-Z])\)[ \t]+(.+)$")
+DECIMAL_SURFACE = re.compile(
+    r"(?<![\w.])[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
+    r"(?:[eE][+-]?\d{1,4})?(?!\w|\.\d)",
+)
+LITERAL_FRACTION = re.compile(
+    r"\\(?:d?frac|tfrac)\s*\{([+-]?\d+)\}\s*\{(\d+)\}"
+    r"|(?<![\w.])[+-]?\d+\s*/\s*\d+(?!\w|\.\d)",
+)
+CHOICE_CUE = re.compile(
+    r"\b(?:answer|correct\s+(?:option|choice))\s*(?:is|would be|must be|:|=)"
+    r"\s*(?:option\s+|choice\s+)?\(?(?-i:[A-Z])\)?(?=\s*[.!?;\n])", re.I,
+)
+NUMERIC_ANSWER = re.compile(
+    r"\b(?:final |numerical |requested )?answer\s*(?:is|equals|[:=])\s*"
+    r"(?:\$?[+-]?\d[\d,]*(?:\.\d+)?\$?|zero|one|two|three|four|five|six|seven|"
+    r"eight|nine|ten|eleven|twelve|[a-z]+teen|[a-z]+ty)\s*(?=[.!?;\n])",
+    re.I,
+)
+BOUNDARY = re.compile(r"\n|[.!?;,](?=\s|$)|(?<![<>=!])=(?!=)|\\[\])]|\$|\b(?:which equals|equals)\b")
+BOUNDARY_CHARS = "\n.!?;,=])$"
+REQUEST = re.compile(r"\b(?:find|calculate|determine|compute|what is|how many)\b", re.I)
+RESULT_LIST = re.compile(
+    r"\b(?P<role>bases|integers|roots|solutions|sizes|values|numbers)(?:\s+[a-z])?"
+    r"\s+(?:are|must be|can only be|:)\s*"
+    r"(?P<values>[0-9]+(?:\s*(?:,\s*(?:and\s+)?|and\s+)[0-9]+)+)\s*$", re.I,
+)
+TARGET_WORDS = {
+    "sum": r"\b(?:sum|total of)\b",
+    "number": r"\b(?:total\s+(?:number|count|solutions|ways|pairs|triples)|ordered (?:pairs|triples)|"
+              r"number of ways|number of ordered|total solutions|total count)\b",
+    "area": r"\b(?:area|shoelace|determinant)\b",
+    "probability": r"\b(?:probability|reduced|numerator|denominator)\b",
+    "remainder": r"\b(?:remainder|modulo|mod)\b",
+    "difference": r"\b(?:difference|subtract)\b",
+    "product": r"\b(?:product|multiply)\b",
+    "length": r"\b(?:length|distance)\b",
+    "distance": r"\b(?:distance|length)\b",
+    "cost": r"\b(?:cost|bill|price|payment|expense)\b",
+    "pay": r"\b(?:pay|bill|price|payment|cost)\b",
+    "price": r"\b(?:price|payment|cost)\b",
+    "mean": r"\b(?:mean|average)\b",
+    "average": r"\b(?:mean|average)\b",
+    "proportion": r"\b(?:proportion|frequency|2\s*pq)\b",
+    "magnification": r"\bmagnification\b",
+    "rate": r"\b(?:rate|power|watts?)\b",
+    "range": r"\b(?:range|current)\b",
+    "deviation": r"\b(?:standard deviation|sigma|σ)\b",
+    "reserves": r"\b(?:actual|total)\s+reserves\b",
+    "circumradius": r"\b(?:circumradius|radius)\b",
+    "speed": r"\b(?:speed|velocity)\b",
+    "temperature": r"\b(?:temperature|temp)\b",
+    "current": r"\bcurrent\b",
+    "voltage": r"\b(?:voltage|potential|emf)\b",
+    "resistance": r"\bresistance\b",
+    "duration": r"\b(?:duration|elapsed|time)\b",
+    "time": r"\b(?:duration|elapsed|time)\b",
+    "minimum": r"\b(?:minimum|minimal|smallest|least)\b",
+    "maximum": r"\b(?:maximum|maximal|largest|greatest)\b",
+    "smallest": r"\b(?:minimum|minimal|smallest|least)\b",
+    "largest": r"\b(?:maximum|maximal|largest|greatest)\b",
+}
+GENERIC_TARGET = r"\b(?:requested|desired|final (?:expression|value|calculation)|answer)\b"
+CONTINUOUS_TARGET = re.compile(
+    r"\b(?:approximate(?:ly)?|estimate|round(?:ed|ing)?|standard deviation|radius|mean|average|"
+    r"area|distance|probability|percentage|rate|cost|price|current|power|voltage|resistance|"
+    r"velocity|speed|duration)\b", re.I,
+)
+ARITHMETIC_LEAD = re.compile(
+    r"(?:let me|let's|now)\s+(?:do the math|calculate|compute)(?:\s+it)?\W*", re.I,
+)
+INCOMPLETE_NUMERIC_PUNCTUATION = re.compile(r"\d[.,]$")
+FUNCTION = r"(?:sqrt|comb|fact|lcm|gcd|floor|ceil)"
+NUMERIC_TAIL = re.compile(
+    rf"(?<!\w)((?:{FUNCTION}|[0-9(+\-])(?:{FUNCTION}|[0-9+*/%().,\-\s]|[eE](?=[+-]?\d))*)$"
+)
+OPERATORS = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.Div: operator.truediv, ast.Mod: operator.mod,
+}
+SUPERSCRIPTS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789")
+
+
+def donor_prompt(item):
+    if item["dataset"] not in DATASETS or item["kind"] not in ("integer", "choice"):
+        raise ValueError("The live verifier is for the fixed calculation cohorts")
+    question = item["question"]
+    validate_text(question)
+    option_rule = (
+        " Leave the last calculation before mapping the result to the listed options, "
+        "and do not state a selected label or the answer choice text."
+        if item["kind"] == "choice" else ""
+    )
+    return question + (
+        "\n\nDevelop a mathematical derivation that another solver can finish. "
+        "Write the reasoning in short steps and make the derived intermediate values and "
+        "all relevant cases explicit. State the final expression or list the inputs to the "
+        "remaining operation. Leave the requested final arithmetic unevaluated."
+        + option_rule
+    )
+
+
+def normalize_math(text):
+    text = re.sub(r"[⁰¹²³⁴⁵⁶⁷⁸⁹]+", lambda m: "**" + m.group().translate(SUPERSCRIPTS), text)
+    text = re.sub(r"\\(?:left|right|qquad|quad|,|;|!)", "", text)
+    for cmd, value in ((r"\times", "*"), (r"\cdot", "*"), (r"\div", "/"),
+                       (r"\bmod", "%"), (r"\mod", "%"), (r"\(", ""), (r"\)", ""),
+                       (r"\[", ""), (r"\]", ""), ("$", ""), ("×", "*"), ("÷", "/"),
+                       ("−", "-"), ("–", "-"), ("[", "("), ("]", ")")):
+        text = text.replace(cmd, value)
+    text = re.sub(r"\^\{([^{}]+)\}", r"**(\1)", text)
+    text = re.sub(r"\\sqrt\s*\{([^{}]+)\}", r"sqrt(\1)", text)
+    text = re.sub(r"\\(?:d?frac|tfrac)\s*\{([^{}]+)\}\s*\{([^{}]+)\}", r"((\1)/(\2))", text)
+    text = re.sub(r"√\s*(\d+)", r"sqrt(\1)", text)
+    text = re.sub(r"\\(?:d?binom|tbinom)\s*\{(\d+)\}\s*\{(\d+)\}", r"comb(\1, \2)", text)
+    text = re.sub(r"\b(?:C|comb|choose)\s*\(\s*(\d+),\s*(\d+)\s*\)", r"comb(\1, \2)", text)
+    text = re.sub(r"(?<!\w)(\d+)!(?!\w)", r"fact(\1)", text)
+    for command, name in (("lfloor", "floor("), ("rfloor", ")"),
+                          ("lceil", "ceil("), ("rceil", ")")):
+        text = text.replace("\\" + command, name)
+    text = re.sub(rf"(?<=\d)(?={FUNCTION}\()", "*", text)
+    text = text.replace("{", "(").replace("}", ")")
+    text = re.sub(r"(?<=\d)\s+(?:volts?|amperes?|amps?)\b", "", text, flags=re.I)
+    text = re.sub(r"\btimes\b", "*", text, flags=re.I)
+    text = re.sub(r"\bdivided by\b", "/", text, flags=re.I)
+    return re.sub(r"(?<=\d),(?=\d{3}\b)", "", text.replace("^", "**"))
+
+
+def number(node, bindings):
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return Decimal(str(node.value))
+    if isinstance(node, ast.Name) and node.id in bindings:
+        return bindings[node.id]
+    if isinstance(node, ast.UnaryOp) and type(node.op) in (ast.UAdd, ast.USub):
+        value = number(node.operand, bindings)
+        return -value if isinstance(node.op, ast.USub) else value
+    if isinstance(node, ast.BinOp):
+        left, right = number(node.left, bindings), number(node.right, bindings)
+        if type(node.op) in OPERATORS:
+            return OPERATORS[type(node.op)](left, right)
+        if isinstance(node.op, ast.Pow):
+            if right == Decimal("0.5"):
+                return left.sqrt()
+            if -1000 <= right <= 1000 and right == right.to_integral_value():
+                return left ** int(right)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+        name = node.func.id
+        values = [number(a, bindings) for a in node.args]
+        if name == "sqrt" and len(values) == 1:
+            return values[0].sqrt()
+        if name in ("floor", "ceil") and len(values) == 1:
+            return Decimal((math.floor if name == "floor" else math.ceil)(values[0]))
+        if all(0 <= v <= 1000 and v == v.to_integral_value() for v in values):
+            arguments = [int(v) for v in values]
+            if name == "fact" and len(arguments) == 1:
+                return Decimal(math.factorial(*arguments))
+            functions = {"comb": math.comb, "lcm": math.lcm, "gcd": math.gcd}
+            if name in functions and len(arguments) == 2:
+                return Decimal(functions[name](*arguments))
+    raise ValueError("Unsupported arithmetic")
+
+
+def calculate(expression, bindings=None, *, operation=True):
+    try:
+        with localcontext() as ctx:
+            ctx.prec = 60
+            tree = ast.parse(expression.strip(), mode="eval").body
+            if operation and not isinstance(tree, (ast.BinOp, ast.Call)):
+                return None
+            out = number(tree, bindings or {})
+            return out if out.is_finite() else None
+    except (DecimalException, ValueError, SyntaxError, RecursionError):
+        return None
+
+
+def options(item):
+    return dict(OPTION.findall(item["question"]))
+
+
+def option_value(text):
+    expr = normalize_math(text).strip()
+    expr = re.sub(r"\s+(?:miles?|years?|dollars?|hours?|[a-z]+(?:/[a-z]+)?)[.]?$", "", expr, flags=re.I)
+    if expr.endswith(("%", "°")):
+        expr = expr[:-1].strip()
+    return calculate(expr, operation=False)
+
+
+def option_matches(value, values, *, permit_integer_rounding=False):
+    distances = {}
+    for label, target in values.items():
+        if target is None:
+            continue
+        distance = abs(value - target)
+        precision = target.as_tuple().exponent
+        tolerance = Decimal("1e-40")
+        if precision < 0 or permit_integer_rounding:
+            tolerance = Decimal(5).scaleb(precision - 1)
+        if distance <= tolerance:
+            distances[label] = distance
+    closest = min(distances.values(), default=None)
+    return [label for label, distance in distances.items() if distance == closest]
+
+
+def eligible(expression, item, bindings=None):
+    value = calculate(expression, bindings)
+    if value is None:
+        return None
+    if item["kind"] == "integer":
+        integer = value.to_integral_value()
+        return str(int(integer)) if 0 <= integer <= 999 and abs(value - integer) < Decimal("1e-40") else None
+    target = REQUEST.split(OPTION.split(item["question"], maxsplit=1)[0])[-1]
+    matches = option_matches(value, {label: option_value(text) for label, text in options(item).items()},
+                             permit_integer_rounding=bool(CONTINUOUS_TARGET.search(target)))
+    return matches[0] if len(matches) == 1 else None
+
+
+def certificate(item, text):
+    question = OPTION.split(item["question"], maxsplit=1)[0]
+    target_text = REQUEST.split(question)[-1]
+    request = target_text.lower()
+    tail = text.rstrip(" \t\n.!?;,")
+    if "sum" in request and (match := RESULT_LIST.search(tail)):
+        expression = "+".join(re.findall(r"\d+", match["values"]))
+        if (re.search(r"\b" + match["role"].lower() + r"\b", request)
+                and (derived := eligible(expression, item))):
+            return {"kind": "exhaustive_list_to_sum", "expression": expression,
+                    "source": match.group(), "derived": derived}
+    # The final request sometimes already gives the operation, for example N-2025.
+    target = re.fullmatch(r"\s*\$([^$]+)\$\s*[.!?]?\s*", target_text)
+    difference = re.search(r"\bdifference between\s*\$([A-Za-z]\w*)\$\s+and\s+\$(\d+)\.?\$",
+                           target_text, re.I)
+    target_math = (normalize_math(target.group(1)) if target else
+                   f"{difference.group(1)}-{difference.group(2)}" if difference else "")
+    if target_math:
+        bindings = {}
+        statements = {}
+        original = normalize_math(tail)
+        new_assignment = False
+        for variable in sorted(set(re.findall(r"\b[a-zA-Z_]\w*\b", target_math))):
+            pattern = (r"\b" + re.escape(variable) + r"\s*(?:=|is)\s*"
+                       r"(-?\d+(?:\.\d+)?)\s*(?=[,.;\n]|(?:\s+and\b)|$)")
+            if known := list(re.finditer(pattern, original)):
+                latest = known[-1]
+                bindings[variable] = Decimal(latest.group(1))
+                statements[variable] = latest.group()
+                new_assignment |= latest.end() == len(original)
+        if new_assignment and (derived := eligible(target_math, item, bindings)):
+            return {"kind": "stated_target_with_numeric_input", "expression": target_math,
+                    "source": "\n".join(statements.values()),
+                    "inputs": {k: str(v) for k, v in bindings.items()}, "derived": derived}
+    # Bind the calculation to its own assertion, or to an adjacent display-math caption.
+    lines = [line.strip() for line in tail.splitlines() if line.strip()]
+    if not lines:
+        return None
+    statements = re.split(r"(?<=[.!?])\s+", lines[-1])
+    statement = statements[-1]
+    excerpt = normalize_math(statement).rstrip(" \t\n.!?;,")
+    if match := NUMERIC_TAIL.search(excerpt):
+        expression = match.group(1).strip()
+        context = excerpt[:match.start()].rstrip()
+        if "=" in statement and expression != excerpt.rsplit("=", 1)[-1].strip():
+            # A numeric suffix of an unresolved equation is not an admissible expression.
+            return None
+        if context.endswith(("+", "-", "*", "/", "(", "[")):
+            return None
+        if not context or ARITHMETIC_LEAD.fullmatch(context):
+            if len(statements) > 1:
+                context = normalize_math(statements[-2])
+            elif len(lines) > 1:
+                context = normalize_math(lines[-2])
+        words = [pattern for key, pattern in TARGET_WORDS.items() if re.search(r"\b"+key+r"\b", request)]
+        if re.search(r"\bhow many\b", question, re.I):
+            words.append(TARGET_WORDS["number"])
+        if "mean" in request:
+            words.append(r"(?:μ|\\mu|\bmu\b)\s*=")
+        modulo = re.search(r"remainder when\s*\$?([A-Za-z]\w*)\$?\s+is divided by\s+\$?(\d+)",
+                           target_text, re.I)
+        if modulo and re.search(r"\b" + re.escape(modulo.group(1)) + r"\s+(?:is|=)?\s*$", context):
+            divisor = modulo.group(2)
+            if derived := eligible(f"({expression})%{divisor}", item):
+                return {"kind": "remainder_from_derived_total", "expression": f"({expression})%{divisor}",
+                        "source": "\n".join(tail.splitlines()[-3:]), "derived": derived}
+        target_equation = target_math and re.sub(r"\s+", "", target_math) in re.sub(r"\s+", "", context)
+        shape = re.search(r"\barea\s+of\s+(?:the\s+)?(triangle|quadrilateral|polygon|heptagon|pentagon|circle)"
+                          r"(?:\s+\$?([A-Z]{2,})\b)?", target_text)
+        aligned = (bool(re.search(r"\barea\b", context, re.I)) and (
+            bool(re.search(r"\b" + shape.group(1) + r"\b", context, re.I))
+            or bool(shape.group(2) and shape.group(2) in context)
+        )) if shape else bool(
+                       re.search("|".join((GENERIC_TARGET, *words)), context, re.I) or target_equation
+                   )
+        if difference and not target_equation:
+            aligned = aligned and re.search(r"(?<!\d)" + difference.group(2) + r"(?!\d)", expression)
+        if "proportion" in request and re.search(r"\b(?:carry|carrier)\b", request):
+            aligned = aligned and re.search(r"\b(?:heterozygous|carriers?|2\s*pq)\b", context, re.I)
+        if "number of lines" in request:
+            aligned = aligned and re.search(r"\blines\b", context, re.I)
+        if aligned and (derived := eligible(expression, item)):
+            return {"kind": "unevaluated_target_expression", "expression": expression,
+                    "source": "\n".join(tail.splitlines()[-3:]), "derived": derived}
+    return None
+
+
+def answer_cue(item, text):
+    if re.search(r"\\boxed\s*\{|<answer>", text) or NUMERIC_ANSWER.search(text):
+        return True
+    if item["kind"] == "choice":
+        return CHOICE_CUE.search(text) is not None or any(
+            event["strength"] == "selection_candidate"
+            and event["pattern"] != "answer_selection"
+            and event["value"] in options(item)
+            for event in exposure_audit(text, "", "choice")["evidence"]
+        )
+    return False
+
+
+def gold_surface(item, text):
+    fractional_answer = False
+    if item["kind"] == "integer":
+        value = Decimal(item["answer"])
+    else:
+        option = options(item)[item["answer"]].strip()
+        if re.search(r"(?<!\w)" + re.escape(option) + r"(?!\w)", text, re.I):
+            return True
+        value = option_value(option)
+        if value is None:
+            return False
+        fractional_answer = LITERAL_FRACTION.search(option) is not None
+    return (
+        any(Decimal(number.replace(",", "")) == value for number in DECIMAL_SURFACE.findall(text))
+        or (fractional_answer and any(calculate(normalize_math(m.group())) == value
+                                      for m in LITERAL_FRACTION.finditer(text)))
+    )
+
+
+def packet(prefix, item, reason, generated):
+    if reason != "ready":
+        return "", reason
+    if answer_cue(item, generated):
+        return "", "answer_cue_before_verified_boundary"
+    try:
+        validate_text(prefix)
+    except ValueError:
+        return "", "invalid_verified_prefix"
+    if gold_surface(item, generated):
+        return "", "gold_number_in_verified_prefix"
+    return prefix, ACCEPTED
+
+
+class LiveVerifier:
+    def __init__(self, tokenizer, spec, item, record):
+        self.tokenizer = tokenizer
+        self.spec = spec
+        self.item = item
+        self.record = record
+        self.selected = ""
+        self.last_seen = 0
+        self.last_prefix = ""
+        self.pending_numeric_boundary = False
+        self.events = []
+        self.checks = 0
+        self.seconds = 0.0
+        self.reason = "no_verified_boundary"
+
+    def __call__(self, ids):
+        last = self.tokenizer.decode(ids[-1:].tolist() if hasattr(ids, "tolist") else ids[-1:],
+                                     skip_special_tokens=False)
+        if not (self.pending_numeric_boundary or any(char in last for char in BOUNDARY_CHARS) or "equal" in last.lower()
+                or last == self.spec.closing):
+            if not (any(char.isdigit() for char in last) or re.search(r"\b[A-Z]\b", last)):
+                return False
+            tail = ids[-32:]
+            recent = self.tokenizer.decode(tail.tolist() if hasattr(tail, "tolist") else tail,
+                                           skip_special_tokens=False)
+            if not answer_cue(self.item, recent):
+                return False
+        raw = self.tokenizer.decode(ids.tolist() if hasattr(ids, "tolist") else ids,
+                                    skip_special_tokens=False)
+        head, opened, text = raw.partition(self.spec.opening)
+        if not opened or head.strip():
+            return False
+        text, closed, _ = text.partition(self.spec.closing)
+        if "\ufffd" in text:
+            return False
+        self.pending_numeric_boundary = not closed and bool(INCOMPLETE_NUMERIC_PUNCTUATION.search(text))
+        if answer_cue(self.item, text):
+            self.reason = "answer_cue_before_verified_boundary"
+            return True
+        ends = [m.start() if "=" == m.group() or "equal" in m.group() else m.end()
+                for m in BOUNDARY.finditer(text, max(0, self.last_seen - 18))]
+        if closed:
+            ends.append(len(text))
+        for end in dict.fromkeys(ends):
+            if end < self.last_seen or (self.pending_numeric_boundary and end == len(text)):
+                continue
+            prefix = text[:end].strip()
+            if not prefix or prefix == self.last_prefix:
+                continue
+            self.last_prefix = prefix
+            started = time.perf_counter()
+            proof = certificate(self.item, prefix)
+            self.seconds += time.perf_counter() - started
+            self.checks += 1
+            if proof is not None:
+                self.selected, self.reason = prefix, "ready"
+                self.events.append({"trace_chars": end, "prefix_digest": digest(prefix),
+                                    "donor_tokens": len(ids), "proof": proof})
+                self.record(self)
+                return True
+            if self.checks % 32 == 0:
+                self.record(self)
+        self.last_seen = len(text)
+        return False

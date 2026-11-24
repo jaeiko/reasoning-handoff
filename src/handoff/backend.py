@@ -75,7 +75,7 @@ class MockBackend:
 
     def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False,
                  answer_domain=None, thinking=False, fit_context=False, prefill_chunk_size=None,
-                 thinking_budget=None, stop_text=None):
+                 thinking_budget=None, stop_text=None, watch_thought=None):
         open_qwen = prompt.rfind("<think>") > prompt.rfind("</think>")
         thinking = open_qwen or "<|think|>" in prompt
         if thinking:
@@ -112,6 +112,13 @@ class MockBackend:
         elif stop_text and stop_text in text:
             text = text.partition(stop_text)[0] + stop_text
         ids = self.tokenizer.encode(text)[:max_new_tokens]
+        observer_stopped = False
+        if watch_thought is not None:
+            for end in range(1, len(ids) + 1):
+                if watch_thought(ids[:end]):
+                    ids = ids[:end]
+                    observer_stopped = True
+                    break
         raw = self.tokenizer.decode(ids)
         result = {
             "ids": ids,
@@ -127,6 +134,8 @@ class MockBackend:
         }
         if text_stop_seen(raw, stop_text):
             result["finish_reason"] = "text_stop"
+        if observer_stopped:
+            result["finish_reason"] = "observer_stop"
         if answer_domain is not None:
             result["answer_constraint"] = constraint_metadata(answer_domain, thinking)
             if len(ids) < max_new_tokens:
@@ -198,7 +207,7 @@ class TransformersBackend:
 
     def generate(self, prompt, max_new_tokens, seed, sampling, stop_think=False,
                  answer_domain=None, thinking=False, fit_context=False, prefill_chunk_size=None,
-                 thinking_budget=None, stop_text=None):
+                 thinking_budget=None, stop_text=None, watch_thought=None):
         from transformers import (
             LogitsProcessor,
             LogitsProcessorList,
@@ -214,6 +223,8 @@ class TransformersBackend:
         )
         if stop_text is not None and (not stop_think or stop_text not in allowed_stops):
             raise ValueError("중간 근거 표시는 송신 풀이 중단 요청에서만 허용됩니다")
+        if watch_thought is not None and (not stop_think or stop_text is not None):
+            raise ValueError("The verifier needs its own live donor stopping request")
         started = time.perf_counter()
         inputs = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(
             self.device
@@ -270,12 +281,16 @@ class TransformersBackend:
                 masked[:, closing_ids[position]] = 0.0
                 return masked
 
-        text_stopped = False
+        text_stopped = observer_stopped = False
 
         class StopThink(StoppingCriteria):
             def __call__(self, input_ids, scores, **kwargs):
-                nonlocal text_stopped
+                nonlocal text_stopped, observer_stopped
                 size = input_ids.shape[-1]
+                if watch_thought is not None:
+                    observer_stopped = watch_thought(input_ids[0, input_len:])
+                    if observer_stopped:
+                        return True
                 if stop_text:
                     text_stopped = generated_text_reached(self_tokenizer, input_ids[0, input_len:], stop_text)
                     if text_stopped:
@@ -358,7 +373,8 @@ class TransformersBackend:
             "input_tokens": input_len,
             "output_tokens": len(ids),
             "finish_reason": "answer_closed" if answer_closed else "think_closed"
-            if closed else "text_stop" if text_stopped
+            if closed and not observer_stopped else "observer_stop" if observer_stopped
+            else "text_stop" if text_stopped
             else ("length" if len(ids) == max_new_tokens else "eos"),
             "generation_seconds": seconds,
             "tokenization_seconds": tokenization_seconds,
