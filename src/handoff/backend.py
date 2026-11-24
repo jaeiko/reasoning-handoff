@@ -3,7 +3,7 @@ from __future__ import annotations
 import gc
 import time
 
-from . import aime_actionable
+from . import aime_actionable, aime_core_handoff
 from .core import MAX_MODEL_PARAMETERS, make_prompt
 from .contracts import FiniteAnswerGrammar, constraint_metadata, domain_values
 from .evidence import EVIDENCE_CLOSE, EVIDENCE_OPEN
@@ -13,14 +13,23 @@ class ContextBudgetError(ValueError):
     """A request cannot fit within the loaded model's configured context."""
 
 
+def text_stop_seen(text, stop_text):
+    if stop_text == aime_core_handoff.MARKER:
+        return aime_core_handoff.stop_offset(text) is not None
+    return aime_actionable.stop_seen(text, stop_text)
+
+
 def generated_text_reached(tokenizer, ids, stop_text):
     if not stop_text:
         return False
     marker = aime_actionable.NEXT if stop_text == aime_actionable.READY else stop_text
     # Decode the full generated text only when a candidate delimiter is nearby.
-    tail = ids[-len(marker):]
+    width = 64 if stop_text == aime_core_handoff.MARKER else len(marker)
+    tail = ids[-width:]
     tail_text = tokenizer.decode(tail.tolist() if hasattr(tail, "tolist") else tail,
                                  skip_special_tokens=False)
+    if stop_text == aime_core_handoff.MARKER:
+        return text_stop_seen(tail_text, stop_text)
     if marker not in tail_text:
         return False
     if stop_text != aime_actionable.READY:
@@ -94,7 +103,9 @@ class MockBackend:
             bounded = {"limit": thinking_budget, "forced_close": forced,
                        "trace_tokens": len(trace_ids),
                        "termination": "budget" if forced else "natural"}
-        if stop_text == aime_actionable.READY:
+        if stop_text == aime_core_handoff.MARKER:
+            text = text[:aime_core_handoff.stop_offset(text)]
+        elif stop_text == aime_actionable.READY:
             prefix, sep, _ = text.partition(aime_actionable.NEXT)
             if sep and aime_actionable.stop_seen(prefix + sep, stop_text):
                 text = prefix + sep
@@ -114,7 +125,7 @@ class MockBackend:
             "first_forward_seconds": None,
             "peak_allocated_bytes": None,
         }
-        if aime_actionable.stop_seen(raw, stop_text):
+        if text_stop_seen(raw, stop_text):
             result["finish_reason"] = "text_stop"
         if answer_domain is not None:
             result["answer_constraint"] = constraint_metadata(answer_domain, thinking)
@@ -197,7 +208,10 @@ class TransformersBackend:
         )
 
         torch = self.torch
-        allowed_stops = (EVIDENCE_CLOSE, "</plan>", aime_actionable.FIRST, aime_actionable.READY)
+        allowed_stops = (
+            EVIDENCE_CLOSE, "</plan>", aime_actionable.FIRST, aime_actionable.READY,
+            aime_core_handoff.MARKER,
+        )
         if stop_text is not None and (not stop_think or stop_text not in allowed_stops):
             raise ValueError("중간 근거 표시는 송신 풀이 중단 요청에서만 허용됩니다")
         started = time.perf_counter()

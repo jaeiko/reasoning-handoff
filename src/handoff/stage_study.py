@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import mean
 
+from . import aime_core_handoff
 from .controlled import IntegrityError, Journal, audit, prepare, sha, stage_protocol, verify
 from .core import atomic_json, digest, read_json
 from .data import HF_DATA, mmlu_choice
@@ -78,7 +79,14 @@ def measure(rows):
     times = [r["cost"]["observed_pipeline_seconds"] for r in rows]
     result["mean_wall_seconds"] = mean(times) if all(x is not None for x in times) else None
     result["donor_outcome"] = dict(Counter(r["stage_disposition"] for r in rows if "stage_disposition" in r))
+    result["delivered_hints"] = sum(bool(r.get("transferred_text")) for r in rows)
     return result
+
+
+def stage_method(condition):
+    if "stage_cut" in condition:
+        return condition["stage_cut"]
+    return "solo_full" if condition["receiver_budget"] == aime_core_handoff.CONTEXT else "solo_capped"
 
 
 def report(directory, review=None):
@@ -93,12 +101,14 @@ def report(directory, review=None):
         if row is None:
             continue
         pair = c["item_id"], c["seed"]
-        name = c.get("stage_cut", "solo_capped")
+        name = stage_method(c)
         by_pair[pair][name] = row
         if prefix := row.get("transferred_text"):
             key = digest([pair[0], prefix])
             review_rows[key] = {"item_id": pair[0], "text": prefix}
-    arms = ("solo_capped", "no_hint", *sorted(stage_protocol(config).STOPS))
+    protocol = stage_protocol(config)
+    solo = "solo_full" if protocol is aime_core_handoff else "solo_capped"
+    arms = (solo, "no_hint", *sorted(protocol.STOPS))
     complete = {p for p, rows in by_pair.items() if set(rows) == set(arms)}
     index = {i["id"]: i for i in items}
     decisions = {}
@@ -118,7 +128,7 @@ def report(directory, review=None):
             if totals is not None:
                 swaps = Counter()
                 for p in pairs:
-                    single = by_pair[p]["solo_capped"]["evaluation"].get("correct") is True
+                    single = by_pair[p][solo]["evaluation"].get("correct") is True
                     other = by_pair[p][name]["evaluation"].get("correct") is True
                     swaps["newly_correct"] += other and not single
                     swaps["lost_correct"] += single and not other

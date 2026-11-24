@@ -22,7 +22,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .backend import ContextBudgetError, create_backend
+from .backend import ContextBudgetError, create_backend, text_stop_seen
 from .aime25_inputs import CORRECTED_ITEMS_DIGEST, validate_source_metadata
 from .contracts import FiniteAnswerGrammar, answer_domain, answer_value_valid
 from .core import (MODELS, atomic_json, cut_trace, digest, evaluate_output,
@@ -32,7 +32,7 @@ from .evidence import EVIDENCE_CLOSE, EVIDENCE_OPEN, donor_question, evidence_pa
 from .exposure import exposure_audit
 from .prefix_budget import PrefixIntegrityError
 from .runner import case_seed, code_hash, locked, runtime_info
-from . import aime_actionable, stage_domains
+from . import aime_actionable, aime_core_handoff, stage_domains
 
 
 COUNTS = {"mmlupro": 70, "aime2025": 30, "zebralogic": 678}
@@ -43,6 +43,10 @@ INPUT_DIGESTS = {
 }
 SAMPLING_KEYS = {"temperature", "top_p", "top_k", "presence_penalty"}
 TRANSITION_MODES = ("tag_only", "stop_instruction")
+AIME_STAGE_PROTOCOLS = {
+    aime_actionable.PROTOCOL: aime_actionable,
+    aime_core_handoff.PROTOCOL: aime_core_handoff,
+}
 STOP_INSTRUCTION = (
     "Considering the limited time by the user, I have to give the solution based on the thinking directly now."
 )
@@ -77,21 +81,23 @@ def sha(path):
 
 
 def stage_protocol(config):
-    return aime_actionable if config.get("stage_protocol") == aime_actionable.PROTOCOL else stage_domains
+    return AIME_STAGE_PROTOCOLS.get(config.get("stage_protocol"), stage_domains)
 
 
 def validate(config):
+    content_stop = config.get("stage_protocol") == aime_core_handoff.PROTOCOL
     keys = {"schema_version", "models", "devices", "dtype", "boundary", "seeds", "sampling",
             "full_thinking_tokens", "answer_tokens", "receiver_budgets", "ratios",
             "short_ratio", "online_budgets", "online_short_source_budget",
             "prefill_chunk_size", "online_datasets"}
     if "stage_protocol" in config:
-        if (config["stage_protocol"] != aime_actionable.PROTOCOL or not config.get("stage_pilot")
+        if (not isinstance(config["stage_protocol"], str)
+                or config["stage_protocol"] not in AIME_STAGE_PROTOCOLS or not config.get("stage_pilot")
                 or config.get("online_datasets") != ["aime2025"]):
             raise ValueError("The actionable-hint protocol requires the AIME stage experiment")
         keys.add("stage_protocol")
     if "stage_provider" in config:
-        if (config.get("stage_protocol") != aime_actionable.PROTOCOL
+        if (config.get("stage_protocol") not in AIME_STAGE_PROTOCOLS
                 or config["stage_provider"] not in ("qwen3_4b", "qwen3_8b")):
             raise ValueError("An explicit provider requires the Qwen3 AIME stage experiment")
         keys.add("stage_provider")
@@ -112,18 +118,27 @@ def validate(config):
         raise ValueError("bfloat16이 기본이며 중간 근거 비교에는 float16도 사용할 수 있습니다")
     if config["boundary"] != "sentence_budget":
         raise ValueError("전달량 상한을 지키는 sentence_budget 경계만 사용합니다")
-    for key in ("seeds", "receiver_budgets", "online_budgets"):
+    budgets = ("seeds", "receiver_budgets") if content_stop else (
+        "seeds", "receiver_budgets", "online_budgets"
+    )
+    for key in budgets:
         values = config[key]
         if (not isinstance(values, list) or not values or len(values) != len(set(values))
                 or any(type(v) is not int or not 0 <= v < 2**32 for v in values)):
             raise ValueError("중복 없는 음이 아닌 정수 목록이 필요합니다: " + key)
+    if content_stop and (config["online_budgets"] != []
+            or config["online_short_source_budget"] is not None
+            or config["full_thinking_tokens"] is not None):
+        raise ValueError("The content-stopped AIME run uses model context capacity only")
     if 0 not in config["receiver_budgets"] or 0 in config["online_budgets"]:
         raise ValueError("수신 예산에는 0이, 송신 예산에는 양수가 필요합니다")
-    for key in ("full_thinking_tokens", "answer_tokens", "prefill_chunk_size",
-                "online_short_source_budget"):
+    positive = ("answer_tokens", "prefill_chunk_size")
+    if not content_stop:
+        positive += ("full_thinking_tokens", "online_short_source_budget")
+    for key in positive:
         if type(config[key]) is not int or config[key] < 1:
             raise ValueError("양의 정수 예산이 필요합니다: " + key)
-    if config["online_short_source_budget"] not in config["online_budgets"]:
+    if not content_stop and config["online_short_source_budget"] not in config["online_budgets"]:
         raise ValueError("추가 풀이 비교의 송신 예산이 online_budgets에 없습니다")
     ratios = config["ratios"]
     if (not isinstance(ratios, list) or not ratios or len(set(ratios)) != len(ratios)
@@ -146,7 +161,8 @@ def validate(config):
     if config.get("evidence_pilot") or config.get("stage_pilot"):
         stage_names = {"mmlupro"} | (set(stage_domains.COUNTS) if config.get("stage_pilot") else set())
         if (len(online) != 1 or online[0] not in stage_names
-                or len(config["online_budgets"]) != 1 or config["receiver_budgets"] != [0]):
+                or len(config["online_budgets"]) != (0 if content_stop else 1)
+                or config["receiver_budgets"] != [0]):
             raise ValueError("중간 근거 비교에는 단일 데이터셋과 하나의 풀이 상한, 수신 즉답이 필요합니다")
     return config
 
@@ -226,21 +242,30 @@ def plan_cases(config, items):
         protocol = stage_protocol(config)
         provider = config.get("stage_provider", "qwen3_4b")
         receiver = next(model for model in config["models"] if model != provider)
-        cap, = config["online_budgets"]
+        content_stop = protocol is aime_core_handoff
+        if content_stop:
+            cap = aime_core_handoff.CONTEXT
+            items = sorted(items, key=lambda item: int(item["id"].rsplit("/", 1)[-1]))
+        else:
+            cap, = config["online_budgets"]
         jobs = []
         for item in items:
             if [item["dataset"]] != config["online_datasets"]:
                 raise ValueError("Stage item and dataset configuration differ")
             protocol.donor_prompt(item)
         for seed in config["seeds"]:
-            for item in items:
+            for index, item in enumerate(items):
                 solo = case(item, seed, "online_solo", receiver, cap)
                 direct = case(item, seed, "solo", receiver, 0)
                 matched = [solo, {**direct, "stage_cut": "no_hint", "answer_transition": "stop_instruction"}]
                 for boundary in protocol.STOPS:
                     c = case(item, seed, "online", receiver, 0, provider, donor_budget=cap)
                     matched.append({**c, "stage_cut": boundary, "answer_transition": "stop_instruction"})
-                random.Random(case_seed(seed, item["id"], "stage_order")).shuffle(matched)
+                if content_stop and index == 0:
+                    # Verify the actual handoff path and its direct control before the long solo run.
+                    matched.reverse()
+                else:
+                    random.Random(case_seed(seed, item["id"], "stage_order")).shuffle(matched)
                 jobs.extend(matched)
         return jobs
     if config.get("evidence_pilot"):
@@ -626,12 +651,14 @@ def request(journal, model, prompt, budget, seed, config, stage, *, domain=None,
             thinking_budget=None, stop_text=None):
     tokenizer = model.tokenizer
     n_input = len(tokenizer.encode(prompt, add_special_tokens=False))
-    if budget < 1 or n_input + budget > context_limit(model):
+    limit = context_limit(model)
+    if budget < 1 or n_input + budget > limit:
         raise ContextBudgetError("입력과 예약 출력이 문맥 한도를 초과합니다")
     journal.active["pending_stage"] = {"name": stage, "prompt": prompt, "prompt_digest": digest(prompt),
                                        "budget": budget, "seed": seed, "model": model.spec.key,
                                        "sampling": config["sampling"], "input_tokens": n_input,
-                                       "started_at_utc": now(), "thinking_budget": thinking_budget}
+                                       "started_at_utc": now(), "thinking_budget": thinking_budget,
+                                       "context_limit": limit}
     if stop_text is not None:
         journal.active["pending_stage"]["stop_text"] = stop_text
     journal.checkpoint()
@@ -654,6 +681,11 @@ def request(journal, model, prompt, budget, seed, config, stage, *, domain=None,
     return output
 
 
+def donor_context_budget(tokenizer, spec, limit, input_tokens, answer_tokens):
+    close_reserve = len(tokenizer.encode("\n" + spec.closing + "\n\n", add_special_tokens=False)) + 8
+    return limit - input_tokens - answer_tokens - close_reserve
+
+
 def thought(journal, model, item, seed, config, budget, prefix, stage, *, full=False,
             question=None, stop_text=None):
     tokenizer, spec = model.tokenizer, model.spec
@@ -661,9 +693,11 @@ def thought(journal, model, item, seed, config, budget, prefix, stage, *, full=F
     prompt = think_prompt(tokenizer, spec, question, prefix)
     n_input = len(tokenizer.encode(prompt, add_special_tokens=False))
     # Reserve the actual forced-close delimiter plus the entire final answer.
-    close_reserve = len(tokenizer.encode("\n" + spec.closing + "\n\n", add_special_tokens=False)) + 8
-    available = context_limit(model) - n_input - config["answer_tokens"] - close_reserve
-    effective = min(budget, available) if full else budget
+    available = donor_context_budget(
+        tokenizer, spec, context_limit(model), n_input, config["answer_tokens"]
+    )
+    context_only = budget == aime_core_handoff.CONTEXT
+    effective = available if context_only else min(budget, available) if full else budget
     if effective < 1 or effective > available:
         raise ContextBudgetError("풀이 예산과 최종 답변 예약 공간을 함께 확보할 수 없습니다")
     output = request(journal, model, prompt, effective, case_seed(seed, item["id"], spec.key),
@@ -682,14 +716,14 @@ def thought(journal, model, item, seed, config, budget, prefix, stage, *, full=F
             raise Unavailable("invalid_thought_control_marker: " + str(error)) from error
     if not text.strip():
         journal.active["quality_flags"].append(stage + ":empty_thought")
-    evidence_stop = bool(output["finish_reason"] == "text_stop" and aime_actionable.stop_seen(text, stop_text))
+    evidence_stop = bool(output["finish_reason"] == "text_stop" and text_stop_seen(text, stop_text))
     if not natural and not evidence_stop and output["finish_reason"] != "length":
         raise Unavailable("풀이 닫기 전에 EOS 등으로 생성이 중단되었습니다")
     if full and not natural:
         journal.active["quality_flags"].append(stage + ":full_thinking_limit")
     result = {"ids": ids, "text": text, "natural_close": natural,
               "termination": "natural" if natural else "evidence" if evidence_stop
-              else "full_limit" if full else "planned_budget",
+              else "context_limit" if context_only else "full_limit" if full else "planned_budget",
               "requested_budget": budget, "effective_budget": effective,
               "generated_tokens": len(output["ids"]), "context_limit": context_limit(model),
               "prompt": prompt, "output": output}
@@ -701,6 +735,8 @@ def thought(journal, model, item, seed, config, budget, prefix, stage, *, full=F
 def solve(journal, model, item, seed, config, budget, prefix=""):
     """Reserve answer positions in the SAME generation, without another prefill."""
     thinking = budget != 0
+    context_only = budget == aime_core_handoff.CONTEXT
+    full = budget == "full" or context_only
     tokenizer, spec = model.tokenizer, model.spec
     domain = answer_domain(item)
     close_ids = tokenizer.encode(spec.closing, add_special_tokens=False)
@@ -709,10 +745,10 @@ def solve(journal, model, item, seed, config, budget, prefix=""):
         raise IntegrityError("최종 답변 예약이 유효한 답 형식보다 작습니다")
     if thinking:
         prompt = think_prompt(tokenizer, spec, question_prompt(item, 3), prefix)
-        requested = config["full_thinking_tokens"] if budget == "full" else budget
         available = (context_limit(model) - len(tokenizer.encode(prompt, add_special_tokens=False))
                      - config["answer_tokens"] - len(close_ids))
-        effective = min(requested, available) if budget == "full" else requested
+        requested = available if context_only else config["full_thinking_tokens"] if full else budget
+        effective = min(requested, available) if full else requested
         if effective < 1 or effective > available:
             raise ContextBudgetError("추가 풀이와 최종 답변 예약 공간을 함께 확보할 수 없습니다")
         output = request(journal, model, prompt, effective + len(close_ids) + config["answer_tokens"],
@@ -728,7 +764,7 @@ def solve(journal, model, item, seed, config, budget, prefix=""):
         if parsed["status"] not in ("complete", "empty"):
             journal.active["quality_flags"].append("receiver:invalid_or_unclosed_thought")
         if not parsed["text"].strip():
-            if budget == "full" and not prefix:
+            if full and not prefix:
                 journal.active["quality_flags"].append("source:empty_full_thought")
             else:
                 # A cap is not a minimum. Zero added reasoning can be a valid
@@ -741,14 +777,15 @@ def solve(journal, model, item, seed, config, budget, prefix=""):
             # text does not justify rejecting an otherwise valid prediction.
             # Keep every generated token and its cost. Interior corruption or
             # malformed naturally completed/full-source text is still failure.
-            planned_tail = (budget != "full" and bounded["forced_close"]
+            planned_tail = (not full and bounded["forced_close"]
                             and bounded["termination"] == "budget"
                             and "\ufffd" not in parsed["text"].rstrip("\ufffd"))
             bucket = "observations" if planned_tail else "quality_flags"
             label = "planned_utf8_boundary" if planned_tail else "invalid_utf8_boundary"
             journal.active[bucket].append("receiver:" + label)
-        if budget == "full" and not natural:
-            journal.active["quality_flags"].append("receiver:full_thinking_limit")
+        if full and not natural:
+            flag = "receiver:context_limit" if context_only else "receiver:full_thinking_limit"
+            journal.active["quality_flags"].append(flag)
         trace = {**parsed, "natural_close": natural,
                  "termination": bounded["termination"], "requested_budget": requested,
                  "effective_budget": effective, "context_limit": context_limit(model)}
@@ -766,7 +803,7 @@ def solve(journal, model, item, seed, config, budget, prefix=""):
     journal.active["answer_evaluation"] = evaluation
     # Full reasoning that did not finish is a retained quality failure. The
     # separately generated prediction remains available for error analysis.
-    if budget == "full" and trace and not trace["natural_close"]:
+    if full and trace and not trace["natural_close"]:
         evaluation = {**evaluation, "correct": False, "full_reasoning_incomplete": True}
     if not evaluation["output_contract_valid"]:
         journal.active["quality_flags"].append("invalid_final_answer")
@@ -941,17 +978,23 @@ def audit(directory):
                 errors.append([path.stem, "actual_tokens_or_seed"])
             spec = MODELS[stage["model"]]
             if stage["name"] == "donor_thought":
+                expected_donor_budget = condition["donor_budget"]
+                if expected_donor_budget == aime_core_handoff.CONTEXT:
+                    expected_donor_budget = donor_context_budget(
+                        tok, spec, stage["context_limit"], output["input_tokens"],
+                        config["answer_tokens"],
+                    )
                 if stage_pilot:
                     protocol = stage_protocol(config)
                     expected = think_prompt(tok, spec, protocol.donor_prompt(item), protocol.OPEN)
                     cut = condition["stage_cut"]
                     stage_streams[item["id"], condition["seed"]][cut] = output["ids"]
                     if (stage.get("stop_text") != protocol.STOPS[cut] or stage["model"] != condition["provider"]
-                            or stage["budget"] != condition["donor_budget"]):
+                            or stage["budget"] != expected_donor_budget):
                         errors.append([path.stem, "stage_donor_settings"])
                     marker = protocol.STOPS[cut]
-                    if marker and (aime_actionable.stop_seen(tok.decode(output["ids"][:-1], skip_special_tokens=False), marker)
-                            or aime_actionable.stop_seen(output["raw_text"], marker) != (output["finish_reason"] == "text_stop")):
+                    if marker and (text_stop_seen(tok.decode(output["ids"][:-1], skip_special_tokens=False), marker)
+                            or text_stop_seen(output["raw_text"], marker) != (output["finish_reason"] == "text_stop")):
                         errors.append([path.stem, "did_not_stop_on_first_complete_marker"])
                     if row.get("donor_thought"):
                         close = tok.encode(spec.closing, add_special_tokens=False)
@@ -973,7 +1016,7 @@ def audit(directory):
                     close_ids = tok.encode(spec.closing, add_special_tokens=False)
                     close_at = find_sequence(output["ids"], close_ids)
                     expected_ids = output["ids"][:close_at] if close_at >= 0 else output["ids"]
-                    if (thought_ids != expected_ids or stage["budget"] != condition["donor_budget"]
+                    if (thought_ids != expected_ids or stage["budget"] != expected_donor_budget
                             or row["donor_thought"]["natural_close"] != (close_at >= 0)):
                         errors.append([path.stem, "actual_online_donor_tokens"])
                 if pilot:
@@ -997,8 +1040,16 @@ def audit(directory):
                               or stage["thinking_budget"] != (condition["receiver_budget"] or None)
                               or (condition["provider"] is not None and not prefix)):
                     errors.append([path.stem, "planned_evidence_receiver"])
+                expected_thinking = condition["receiver_budget"] or None
+                if expected_thinking == aime_core_handoff.CONTEXT:
+                    close = tok.encode(spec.closing, add_special_tokens=False)
+                    room = stage["context_limit"] - output["input_tokens"]
+                    expected_thinking = room - len(close) - config["answer_tokens"]
+                    if (stage["budget"] != room
+                            or output.get("bounded_thinking", {}).get("limit") != expected_thinking):
+                        errors.append([path.stem, "receiver_context_capacity"])
                 if stage_pilot and (stage["model"] != condition["receiver"]
-                        or stage.get("thinking_budget") != (condition["receiver_budget"] or None)
+                        or stage.get("thinking_budget") != expected_thinking
                         or (condition.get("stage_cut") and (not stage["prompt"].endswith(
                             STOP_INSTRUCTION + "\n</think>\n\n") or stage["prompt"].count(STOP_INSTRUCTION) != 1
                             or output.get("answer_constraint", {}).get("activation") != "immediate"))):

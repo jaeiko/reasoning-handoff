@@ -10,10 +10,12 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import aime_actionable, stage_domains
-from .controlled import IntegrityError, Journal, audit, now, prepare, read_json, revision, verify
+from . import aime_actionable, aime_core_handoff, stage_domains
+from .controlled import (
+    AIME_STAGE_PROTOCOLS, IntegrityError, Journal, audit, now, prepare, read_json, revision, verify,
+)
 from .core import atomic_json, digest
-from .stage_study import ROOT, report
+from .stage_study import ROOT, report, stage_method
 
 
 JOBS = (("aime2025", 256), ("aime2025", 2048), ("musr", 256), ("supergpqa", 256))
@@ -43,11 +45,13 @@ def scheduled(protocol):
         return JOBS
     if protocol == aime_actionable.PROTOCOL:
         return (("aime2025", 2048),)
+    if protocol == aime_core_handoff.PROTOCOL:
+        return (("aime2025", aime_core_handoff.CONTEXT),)
     raise IntegrityError("Unknown queue protocol")
 
 
 def configure(inputs, output, session, protocol=None, provider=None):
-    if provider is not None and protocol != aime_actionable.PROTOCOL:
+    if provider is not None and protocol not in AIME_STAGE_PROTOCOLS:
         raise ValueError("An explicit provider requires the AIME stopping protocol")
     output.mkdir(parents=True, exist_ok=False)
     jobs = []
@@ -58,10 +62,12 @@ def configure(inputs, output, session, protocol=None, provider=None):
         conf.update(
             stage_pilot=True,
             seeds=SEEDS,
-            online_budgets=[cap],
-            online_short_source_budget=cap,
             online_datasets=[name],
         )
+        if cap == aime_core_handoff.CONTEXT:
+            conf.update(online_budgets=[], online_short_source_budget=None, full_thinking_tokens=None)
+        else:
+            conf.update(online_budgets=[cap], online_short_source_budget=cap)
         if protocol:
             conf["stage_protocol"] = protocol
         if provider is not None:
@@ -132,7 +138,7 @@ def summarize_run(path):
             item = {
                 "id": c["item_id"],
                 "seed": c["seed"],
-                "method": c.get("stage_cut", "solo_capped"),
+                "method": stage_method(c),
                 "answer": r.get("evaluation", {}).get("answer"),
                 "correct": r.get("evaluation", {}).get("correct"),
                 "status": r["status"],
@@ -179,16 +185,17 @@ def run_queue(root):
             ).strip():
                 time.sleep(30)
             command = [sys.executable, "-m", "handoff.controlled", "run", str(path)]
+            first = 2 if config.get("stage_protocol") == aime_core_handoff.PROTOCOL else 15
             with (path / "launch.log").open("x", encoding="utf-8") as log:
-                status["jobs"][name] = "running_first_15"
+                status["jobs"][name] = f"running_first_{first}"
                 atomic_json(state, status)
                 subprocess.run(
-                    command + ["--max-cases", "15"],
+                    command + ["--max-cases", str(first)],
                     check=True,
                     stdout=log,
                     stderr=subprocess.STDOUT,
                 )
-                atomic_json(path / "first-15-audit.json", qualify(path, 15))
+                atomic_json(path / f"first-{first}-audit.json", qualify(path, first))
                 status["jobs"][name] = "running_remaining"
                 atomic_json(state, status)
                 subprocess.run(
@@ -221,7 +228,7 @@ def main():
     prep.add_argument("inputs", type=Path)
     prep.add_argument("output", type=Path)
     prep.add_argument("--session")
-    prep.add_argument("--protocol", choices=[aime_actionable.PROTOCOL])
+    prep.add_argument("--protocol", choices=sorted(AIME_STAGE_PROTOCOLS))
     prep.add_argument("--provider", choices=["qwen3_4b", "qwen3_8b"],
                       help="Model producing the unfinished AIME hint")
     work = sub.add_parser("run")
