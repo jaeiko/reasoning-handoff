@@ -5,15 +5,12 @@ import re
 from .core import validate_text
 
 
-PROTOCOL = "aime_pre_answer_core_v1"
+PROTOCOL = "aime_pre_answer_core_v2"
 CONTEXT = "context"
 MARKER = "[[HANDOFF_READY]]"
 STOPS = {"core_handoff": MARKER}
 CHECKPOINT = re.compile(r"(?:^|\n)[ \t]{0,8}" + re.escape(MARKER))
-OPEN = (
-    "I should derive the decisive intermediate results. Once the remaining work is only "
-    "routine arithmetic, I should mark that point before evaluating the requested answer."
-)
+OPEN = ""
 ANSWER_START = re.compile(
     r"\\boxed\s{0,8}\{|<answer>|"
     r"\b(?:final |numerical |requested )?answer\s{0,8}"

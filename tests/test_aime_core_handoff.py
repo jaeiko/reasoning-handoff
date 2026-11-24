@@ -56,16 +56,24 @@ def test_answer_cues_and_standalone_gold_cannot_reach_receiver(draft, reason):
 @pytest.mark.parametrize("provider", ["qwen3_4b", "qwen3_8b"])
 def test_context_only_aime_runner_reconstructs_both_model_directions(tmp_path, monkeypatch, provider):
     original = MockBackend.generate
+    original_template = MockTokenizer.apply_chat_template
+
+    def native_qwen_template(self, *args, **kwargs):
+        rendered = original_template(self, *args, **kwargs)
+        if kwargs.get("enable_thinking"):
+            return rendered.removesuffix("<think>\n")
+        return rendered
 
     def generate(self, prompt, max_new_tokens, *args, **kwargs):
         result = original(self, prompt, max_new_tokens, *args, **kwargs)
         if kwargs.get("stop_text") == core.MARKER:
-            raw = HINT + "\n" + core.MARKER
+            raw = self.spec.opening + "\n" + HINT + "\n" + core.MARKER
             ids = self.tokenizer.encode(raw)
             result.update(ids=ids, raw_text=raw, text=raw, output_tokens=len(ids),
                           finish_reason="text_stop")
         return result
 
+    monkeypatch.setattr(MockTokenizer, "apply_chat_template", native_qwen_template)
     monkeypatch.setattr(MockBackend, "generate", generate)
     src = Path(__file__).resolve().parents[1] / "configs" / "pilot_mmlupro_evidence.json"
     cfg = read_json(src)
@@ -96,7 +104,9 @@ def test_context_only_aime_runner_reconstructs_both_model_directions(tmp_path, m
     handoff, direct, solo = (journal.get(c) for c in plan["cases"])
     donor, answer = handoff["stages"]
     assert [donor["model"], answer["model"]] == [provider, receiver]
-    assert donor["budget"] > 2048 and handoff["donor_thought"]["requested_budget"] == core.CONTEXT
+    assert donor["prompt"].endswith("<|im_start|>assistant\n")
+    assert donor["budget"] == donor["context_limit"] - donor["input_tokens"] > 2048
+    assert handoff["donor_thought"]["requested_budget"] == core.CONTEXT
     assert handoff["transferred_text"] == HINT
     assert answer["prompt"].endswith(HINT + "\n\n" + STOP_INSTRUCTION + "\n</think>\n\n")
     assert answer["thinking_budget"] is None

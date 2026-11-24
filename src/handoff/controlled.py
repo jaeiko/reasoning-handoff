@@ -686,29 +686,44 @@ def donor_context_budget(tokenizer, spec, limit, input_tokens, answer_tokens):
     return limit - input_tokens - answer_tokens - close_reserve
 
 
+def donor_prompt_for_stop(tokenizer, spec, question, prefix, stop_text):
+    if stop_text == aime_core_handoff.MARKER:
+        return make_prompt(tokenizer, spec, question, True)
+    return think_prompt(tokenizer, spec, question, prefix)
+
+
+def donor_trace(tokenizer, spec, prompt, ids, stop_text):
+    close_ids = tokenizer.encode(spec.closing, add_special_tokens=False)
+    end = find_sequence(ids, close_ids)
+    natural = end >= 0
+    if natural and end + len(close_ids) != len(ids):
+        raise IntegrityError("풀이 종료 뒤의 출력이 추론 중단 요청에 섞였습니다")
+    if stop_text == aime_core_handoff.MARKER:
+        trace = parse_trace(ids, tokenizer, spec, prompt, allow_partial=True, allow_empty=True)
+        if trace["status"] not in ("partial", "complete", "empty"):
+            raise Unavailable("provider_thought_" + trace["status"])
+        return trace["ids"], trace["text"], natural
+    thought_ids = ids[:end] if natural else ids
+    return thought_ids, tokenizer.decode(thought_ids, skip_special_tokens=False), natural
+
+
 def thought(journal, model, item, seed, config, budget, prefix, stage, *, full=False,
             question=None, stop_text=None):
     tokenizer, spec = model.tokenizer, model.spec
     question = question if question is not None else question_prompt(item, 3)
-    prompt = think_prompt(tokenizer, spec, question, prefix)
+    prompt = donor_prompt_for_stop(tokenizer, spec, question, prefix, stop_text)
     n_input = len(tokenizer.encode(prompt, add_special_tokens=False))
-    # Reserve the actual forced-close delimiter plus the entire final answer.
-    available = donor_context_budget(
-        tokenizer, spec, context_limit(model), n_input, config["answer_tokens"]
-    )
+    limit = context_limit(model)
     context_only = budget == aime_core_handoff.CONTEXT
+    available = limit - n_input if context_only else donor_context_budget(
+        tokenizer, spec, limit, n_input, config["answer_tokens"],
+    )
     effective = available if context_only else min(budget, available) if full else budget
     if effective < 1 or effective > available:
         raise ContextBudgetError("풀이 예산과 최종 답변 예약 공간을 함께 확보할 수 없습니다")
     output = request(journal, model, prompt, effective, case_seed(seed, item["id"], spec.key),
                      config, stage, stop_think=True, stop_text=stop_text)
-    close_ids = tokenizer.encode(spec.closing, add_special_tokens=False)
-    end = find_sequence(output["ids"], close_ids)
-    natural = end >= 0
-    if natural and end + len(close_ids) != len(output["ids"]):
-        raise IntegrityError("풀이 종료 뒤의 출력이 추론 중단 요청에 섞였습니다")
-    ids = output["ids"][:end] if natural else output["ids"]
-    text = tokenizer.decode(ids, skip_special_tokens=False)
+    ids, text, natural = donor_trace(tokenizer, spec, prompt, output["ids"], stop_text)
     if text.strip():
         try:
             validate_text(text)
@@ -980,38 +995,42 @@ def audit(directory):
             if stage["name"] == "donor_thought":
                 expected_donor_budget = condition["donor_budget"]
                 if expected_donor_budget == aime_core_handoff.CONTEXT:
-                    expected_donor_budget = donor_context_budget(
-                        tok, spec, stage["context_limit"], output["input_tokens"],
-                        config["answer_tokens"],
-                    )
+                    expected_donor_budget = stage["context_limit"] - output["input_tokens"]
                 if stage_pilot:
                     protocol = stage_protocol(config)
-                    expected = think_prompt(tok, spec, protocol.donor_prompt(item), protocol.OPEN)
                     cut = condition["stage_cut"]
+                    marker = protocol.STOPS[cut]
+                    expected = donor_prompt_for_stop(tok, spec, protocol.donor_prompt(item),
+                                                     protocol.OPEN, marker)
                     stage_streams[item["id"], condition["seed"]][cut] = output["ids"]
-                    if (stage.get("stop_text") != protocol.STOPS[cut] or stage["model"] != condition["provider"]
+                    if (stage.get("stop_text") != marker or stage["model"] != condition["provider"]
                             or stage["budget"] != expected_donor_budget):
                         errors.append([path.stem, "stage_donor_settings"])
-                    marker = protocol.STOPS[cut]
                     if marker and (text_stop_seen(tok.decode(output["ids"][:-1], skip_special_tokens=False), marker)
                             or text_stop_seen(output["raw_text"], marker) != (output["finish_reason"] == "text_stop")):
                         errors.append([path.stem, "did_not_stop_on_first_complete_marker"])
-                    if row.get("donor_thought"):
-                        close = tok.encode(spec.closing, add_special_tokens=False)
-                        at = find_sequence(output["ids"], close)
-                        ids = output["ids"][:at] if at >= 0 else output["ids"]
-                        packet, reason = protocol.packet(tok.decode(ids, skip_special_tokens=False),
-                            cut, item, output["finish_reason"] == "text_stop")
-                        if (packet != row.get("transferred_text", "") or reason != row.get("stage_disposition")
-                                or bool(packet) == row.get("used_no_hint_fallback")):
+                    if thought_row := row.get("donor_thought"):
+                        try:
+                            ids, trace, natural = donor_trace(tok, spec, expected, output["ids"], marker)
+                            packet, reason = protocol.packet(
+                                trace, cut, item, output["finish_reason"] == "text_stop",
+                            )
+                        except (Unavailable, ValueError):
                             errors.append([path.stem, "stage_packet_or_fallback"])
+                        else:
+                            if (ids != thought_row["ids"] or trace != thought_row["text"]
+                                    or natural != thought_row["natural_close"]
+                                    or packet != row.get("transferred_text", "")
+                                    or reason != row.get("stage_disposition")
+                                    or bool(packet) == row.get("used_no_hint_fallback")):
+                                errors.append([path.stem, "stage_packet_or_fallback"])
                     elif row["status"] == "completed" and (not row.get("used_no_hint_fallback")
                             or row.get("transferred_text") or not row.get("stage_disposition", "").startswith("unusable_donor:")):
                         errors.append([path.stem, "unlogged_donor_failure"])
                 else:
                     expected = (think_prompt(tok, spec, donor_question(item), EVIDENCE_OPEN) if pilot
                                 else think_prompt(tok, spec, question_prompt(item, 3)))
-                if (pilot or condition.get("answer_transition")) and row.get("donor_thought"):
+                if not stage_pilot and (pilot or condition.get("answer_transition")) and row.get("donor_thought"):
                     thought_ids = row["donor_thought"]["ids"]
                     close_ids = tok.encode(spec.closing, add_special_tokens=False)
                     close_at = find_sequence(output["ids"], close_ids)
