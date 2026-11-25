@@ -109,6 +109,10 @@ def validate(config):
                 or config["stage_provider"] not in ("qwen3_4b", "qwen3_8b")):
             raise ValueError("An explicit provider requires the Qwen3 AIME stage experiment")
         keys.add("stage_provider")
+    if "stage_self_stop" in config:
+        if protocol_name != verified_handoff.PROTOCOL or config["stage_self_stop"] is not True:
+            raise ValueError("Self-stop is an opt-in control for verified pre-answer handoff")
+        keys.add("stage_self_stop")
     transition_modes = {"transition_ab", "offline_b_only", "evidence_pilot", "stage_pilot"} & set(config)
     if (set(config) - transition_modes != keys or len(transition_modes) > 1
             or any(config[mode] is not True for mode in transition_modes)
@@ -271,11 +275,17 @@ def plan_cases(config, items):
                 for boundary in protocol.STOPS:
                     c = case(item, seed, "online", receiver, 0, provider, donor_budget=cap)
                     matched.append({**c, "stage_cut": boundary, "answer_transition": "stop_instruction"})
+                self_stop = []
+                if config.get("stage_self_stop"):
+                    c = case(item, seed, "online_self", receiver, 0, receiver, donor_budget=cap)
+                    self_stop.append({**c, "stage_cut": verified_handoff.METHOD,
+                                      "answer_transition": "stop_instruction"})
                 if (protocol is verified_handoff and seed == config["seeds"][0]
                         and index < verified_handoff.FIRST_PAIRS):
                     qualification.extend(reversed(matched[1:]))
-                    jobs.append(solo)
+                    jobs.extend([solo, *self_stop])
                     continue
+                matched.extend(self_stop)
                 if content_stop and index == 0:
                     # Verify the actual handoff path and its direct control before the long solo run.
                     matched.reverse()
@@ -1080,7 +1090,7 @@ def audit(directory):
                     verified = protocol is verified_handoff
                     expected = donor_prompt_for_stop(tok, spec, protocol.donor_prompt(item),
                                                      protocol.OPEN, marker, verified=verified)
-                    stage_streams[item["id"], condition["seed"]][cut] = output["ids"]
+                    stage_streams[item["id"], condition["seed"], condition["provider"]][cut] = output["ids"]
                     if (stage.get("stop_text") != marker or stage["model"] != condition["provider"]
                             or stage["budget"] != expected_donor_budget):
                         errors.append([path.stem, "stage_donor_settings"])
@@ -1220,7 +1230,7 @@ def audit(directory):
                 if stage["name"].startswith("receiver_") and prefix not in stage["prompt"]:
                     errors.append([path.stem, "prefix_missing_in_actual_request"])
     for pair, streams in stage_streams.items():
-        # All three arms saw exactly the same masked question, instruction and RNG seed.
+        # Cuts for the same provider share the question, instructions and RNG seed.
         # An earlier endpoint must be the actual prefix of the other generation.
         baseline_ids = max(streams.values(), key=len)
         for label, ids in streams.items():
@@ -1494,7 +1504,8 @@ def hardware_probes(directory, plan, config, models, backend, items=()):
 
 
 def monitor_live_handoff(directory, row, monitor):
-    if row["condition"].get("stage_cut") != verified_handoff.METHOD:
+    condition = row["condition"]
+    if condition.get("stage_cut") != verified_handoff.METHOD or condition.get("kind") == "online_self":
         return
     received = bool(row.get("transferred_text"))
     monitor["attempted"] += 1

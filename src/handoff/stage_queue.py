@@ -16,7 +16,7 @@ from .controlled import (
 )
 from .core import atomic_json, digest
 from .runner import locked
-from .stage_study import ROOT, measure, report, stage_method
+from .stage_study import ROOT, measure, received_hint, report, stage_method, verified_handoff_metrics
 
 
 JOBS = (("aime2025", 256), ("aime2025", 2048), ("musr", 256), ("supergpqa", 256))
@@ -54,9 +54,11 @@ def scheduled(protocol):
     raise IntegrityError("Unknown queue protocol")
 
 
-def configure(inputs, output, session, protocol=None, provider=None):
+def configure(inputs, output, session, protocol=None, provider=None, *, self_stop=False):
     if provider is not None and protocol not in AIME_STAGE_PROTOCOLS:
         raise ValueError("An explicit provider requires the AIME stopping protocol")
+    if self_stop and protocol != verified_handoff.PROTOCOL:
+        raise ValueError("Self-stop requires the verified pre-answer protocol")
     output.mkdir(parents=True, exist_ok=False)
     jobs = []
     for name, cap in scheduled(protocol):
@@ -76,6 +78,8 @@ def configure(inputs, output, session, protocol=None, provider=None):
             conf["stage_protocol"] = protocol
         if provider is not None:
             conf["stage_provider"] = provider
+        if self_stop:
+            conf["stage_self_stop"] = True
         cfg = output / (tag + ".config.json")
         atomic_json(cfg, conf)
         plan = prepare(
@@ -93,6 +97,8 @@ def configure(inputs, output, session, protocol=None, provider=None):
         queue["stage_protocol"] = protocol
     if provider is not None:
         queue["stage_provider"] = provider
+    if self_stop:
+        queue["stage_self_stop"] = True
     atomic_json(output / "queue.json", queue)
     return queue
 
@@ -118,8 +124,7 @@ def qualify(path, expected):
         by_method[stage_method(c)].append(r)
         if c["provider"] is not None:
             outcomes[(c["stage_cut"], r["stage_disposition"])] += 1
-            if (r.get("stage_disposition") == verified_handoff.ACCEPTED
-                    and r.get("transferred_text")):
+            if r.get("stage_disposition") == verified_handoff.ACCEPTED and received_hint(r):
                 verified_records.append(r["record_digest"])
     inspected = cfg.get("stage_protocol") == verified_handoff.PROTOCOL
     if inspected and not verified_records:
@@ -135,6 +140,7 @@ def qualify(path, expected):
     if inspected:
         result["verified_records"] = sorted(verified_records)
         result["initial_results"] = {name: measure(records) for name, records in by_method.items()}
+        result["verified_handoff"] = verified_handoff_metrics(by_method[verified_handoff.METHOD])
     return result
 
 
@@ -192,14 +198,12 @@ def summarize_run(path):
             out.write(json.dumps(item, ensure_ascii=False) + "\n")
 
 
-def run_queue(root, *, resume_verified=False):
+def _queue_status(root, *, resume_verified):
     q = read_json(root / "queue.json")
     if q["revision"] != revision() or [j["name"] for j in q["jobs"]] != [
         f"{n}-{c}" for n, c in scheduled(q.get("stage_protocol"))
     ]:
         raise IntegrityError("Queue revision or job order differs")
-    # The caller holds the same exclusive lock as the running MMLU-Pro job.
-    # Children finish before the next is launched, including when one raises.
     verified_queue = q.get("stage_protocol") == verified_handoff.PROTOCOL
     status = {
         "revision": q["revision"],
@@ -218,62 +222,80 @@ def run_queue(root, *, resume_verified=False):
     elif state.exists():
         raise FileExistsError("This queue has already started")
     atomic_json(state, status)
-    for j in q["jobs"]:
-        name = j["name"]
-        path = root / name
-        try:
-            plan, config, _ = verify(path)
-            if (config.get("stage_protocol") != q.get("stage_protocol")
-                    or config.get("stage_provider") != q.get("stage_provider")):
-                raise IntegrityError("Prepared job uses a different stopping protocol or provider")
-            if plan["fingerprint"] != j["fingerprint"] or len(plan["cases"]) != j["cases"]:
-                raise IntegrityError("Prepared job fingerprint differs")
-            first = (2 * verified_handoff.FIRST_PAIRS if verified_queue
-                     else 2 if q.get("stage_protocol") == aime_core_handoff.PROTOCOL else 15)
-            if resume_verified:
-                check_review(path, first, plan["fingerprint"])
-            status["jobs"][name] = "checking_gpu"
-            atomic_json(state, status)
-            while subprocess.check_output(
-                ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits"],
-                text=True,
-            ).strip():
-                time.sleep(30)
-            command = [sys.executable, "-m", "handoff.controlled", "run", str(path)]
-            with (path / "launch.log").open("a" if resume_verified else "x", encoding="utf-8") as log:
-                if not resume_verified:
-                    status["jobs"][name] = f"running_first_{first}"
-                    atomic_json(state, status)
-                    subprocess.run(
-                        command + ["--max-cases", str(first)],
-                        check=True,
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                    )
-                    atomic_json(path / f"first-{first}-audit.json", qualify(path, first))
-                    if verified_queue:
-                        status["jobs"][name] = "awaiting_semantic_review"
-                        atomic_json(state, status)
-                        continue
-                status["jobs"][name] = "running_remaining"
+    return q, status, state
+
+
+def _run_queued_job(root, q, j, status, state, *, resume_verified):
+    name = j["name"]
+    path = root / name
+    try:
+        plan, config, _ = verify(path)
+        if (config.get("stage_protocol") != q.get("stage_protocol")
+                or config.get("stage_provider") != q.get("stage_provider")
+                or config.get("stage_self_stop") != q.get("stage_self_stop")):
+            raise IntegrityError("Prepared job uses a different protocol, provider or control")
+        if plan["fingerprint"] != j["fingerprint"] or len(plan["cases"]) != j["cases"]:
+            raise IntegrityError("Prepared job fingerprint differs")
+        verified_queue = q.get("stage_protocol") == verified_handoff.PROTOCOL
+        first = (2 * verified_handoff.FIRST_PAIRS if verified_queue
+                 else 2 if q.get("stage_protocol") == aime_core_handoff.PROTOCOL else 15)
+        if resume_verified:
+            check_review(path, first, plan["fingerprint"])
+        status["jobs"][name] = "checking_gpu"
+        atomic_json(state, status)
+        while subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits"],
+            text=True,
+        ).strip():
+            time.sleep(30)
+        command = [sys.executable, "-m", "handoff.controlled", "run", str(path)]
+        with (path / "launch.log").open("a" if resume_verified else "x", encoding="utf-8") as log:
+            if not resume_verified:
+                status["jobs"][name] = f"running_first_{first}"
                 atomic_json(state, status)
                 subprocess.run(
-                    command + ["--resume"], check=True, stdout=log, stderr=subprocess.STDOUT
+                    command + ["--max-cases", str(first)],
+                    check=True,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
                 )
-            summarize_run(path)
-            status["jobs"][name] = "complete"
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-            status["jobs"][name] = "failed"
-            atomic_json(
-                path / "queue-error.json",
-                {"at": now(), "type": type(exc).__name__, "message": str(exc)},
+                atomic_json(path / f"first-{first}-audit.json", qualify(path, first))
+                if verified_queue:
+                    status["jobs"][name] = "awaiting_semantic_review"
+                    atomic_json(state, status)
+                    return
+            status["jobs"][name] = "running_remaining"
+            atomic_json(state, status)
+            subprocess.run(
+                command + ["--resume"], check=True, stdout=log, stderr=subprocess.STDOUT
             )
-        status["updated"] = now()
-        atomic_json(state, status)
-    status["finished"] = now()
+        summarize_run(path)
+        status["jobs"][name] = "complete"
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        status["jobs"][name] = "failed"
+        atomic_json(
+            path / "queue-error.json",
+            {"at": now(), "type": type(exc).__name__, "message": str(exc)},
+        )
+    status["updated"] = now()
     atomic_json(state, status)
-    if "failed" in status["jobs"].values():
+
+
+def _run_queues(roots, *, resume_verified=False):
+    # Share the GPU lock and alternate directions within each dataset.
+    queues = [_queue_status(root, resume_verified=resume_verified) for root in roots]
+    for jobs in zip(*(q["jobs"] for q, _, _ in queues), strict=True):
+        for root, (q, status, state), job in zip(roots, queues, jobs, strict=True):
+            _run_queued_job(root, q, job, status, state, resume_verified=resume_verified)
+    for _, status, state in queues:
+        status["finished"] = now()
+        atomic_json(state, status)
+    if any("failed" in status["jobs"].values() for _, status, _ in queues):
         raise RuntimeError("One or more jobs failed; individual records and errors are preserved")
+
+
+def run_queue(root, *, resume_verified=False):
+    _run_queues([root], resume_verified=resume_verified)
 
 
 def reserve(root, lock, *, resume_verified=False):
@@ -287,6 +309,7 @@ def run_bidirectional(roots, lock):
     queues = [read_json(root / "queue.json") for root in roots]
     names = [f"{dataset}-{cap}" for dataset, cap in scheduled(verified_handoff.PROTOCOL)]
     if ({q.get("stage_provider") for q in queues} != {"qwen3_4b", "qwen3_8b"}
+            or queues[0].get("stage_self_stop") != queues[1].get("stage_self_stop")
             or any(q.get("stage_protocol") != verified_handoff.PROTOCOL
                    or [job["name"] for job in q["jobs"]] != names for q in queues)):
         raise IntegrityError("Use both directions of the same verified three-dataset experiment")
@@ -303,8 +326,7 @@ def run_bidirectional(roots, lock):
         fcntl.flock(gpu, fcntl.LOCK_EX)
         for root in roots:
             reserve(root, lock)
-        for root in roots:
-            run_queue(root)
+        _run_queues(roots)
 
     first = 2 * verified_handoff.FIRST_PAIRS
     pending = jobs.copy()
@@ -320,8 +342,7 @@ def run_bidirectional(roots, lock):
         fcntl.flock(gpu, fcntl.LOCK_EX)
         for root in roots:
             reserve(root, lock, resume_verified=True)
-        for root in roots:
-            run_queue(root, resume_verified=True)
+        _run_queues(roots, resume_verified=True)
 
 
 def main():
@@ -338,6 +359,8 @@ def main():
     prep.add_argument("--protocol", choices=sorted(AIME_STAGE_PROTOCOLS))
     prep.add_argument("--provider", choices=["qwen3_4b", "qwen3_8b"],
                       help="Model producing the unfinished AIME hint")
+    prep.add_argument("--self-stop", action="store_true",
+                      help="Also stop the receiver's own reasoning at the same type of verified boundary")
     work = sub.add_parser("run")
     work.add_argument("root", type=Path)
     work.add_argument(
@@ -356,7 +379,7 @@ def main():
         export(args.dataset, args.source, args.output)
     elif args.cmd == "prepare":
         print(json.dumps(configure(args.inputs, args.output, args.session, args.protocol,
-                                   args.provider), indent=2))
+                                   args.provider, self_stop=args.self_stop), indent=2))
     elif args.cmd == "review":
         review_verified(args.job, args.note, reject=args.reject)
     elif args.cmd == "run-bidirectional":

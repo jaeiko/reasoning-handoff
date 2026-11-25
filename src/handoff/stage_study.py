@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import mean
 
-from . import aime_core_handoff
+from . import aime_core_handoff, verified_handoff
 from .controlled import (
     CONTEXT_STAGE_PROTOCOLS, IntegrityError, Journal, audit, prepare, sha, stage_protocol, verify,
 )
@@ -85,8 +85,38 @@ def measure(rows):
     return result
 
 
+def received_hint(row):
+    prefix = row.get("transferred_text")
+    return bool(prefix) and any(
+        stage["name"] == "receiver_solve" and "generation" in stage and prefix in stage["prompt"]
+        for stage in row["stages"]
+    )
+
+
+def verified_handoff_metrics(rows):
+    delivered = []
+    missed = Counter()
+    for row in rows:
+        if received_hint(row):
+            delivered.append(row)
+        elif row.get("used_no_hint_fallback"):
+            missed[row["stage_disposition"]] += 1
+        else:
+            missed[row["status"]] += 1
+    return {
+        "attempted": len(rows),
+        "delivered": len(delivered),
+        "delivery_rate": len(delivered) / len(rows) if rows else None,
+        "no_hint_fallbacks": sum(bool(r.get("used_no_hint_fallback")) for r in rows),
+        "not_delivered_by_reason": dict(missed),
+        "actual_handoffs": measure(delivered),
+    }
+
+
 def stage_method(condition):
     if "stage_cut" in condition:
+        if condition["kind"] == "online_self":
+            return "self_stop"
         return condition["stage_cut"]
     return "solo_full" if condition["receiver_budget"] == aime_core_handoff.CONTEXT else "solo_capped"
 
@@ -111,6 +141,9 @@ def report(directory, review=None):
     protocol = stage_protocol(config)
     solo = "solo_full" if protocol in CONTEXT_STAGE_PROTOCOLS else "solo_capped"
     arms = (solo, "no_hint", *sorted(protocol.STOPS))
+    self_stop_enabled = config.get("stage_self_stop")
+    if self_stop_enabled:
+        arms += ("self_stop",)
     complete = {p for p, rows in by_pair.items() if set(rows) == set(arms)}
     index = {i["id"]: i for i in items}
     decisions = {}
@@ -140,12 +173,37 @@ def report(directory, review=None):
     answer = {"protocol": plan["fingerprint"], "planned": len(plan["cases"]),
               "saved": sum(len(k) for k in by_pair.values()), "fully_paired_item_seeds": len(complete),
               "all_fully_paired": matched(complete), "leakage_review": "pending"}
+    verified_results = None
+    self_results = None
+    if protocol is verified_handoff:
+        method = verified_handoff.METHOD
+        attempts = [rows[method] for rows in by_pair.values() if method in rows]
+        delivered_pairs = {pair for pair in complete if received_hint(by_pair[pair][method])}
+        verified_results = verified_handoff_metrics(attempts)
+        verified_results.update(fully_paired_item_seeds=len(delivered_pairs),
+                                fully_paired_actual_handoffs=matched(delivered_pairs))
+        answer["verified_handoff"] = verified_results
+        if self_stop_enabled:
+            self_attempts = [rows["self_stop"] for rows in by_pair.values() if "self_stop" in rows]
+            both_delivered = {pair for pair in delivered_pairs
+                              if received_hint(by_pair[pair]["self_stop"])}
+            self_results = verified_handoff_metrics(self_attempts)
+            self_results.update(both_delivered_item_seeds=len(both_delivered),
+                                both_delivered=matched(both_delivered))
+            answer["self_stop"] = self_results
     if review:
         labels = {p: {decisions[digest([p[0], r["transferred_text"]])] for r in by_pair[p].values()
                       if r.get("transferred_text")} for p in complete}
+        clean = {p for p in complete if "exposed" not in labels[p]}
+        certain = {p for p in clean if "uncertain" not in labels[p]}
         answer.update(leakage_review="complete", excluded_exposed=sum("exposed" in v for v in labels.values()),
-                      exclude_exposed=matched([p for p in complete if "exposed" not in labels[p]]),
-                      exclude_exposed_and_uncertain=matched([p for p in complete if not labels[p] - {"clean"}]))
+                      exclude_exposed=matched(clean), exclude_exposed_and_uncertain=matched(certain))
+        if verified_results is not None:
+            verified_results.update(exclude_exposed=matched(delivered_pairs & clean),
+                                    exclude_exposed_and_uncertain=matched(delivered_pairs & certain))
+        if self_results is not None:
+            self_results.update(both_delivered_exclude_exposed=matched(both_delivered & clean),
+                                both_delivered_exclude_exposed_and_uncertain=matched(both_delivered & certain))
     template = {"protocol": plan["fingerprint"], "labels": {
         k: {**v, "question": index[v["item_id"]]["question"], "gold": index[v["item_id"]]["answer"],
             "decision": None, "reason": ""} for k, v in review_rows.items()}}

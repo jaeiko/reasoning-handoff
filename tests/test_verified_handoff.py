@@ -12,6 +12,7 @@ from handoff.controlled import (
 )
 from handoff.core import MODELS, atomic_json, digest, read_json
 from handoff.stage_queue import qualify, review_verified
+from handoff.stage_study import report, verified_handoff_metrics
 
 
 ITEM = {
@@ -19,6 +20,7 @@ ITEM = {
     "question": "Find the sum of the sizes of the two disjoint groups.", "answer": "13",
 }
 NEEDED = "The disjoint group sizes are 9 and 4."
+SELF_NEEDED = "The disjoint group sizes are 8 and 5."
 
 
 def config(provider, dataset="aime2025"):
@@ -112,12 +114,33 @@ def test_live_verifier_uses_completed_bindings_before_an_explanatory_definition(
 def test_tentative_values_and_incomplete_calculations_are_not_certificates():
     bindings = {**ITEM, "question": "Find $a+b+c$."}
     assert verified.certificate(bindings, "a = 3. c = 4. Let me try b = 5,") is None
+    assert verified.certificate(bindings, "a = 3. c = 4. This seems to suggest b = 5.") is None
     assert verified.certificate(ITEM, "Since I cannot simplify further, the sum is 6 + 7 =") is None
     assert verified.certificate(ITEM, "Since I cannot simplify further, the sum is 6 + 7") is None
     assert verified.certificate(ITEM, "Perhaps the final expression is 6 + 7.") is None
     assert verified.certificate(
         ITEM, "That was just a guess. The disjoint group sizes are 9 and 4.",
     )["derived"] == "13"
+
+
+@pytest.mark.parametrize(("question", "partial", "complete", "gold"), [
+    ("Find the number of values of $N$ for which the algorithm succeeds.",
+     "The total number of values in the failure residues is 2 * 4.",
+     "The number of successful values is 20 - 2 * 4.", "12"),
+    ("Find the number of ways to draw $6$ segments of equal lengths so that they form a matching.",
+     "In this case, for two cycles the total number is 2^2.",
+     "Across all lengths, the number of ways to draw the segments is 2^2 + 5.", "9"),
+])
+def test_scoped_counts_skip_a_subcase_and_stop_on_the_requested_total(question, partial, complete, gold):
+    item = {**ITEM, "question": question, "answer": gold}
+    tok = MockTokenizer()
+    watcher = verified.LiveVerifier(tok, MODELS["qwen3_8b"], item, lambda _: None)
+    trace = partial + "\n" + complete
+    assert verified.certificate(item, partial) is None
+    assert verified.certificate({**item, "answer": "999"}, trace)["derived"] == gold
+    emitted = "<think>\n" + trace + " "
+    assert first_stop(watcher, tok.encode(emitted + f"The answer is {gold}.")) == len(tok.encode(emitted))
+    assert verified.packet(watcher.selected, item, watcher.reason, trace)[1] == verified.ACCEPTED
 
 
 def test_gold_number_detection_preserves_unevaluated_division():
@@ -334,6 +357,29 @@ def test_intermediate_divisors_and_unrelated_geometry_are_not_finishable_targets
     )["derived"] == "588"
 
 
+def test_remainder_certificate_requires_the_requested_operand_and_modulus():
+    item = {**ITEM, "question": "Find the remainder when $N$ is divided by $1000$.", "answer": "16"}
+    probe = "Let me check for modulus 9. Let me compute x³ mod 9 for x from 0 to 8:\n0³"
+    assert verified.certificate(item, probe) is None
+    assert verified.certificate(item, "The final remainder mod 9 is 12 + 4.") is None
+    assert verified.certificate(item, "x mod 1000 = 12 + 4.") is None
+    assert verified.certificate(item, "The final remainder is 12 + 4.")["derived"] == "16"
+    assert verified.certificate(item, "N mod 1000 = 12 + 4.")["derived"] == "16"
+    derived = verified.certificate(item, "Therefore, N = 252 + 504 + 1260.")
+    assert derived["kind"] == "remainder_from_derived_total"
+    assert derived["derived"] == "16"
+
+
+def test_number_of_such_objects_binds_arithmetic_to_the_counted_object():
+    item = {**ITEM, "question": "Find the number of such colorings.", "answer": "82"}
+    shape = ("We need the total number of ways to color the segments. "
+             "Therefore, the total number of unit segments is 6 + 6.")
+    assert verified.certificate(item, shape) is None
+    assert verified.certificate(
+        item, shape + " The total number of valid colorings is 40 + 42.",
+    )["derived"] == "82"
+
+
 def test_live_polygon_area_cut_follows_the_requested_shoelace_difference():
     item = {**ITEM, "question": r"Find the area of heptagon $AFNBCEM$.", "answer": "588"}
     irrelevant = (
@@ -380,17 +426,21 @@ def test_live_polygon_area_cut_accepts_all_the_cyclic_terms_for_the_requested_sh
 
 
 @pytest.mark.parametrize("dataset", list(verified.DATASETS))
-def test_first_five_handoffs_and_direct_controls_precede_solo_generation(dataset):
-    cfg = validate(config("qwen3_8b", dataset))
+@pytest.mark.parametrize("self_stop", [False, True])
+def test_first_five_handoffs_and_direct_controls_precede_solo_generation(dataset, self_stop):
+    cfg = config("qwen3_8b", dataset)
+    if self_stop:
+        cfg["stage_self_stop"] = True
     items = [{**ITEM, "dataset": dataset, "id": f"{dataset}/test/{i}"} for i in range(6)]
     if dataset != "aime2025":
         for item in items:
             item.update(kind="choice", question="Find the area.\n(A) 12\n(B) 13", answer="B")
-    planned = plan_cases(cfg, items)
+    planned = plan_cases(validate(cfg), items)
     tags = [condition.get("stage_cut") for condition in planned]
     assert tags[:10] == [verified.METHOD, "no_hint"] * 5
-    assert len(planned) == 18
+    assert len(planned) == (24 if self_stop else 18)
     assert sum(condition["kind"] == "online_solo" for condition in planned) == 6
+    assert sum(condition["kind"] == "online_self" for condition in planned) == (6 if self_stop else 0)
 
 
 def test_unavailable_donor_traces_are_counted_without_stopping_the_experiment(tmp_path):
@@ -407,6 +457,25 @@ def test_unavailable_donor_traces_are_counted_without_stopping_the_experiment(tm
     assert monitor["consecutive_without_transfer"] == 0
 
 
+def test_handoff_accuracy_counts_only_confirmed_receipt():
+    delivered = {
+        "status": "completed", "evaluation": {"correct": False}, "transferred_text": NEEDED,
+        "stages": [{"name": "receiver_solve", "prompt": NEEDED + "\n</think>", "generation": {}}],
+        "cost": {"metrics_complete": True, "input_tokens": 150, "output_tokens": 50,
+                 "request_seconds": 1.5, "observed_pipeline_seconds": 2.0},
+    }
+    fallback = {**delivered, "evaluation": {"correct": True}, "transferred_text": "",
+                "used_no_hint_fallback": True, "stage_disposition": "answer_cue_before_verified_boundary"}
+    unavailable_receiver = {**delivered, "status": "unavailable", "stages": []}
+    results = verified_handoff_metrics([delivered, fallback, unavailable_receiver])
+    assert results["delivery_rate"] == 1 / 3
+    assert results["no_hint_fallbacks"] == 1
+    assert results["not_delivered_by_reason"] == {fallback["stage_disposition"]: 1, "unavailable": 1}
+    assert results["actual_handoffs"]["denominator"] == 1
+    assert results["actual_handoffs"]["protocol_correct"] == 0
+    assert results["actual_handoffs"]["mean_total_tokens"] == 200
+
+
 @pytest.mark.parametrize("decision", ["accepted", "rejected", "wrong_record"])
 def test_bidirectional_queue_waits_for_every_actual_content_review(tmp_path, monkeypatch, decision):
     roots = [tmp_path / model for model in ("qwen3_4b", "qwen3_8b")]
@@ -416,7 +485,7 @@ def test_bidirectional_queue_waits_for_every_actual_content_review(tmp_path, mon
     for root in roots:
         for name in names:
             (root / name).mkdir(parents=True)
-        atomic_json(root / "queue.json", {"stage_provider": root.name,
+        atomic_json(root / "queue.json", {"stage_provider": root.name, "revision": "test",
                     "stage_protocol": verified.PROTOCOL, "jobs": [{"name": name} for name in names]})
 
     def verify_job(path):
@@ -426,11 +495,16 @@ def test_bidirectional_queue_waits_for_every_actual_content_review(tmp_path, mon
         assert count == 2 * verified.FIRST_PAIRS
         return {"verified_records": [str(path)]}
 
-    def run_job(root, *, resume_verified=False):
-        started.append((root.name, resume_verified))
+    def run_job(root, _queue, job, status, state, *, resume_verified):
+        started.append((job["name"], root.name, resume_verified))
+        status["jobs"][job["name"]] = "complete" if resume_verified else "awaiting_semantic_review"
+        atomic_json(state, status)
+
+    order = [(name, root.name) for name in names for root in roots]
+    initial = [(*job, False) for job in order]
 
     def finish_reviews_after_wait(_seconds):
-        assert started == [(root.name, False) for root in roots]
+        assert started == initial
         with lock.open("a") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         jobs = [root / name for root in roots for name in names]
@@ -443,21 +517,24 @@ def test_bidirectional_queue_waits_for_every_actual_content_review(tmp_path, mon
 
     monkeypatch.setattr(stage_queue, "verify", verify_job)
     monkeypatch.setattr(stage_queue, "qualify", qualify_job)
-    monkeypatch.setattr(stage_queue, "run_queue", run_job)
+    monkeypatch.setattr(stage_queue, "revision", lambda: "test")
+    monkeypatch.setattr(stage_queue, "_run_queued_job", run_job)
     monkeypatch.setattr(stage_queue.time, "sleep", finish_reviews_after_wait)
     if decision == "accepted":
         stage_queue.run_bidirectional(roots, lock)
-        assert started == [(root.name, resume) for resume in (False, True) for root in roots]
+        assert started == initial + [(*job, True) for job in order]
     else:
         with pytest.raises(IntegrityError, match="did not pass content review"):
             stage_queue.run_bidirectional(roots, lock)
-        assert started == [(root.name, False) for root in roots]
+        assert started == initial
 
 
 @pytest.mark.parametrize("provider", ["qwen3_4b", "qwen3_8b"])
-@pytest.mark.parametrize("ready", [False, True])
+@pytest.mark.parametrize(("ready", "self_ready"), [
+    (False, None), (True, None), (True, True), (True, False), (False, True),
+])
 def test_verified_queue_requires_a_real_packet_and_preserves_receiver_contract(
-        tmp_path, monkeypatch, provider, ready):
+        tmp_path, monkeypatch, provider, ready, self_ready):
     original_generate = MockBackend.generate
     original_template = MockTokenizer.apply_chat_template
 
@@ -468,7 +545,11 @@ def test_verified_queue_requires_a_real_packet_and_preserves_receiver_contract(
     def generate(self, prompt, cap, *args, watch_thought=None, **kwargs):
         result = original_generate(self, prompt, cap, *args, **kwargs)
         if watch_thought is not None:
-            draft = NEEDED if ready else "One group count still has to be derived."
+            failure = "One group count still has to be derived."
+            if self.spec.key == provider:
+                draft = NEEDED if ready else failure
+            else:
+                draft = SELF_NEEDED if self_ready else failure
             raw = self.spec.opening + "\n" + draft + " The answer is 13."
             ids = self.tokenizer.encode(raw)
             ids = ids[:first_stop(watch_thought, ids)]
@@ -480,6 +561,8 @@ def test_verified_queue_requires_a_real_packet_and_preserves_receiver_contract(
     monkeypatch.setattr(MockTokenizer, "apply_chat_template", native_qwen)
     monkeypatch.setattr(MockBackend, "generate", generate)
     cfg = config(provider)
+    if self_ready is not None:
+        cfg["stage_self_stop"] = True
     atomic_json(tmp_path / "config.json", cfg)
     (tmp_path / "aime2025.jsonl").write_text(json.dumps(ITEM) + "\n")
     atomic_json(tmp_path / "aime2025.jsonl.meta.json", {"content_sha256": digest([ITEM])})
@@ -502,9 +585,45 @@ def test_verified_queue_requires_a_real_packet_and_preserves_receiver_contract(
         qualification = qualify(path, 2)
         assert qualification["verified_records"] == [handoff["record_digest"]]
         assert qualification["initial_results"][verified.METHOD]["delivered_hints"] == 1
+        assert qualification["verified_handoff"]["actual_handoffs"]["denominator"] == 1
         review_verified(path, "Both disjoint counts are known; only addition remains.")
         assert read_json(path / "semantic-review.json")["protocol"] == plan["fingerprint"]
     else:
         assert handoff["used_no_hint_fallback"]
         with pytest.raises(IntegrityError, match="No verified hint reached"):
             qualify(path, 2)
+
+    run(path, "mock", resume=True)
+    result, labels = report(path)
+    assert result["fully_paired_item_seeds"] == 1
+    verified_results = result["verified_handoff"]
+    assert verified_results["fully_paired_item_seeds"] == int(ready)
+    assert verified_results["no_hint_fallbacks"] == int(not ready)
+    comparison = verified_results["fully_paired_actual_handoffs"]
+    expected = {verified.METHOD, "solo_full", "no_hint"}
+    if self_ready is not None:
+        expected.add("self_stop")
+        own_condition, = (c for c in plan["cases"] if c["kind"] == "online_self")
+        assert own_condition["provider"] == own_condition["receiver"] == receiver["model"]
+        assert own_condition["seed"] == handoff["condition"]["seed"]
+        own = Journal(path, plan, "mock").get(own_condition)
+        assert own["stages"][0]["model"] == own["stages"][1]["model"] == receiver["model"]
+        assert own["stages"][1]["prompt"].endswith(STOP_INSTRUCTION + "\n</think>\n\n")
+        assert own.get("transferred_text", "") == (SELF_NEEDED if self_ready else "")
+        assert own["cost"]["input_tokens"] == sum(s["input_tokens"] for s in own["stages"])
+        assert own["cost"]["output_tokens"] == sum(s["generation"]["output_tokens"] for s in own["stages"])
+        assert result["self_stop"]["delivered"] == int(self_ready)
+        assert result["self_stop"]["both_delivered_item_seeds"] == int(ready and self_ready)
+        both = result["self_stop"]["both_delivered"]
+        assert all(m["denominator"] == 1 if ready and self_ready else m is None for m in both.values())
+    assert set(comparison) == expected
+    assert all(m["denominator"] == 1 if ready else m is None for m in comparison.values())
+    if ready:
+        for label in labels["labels"].values():
+            label.update(decision="exposed", reason="Test the reviewed cohort filter.")
+        review = path / "exposure-review.json"
+        atomic_json(review, labels)
+        reviewed = report(path, review)[0]
+        assert all(m is None for m in reviewed["verified_handoff"]["exclude_exposed"].values())
+        if self_ready is not None:
+            assert all(m is None for m in reviewed["self_stop"]["both_delivered_exclude_exposed"].values())

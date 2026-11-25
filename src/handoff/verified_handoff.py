@@ -55,10 +55,10 @@ REQUESTED_EXPRESSION = re.compile(
 )
 STATEMENT_BREAK = re.compile(r"(?<=[.!?])\s+|\n+")
 TENTATIVE_STATEMENT = re.compile(
-    r"\b(?:let(?: me|['’]s) (?:try|guess|assume)|(?:just|only) (?:a|an) (?:guess|assumption)"
+    r"\b(?:let(?: me|['’]s) (?:try|test|guess|assume)|(?:just|only) (?:a|an) (?:guess|assumption)"
     r"|(?:this|that|it) is (?:still )?speculative"
     r"|I (?:still )?can(?:not|['’]t) (?:simplify|determine|derive|compute)\b"
-    r"|maybe|perhaps)\b", re.I,
+    r"|seems? to (?:be|suggest|imply)|maybe|perhaps)\b", re.I,
 )
 RESULT_LIST = re.compile(
     r"\b(?P<role>bases|integers|roots|solutions|sizes|values|numbers)(?:\s+[a-z])?"
@@ -107,6 +107,18 @@ CONSTRAINED_COUNT = re.compile(
     r"[^?]*?\bsuch that\s+[^?]*?\b(?:is|are)\s+(?P<predicate>[a-z]+)\s*\?",
     re.I,
 )
+COUNTED_ACTION = re.compile(
+    r"\bnumber of ways to [a-z]+\s+(?:(?:the|an?|\d+)\s+)*(?P<object>[a-z]+)\b[^.!?]*\bso that\b",
+    re.I,
+)
+COUNTED_OUTCOME = re.compile(
+    r"\bnumber of (?:values|integers|cases)\b[^.!?]*\bfor which\b[^.!?]*\b(succeed|fail)s?\s*[.!?]?\s*$",
+    re.I,
+)
+OUTCOME_WORDS = {
+    "succeed": r"\b(?:succeed|success)\w*\b",
+    "fail": r"\bfail\w*\b",
+}
 ATTAINED_BOUND = re.compile(
     r"\b(?:upper |lower )?bound (?:is|can be) (?:attained|achieved|realized)"
     r"\s+(?:by|when)\s+[^.!?\n]+"
@@ -522,7 +534,19 @@ def certificate(item, text):
             return None
         if count := CONSTRAINED_COUNT.search(question):
             return extremal_count_certificate(item, count, tail, context, expression)
+        counted = re.search(r"\bnumber of such ([a-z]+)\b", request) or COUNTED_ACTION.search(
+            normalize_math(target_text),
+        )
+        if counted:
+            noun = counted[1].removesuffix("s")
+            if not re.search(r"\b" + re.escape(noun) + r"s?\b", context, re.I):
+                return None
+        if outcome := COUNTED_OUTCOME.search(request):
+            if not re.search(OUTCOME_WORDS[outcome[1]], context, re.I):
+                return None
         words = [pattern for key, pattern in TARGET_WORDS.items() if re.search(r"\b"+key+r"\b", request)]
+        if outcome:
+            words.append(r"\b(?:number|count) of\b")
         if (item["kind"] == "choice" and (
                 counted := re.search(r"\btotal\s+number\s+of\s+([a-z]+)\b", request))):
             words.append(r"\btotal\s+" + re.escape(counted[1]) + r"\b")
@@ -530,13 +554,26 @@ def certificate(item, text):
             words.append(TARGET_WORDS["number"])
         if "mean" in request:
             words.append(r"(?:μ|\\mu|\bmu\b)\s*=")
-        modulo = re.search(r"remainder when\s*\$?([A-Za-z]\w*)\$?\s+is divided by\s+\$?(\d+)",
+        modulo = re.search(r"remainder when\s*\$?([A-Za-z]\w*)\$?\s+is divided by\s+\$?(\d+)\b",
                            target_text, re.I)
-        if modulo and re.search(r"\b" + re.escape(modulo.group(1)) + r"\s+(?:is|=)?\s*$", context):
-            divisor = modulo.group(2)
-            if derived := eligible(f"({expression})%{divisor}", item):
-                return {"kind": "remainder_from_derived_total", "expression": f"({expression})%{divisor}",
+        if modulo:
+            variable, divisor = modulo.groups()
+            variable = r"\b" + re.escape(variable) + r"\b"
+            mod_operator = r"(?:%|(?i:\bmod(?:ulo)?\b))\s*"
+            if re.search(variable + r"\s*(?:is\b|=)\s*$", context):
+                expression = f"({expression})%{divisor}"
+                kind = "remainder_from_derived_total"
+            else:
+                specified = re.findall(mod_operator + r"(\d+)", context + " " + expression)
+                requested = re.search(r"\b(?:requested|final)\s+remainder\b", context, re.I)
+                named_operand = re.search(variable + r"\s*" + mod_operator + divisor + r"\b", context)
+                if not (named_operand or requested) or any(value != divisor for value in specified):
+                    return None
+                kind = "unevaluated_target_expression"
+            if derived := eligible(expression, item):
+                return {"kind": kind, "expression": expression,
                         "source": "\n".join(tail.splitlines()[-3:]), "derived": derived}
+            return None
         target_equation = target_math and re.sub(r"\s+", "", target_math) in re.sub(r"\s+", "", context)
         aligned = (bool(re.search(r"\barea\b", context, re.I)) and (
             bool(re.search(r"\b" + shape.group(1) + r"\b", context, re.I))
