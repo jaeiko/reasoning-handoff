@@ -3,13 +3,19 @@
 from .core import digest
 
 
+def solo_conditions(config):
+    if config.get("nothinking_baseline"):
+        return ("solo_on", "solo_off", "solo_nothinking")
+    return ("solo_on", "solo_off")
+
+
 def planned_cases(config, items, provider=None, receiver=None):
     cases = []
     for item in items:
         for seed in config["seeds"]:
             base = {"item_id": item["id"], "dataset": item["dataset"], "seed": seed}
             if provider is not None:
-                for condition, budget in [("solo_on", None), ("solo_off", None)] + [
+                for condition, budget in [(kind, None) for kind in solo_conditions(config)] + [
                     ("handoff", n) for n in config["online_provider_budgets"]
                 ]:
                     cases.append(
@@ -32,7 +38,7 @@ def planned_cases(config, items, provider=None, receiver=None):
                     )
                 continue
             for target in config["models"]:
-                for condition in ("solo_on", "solo_off"):
+                for condition in solo_conditions(config):
                     cases.append(
                         {
                             **base,

@@ -11,7 +11,7 @@ from .core import MODELS, atomic_json, cut_trace, digest, parse_trace, read_json
 from .exposure import exposure_audit
 
 
-SOLOS = ("solo_on", "solo_off")
+SOLOS = ("solo_on", "solo_off", "solo_nothinking")
 
 
 def file_sha(path):

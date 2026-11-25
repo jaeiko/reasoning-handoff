@@ -8,6 +8,7 @@ from pathlib import Path
 from .backend import MockTokenizer
 from .core import (
     CONTROL_MARKERS,
+    NOTHINKING_PREFILL,
     ModelSpec,
     atomic_json,
     digest,
@@ -144,7 +145,7 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
             item = items[row["item_id"]]
             if prompt_version == 3 and not manifest["synthetic"]:
                 timing_fields = []
-                if row["condition"] in ("solo_on", "solo_off"):
+                if row["condition"] in ("solo_on", "solo_off", "solo_nothinking"):
                     timing_fields = ["solo_request_seconds", "solo_prompt_seconds", "trace_parse_seconds"]
                 elif row["condition"] in ("handoff", "self"):
                     timing_fields = ["handoff_processing_seconds"]
@@ -187,6 +188,17 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                     issue("thinking_mode", "기록의 thinking 설정이 조건과 다릅니다", path)
                 if question_prompt(item, prompt_version) not in prompt:
                     issue("question_prompt", "원본 질문이 프롬프트와 다릅니다", path)
+                if row["condition"] in ("solo_nothinking", "online_solo_nothinking"):
+                    expected_box = (f"<think>\n{NOTHINKING_PREFILL}\n</think>\n\n"
+                                    if spec.family.startswith("qwen") else
+                                    spec.opening + NOTHINKING_PREFILL + spec.closing)
+                    if (not manifest["config"].get("nothinking_baseline") or not prompt.endswith(expected_box)
+                            or row.get("prefix") or row.get("donor_generation")):
+                        issue("nothinking_prefill", "단독 NoThinking 더미 문장 또는 제공 모델 기록이 잘못됐습니다", path)
+                if (manifest["config"].get("nothinking_baseline") and spec.family.startswith("qwen")
+                        and row["condition"] in ("solo_off", "online_solo_off")
+                        and not prompt.endswith("<think>\n\n</think>\n\n")):
+                    issue("solo_off_prefill", "Qwen 단독 OFF의 빈 thinking 블록이 다릅니다", path)
                 if len(gen["ids"]) != gen["output_tokens"]:
                     issue("output_tokens", "실제 토큰 ID 개수와 출력 길이가 다릅니다", path)
                 if manifest["config"].get("fit_context") and not manifest["synthetic"]:
@@ -279,7 +291,7 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                     if prompt_version >= 2:
                         for cut in row.get("cuts", {}).values():
                             if "error" not in cut and cut.get("exposure") != exposure_audit(
-                                cut["text"], item["answer"], item["kind"]
+                                cut["text"], item["answer"], item["kind"], version=manifest.get("exposure_detector_version", 2)
                             ):
                                 issue("exposure", "제공 cut의 노출 탐지 근거가 원문과 다릅니다", path)
             else:
@@ -358,7 +370,8 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                         path,
                     )
                 if prompt_version >= 2:
-                    expected_exposure = exposure_audit(prefix["text"], item["answer"], item["kind"])
+                    expected_exposure = exposure_audit(prefix["text"], item["answer"], item["kind"],
+                                                       version=manifest.get("exposure_detector_version", 2))
                     if row.get("exposure") != expected_exposure or row.get(
                         "gold_surface_match"
                     ) is not expected_exposure["gold_surface_match"]:

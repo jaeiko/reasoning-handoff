@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .audit import audit_run, trace_from_raw
 from .core import ModelSpec, atomic_json, digest, read_json
-from .plan import planned_cases
+from .plan import planned_cases, solo_conditions
 
 
 def paired_bootstrap(differences, repetitions=5000, seed=1729):
@@ -73,7 +73,10 @@ def paired_comparison(records, baselines, seeds, excluded_item_ids=frozenset(), 
     stats = paired_bootstrap(
         [statistics.mean(int(b) - int(a) for _, a, b in pairs) for pairs in complete]
     )
-    if stats and item_groups:
+    clustered = set(complete_ids).intersection(item_groups or {})
+    if clustered and len(clustered) != len(complete_ids):
+        raise ValueError("같은 비교 집합에 퍼즐 묶음 ID가 일부만 기록됐습니다")
+    if stats and clustered:
         clusters = defaultdict(list)
         for item_id in complete_ids:
             clusters[item_groups[item_id]].append(statistics.mean(
@@ -243,7 +246,8 @@ def summarize(directory, allow_synthetic=False):
             "invalid_source": sum(r["status"] != "completed" for r in records),
             "accuracy": accuracy_unfiltered,
             "accuracy_unfiltered": accuracy_unfiltered,
-            "accuracy_excluding_gold_surface_match": accuracy_filtered,
+            "accuracy_excluding_gold_surface_match": (accuracy_filtered if condition in (
+                "handoff", "self", "online_handoff") else None),
             # 완료 기록만 집계. invalid_source 기록은 생성이 없으므로 율 계산에서 제외한다.
             "strict_answer_only_rate": statistics.mean(
                 r["evaluation"].get("strict_answer_only", False)
@@ -352,13 +356,12 @@ def summarize(directory, allow_synthetic=False):
             for field in ("input_tokens", "output_tokens"):
                 values = [source[field] for source in sources if source.get(field) is not None]
                 row["mean_offline_provider_" + field] = statistics.mean(values) if values else None
-            costs = [
-                source["generation_seconds"] + (
-                    record.get("generation", {}).get("generation_seconds") or 0
-                )
-                for record, source in zip(records, sources)
-                if source.get("generation_seconds") is not None
-            ]
+            costs = []
+            for record, source in zip(records, sources):
+                receiver_time = (record["generation"].get("generation_seconds")
+                                 if record.get("generation") else 0)
+                if source.get("generation_seconds") is not None and receiver_time is not None:
+                    costs.append(source["generation_seconds"] + receiver_time)
             row["mean_offline_uncached_generation_seconds"] = (
                 statistics.mean(costs) if costs else None
             )
@@ -378,12 +381,14 @@ def summarize(directory, allow_synthetic=False):
                 processing = record.get("handoff_processing_seconds")
                 receiver_duration = record.get("receiver_request_seconds")
                 if record["status"] != "completed":
-                    receiver_duration = record.get("failed_receiver_request_seconds", 0)
-                if duration is not None and processing is not None and receiver_duration is not None:
-                    requests.append(duration + processing + receiver_duration
-                                    + (source_record.get("trace_parse_seconds") or 0)
-                                    + (source_record.get("cut_processing_seconds") or {}).get(
-                                        str(record["ratio"]), 0))
+                    receiver_duration = (record.get("failed_receiver_request_seconds")
+                                         if record.get("reason") == "receiver_context_limit" else 0)
+                # Rebuilt cuts retain the original run's timing, for a different cut.
+                cut_times = {} if source_record.get("generation_origin") else source_record.get("cut_processing_seconds")
+                parts = (duration, source_record.get("trace_parse_seconds"),
+                         (cut_times or {}).get(str(record["ratio"])), processing, receiver_duration)
+                if all(part is not None for part in parts):
+                    requests.append(sum(parts))
             row["mean_offline_uncached_request_seconds"] = statistics.mean(requests) if requests else None
             row["offline_uncached_request_n"] = len(requests)
             row["offline_request_time_scope"] = (
@@ -394,7 +399,7 @@ def summarize(directory, allow_synthetic=False):
                 totals = [(r.get("donor_generation") or {}).get(field, 0)
                           + (r.get("generation") or {}).get(field, 0) for r in records]
                 row["mean_online_total_" + field] = statistics.mean(totals) if totals else None
-        if condition in ("solo_on", "solo_off"):
+        if condition in ("solo_on", "solo_off", "solo_nothinking"):
             requests = [r["solo_request_seconds"] for r in records
                         if r.get("solo_request_seconds") is not None]
             row["mean_solo_request_seconds"] = statistics.mean(requests) if requests else None
@@ -420,10 +425,10 @@ def summarize(directory, allow_synthetic=False):
         )
         row["prefix_budget_ok"] = row["prefix_budget_exceeded"] == 0 if prefixes else None
         if condition in ("handoff", "self", "online_handoff") and not ungraded and complete_group:
-            for mode in ("off", "on"):
+            for solo in solo_conditions(manifest["config"]):
                 baseline_key = (
                     dataset,
-                    "online_solo_" + mode if online else "solo_" + mode,
+                    "online_" + solo if online else solo,
                     provider if online else None,
                     receiver,
                     None,
@@ -434,9 +439,9 @@ def summarize(directory, allow_synthetic=False):
                     baseline_key, set()
                 ):
                     continue
-                row["paired_vs_solo_" + mode] = paired_comparison(
+                row["paired_vs_" + solo] = paired_comparison(
                     records, baselines, seeds, item_groups=item_groups or None)
-                row["paired_excluding_gold_surface_match_vs_solo_" + mode] = paired_comparison(
+                row["paired_excluding_gold_surface_match_vs_" + solo] = paired_comparison(
                     records, baselines, seeds, exposed_item_ids, item_groups=item_groups or None
                 )
         output.append(row)
