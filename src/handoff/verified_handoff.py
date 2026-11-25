@@ -15,7 +15,6 @@ METHOD = "verified_handoff"
 STOPS = {METHOD: None}
 OPEN = ""
 ACCEPTED = "accepted_verified_pre_answer"
-MAX_CONSECUTIVE_NO_TRANSFER = 3
 FIRST_PAIRS = 5
 DATASETS = {"aime2025": 30, "mmlupro": 24, "supergpqa": 24}
 OPTION = re.compile(r"(?m)^\(([A-Z])\)[ \t]+(.+)$")

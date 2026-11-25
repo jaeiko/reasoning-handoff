@@ -8,7 +8,7 @@ from handoff import verified_handoff as verified
 from handoff import stage_queue
 from handoff.backend import MockBackend, MockTokenizer
 from handoff.controlled import (
-    IntegrityError, Journal, STOP_INSTRUCTION, audit, plan_cases, prepare, run, validate,
+    IntegrityError, Journal, STOP_INSTRUCTION, audit, monitor_live_handoff, plan_cases, prepare, run, validate,
 )
 from handoff.core import MODELS, atomic_json, digest, read_json
 from handoff.stage_queue import qualify, review_verified
@@ -260,6 +260,20 @@ def test_first_five_handoffs_and_direct_controls_precede_solo_generation(dataset
     assert tags[:10] == [verified.METHOD, "no_hint"] * 5
     assert len(planned) == 18
     assert sum(condition["kind"] == "online_solo" for condition in planned) == 6
+
+
+def test_unavailable_donor_traces_are_counted_without_stopping_the_experiment(tmp_path):
+    monitor = {"attempted": 0, "delivered": 0, "consecutive_without_transfer": 0}
+    row = {"condition": {"stage_cut": verified.METHOD}, "record_digest": "example",
+           "stage_disposition": "no_verified_boundary"}
+    for _ in range(4):
+        monitor_live_handoff(tmp_path, row, monitor)
+    reported = read_json(tmp_path / "handoff-verification-progress.json")
+    assert reported["attempted"] == reported["consecutive_without_transfer"] == 4
+    assert reported["delivered"] == 0
+    monitor_live_handoff(tmp_path, {**row, "transferred_text": NEEDED}, monitor)
+    assert monitor["attempted"] == 5 and monitor["delivered"] == 1
+    assert monitor["consecutive_without_transfer"] == 0
 
 
 @pytest.mark.parametrize("decision", ["accepted", "rejected", "wrong_record"])

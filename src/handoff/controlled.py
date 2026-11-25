@@ -519,7 +519,6 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
             "boundary": "first_verified_sentence_or_expression_before_final_answer",
             "cost": "symbolic_verification_wall_time_charged_no_model_tokens",
             "qualification_pairs": verified_handoff.FIRST_PAIRS,
-            "max_consecutive_failed_handoffs": verified_handoff.MAX_CONSECUTIVE_NO_TRANSFER,
         }
     if reference is not None:
         source_results = "verified_reference_controls_and_tag_only" if reuse_tag_only else "verified_reference_controls"
@@ -1494,7 +1493,7 @@ def hardware_probes(directory, plan, config, models, backend, items=()):
                 raise
 
 
-def monitor_live_handoff(directory, row, monitor, *, enforce=True):
+def monitor_live_handoff(directory, row, monitor):
     if row["condition"].get("stage_cut") != verified_handoff.METHOD:
         return
     received = bool(row.get("transferred_text"))
@@ -1504,8 +1503,6 @@ def monitor_live_handoff(directory, row, monitor, *, enforce=True):
     monitor.update(at=now(), condition=row["condition"], record=row["record_digest"],
                    last_outcome=row.get("stage_disposition"))
     atomic_json(directory / "handoff-verification-progress.json", monitor)
-    if enforce and monitor["consecutive_without_transfer"] >= verified_handoff.MAX_CONSECUTIVE_NO_TRANSFER:
-        raise IntegrityError("Repeated live handoffs without an actual verified trace. Inspect the saved cases.")
 
 
 def run(directory, backend="transformers", *, resume=False, max_cases=None):
@@ -1573,13 +1570,13 @@ def run(directory, backend="transformers", *, resume=False, max_cases=None):
             for condition in plan["cases"]:
                 if existing := journal.get(condition):
                     if stage_protocol(config) is verified_handoff:
-                        monitor_live_handoff(directory, existing, monitor, enforce=False)
+                        monitor_live_handoff(directory, existing, monitor)
                     continue
                 if shutil.disk_usage(directory).free < 512 * 1024**2:
                     raise OSError("결과 보존 공간이 512 MiB 미만이므로 다음 문항 전에 중단합니다")
                 row = execute(journal, condition, index[condition["item_id"]], config, models)
                 if stage_protocol(config) is verified_handoff:
-                    monitor_live_handoff(directory, row, monitor, enforce=max_cases is None)
+                    monitor_live_handoff(directory, row, monitor)
                 done += 1
                 if done % 50 == 0:
                     atomic_json(directory / "progress.json", {"at_utc": now(), "last_condition": condition,
