@@ -91,6 +91,23 @@ def test_gold_number_detection_preserves_unevaluated_division():
     assert not verified.gold_surface(ITEM, "The requested sum is 39/3.")
 
 
+@pytest.mark.parametrize(("question", "choices", "statement"), [
+    ("What does the electricity cost?", "(A) 10 cents\n(B) 6 cents",
+     "So the total cost is 1.2 kWh × 5 cents/kWh."),
+    ("What are the bank's actual reserves?", "(A) $50,000\n(B) $60,000",
+     "The actual reserves would be 50,000 (required) + 10,000 (excess)."),
+    ("Whatis the total number of straws used?", "(A) 45\n(B) 60",
+     "So total straws would be 45 + 15."),
+])
+def test_final_choice_arithmetic_can_include_units_annotations_or_a_counted_object(question, choices, statement):
+    item = {"dataset": "mmlupro", "kind": "choice", "answer": "B", "question": question + "\n" + choices}
+    assert verified.certificate(item, statement)["derived"] == "B"
+    assert not verified.gold_surface(item, statement)
+    if "kWh" in statement:
+        assert verified.certificate(item, statement.replace("/kWh", "/Wh")) is None
+        assert verified.certificate(item, statement.replace("cents", "dollars")) is None
+
+
 @pytest.mark.parametrize("dataset", ["mmlupro", "supergpqa"])
 def test_calculation_choices_require_unique_mapping_and_hide_the_chosen_option(dataset):
     item = {"dataset": dataset, "kind": "choice", "answer": "B",

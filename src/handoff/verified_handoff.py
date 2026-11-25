@@ -96,6 +96,12 @@ SHAPES = r"triangle|quadrilateral|rectangle|parallelogram|trapezoid|polygon|hept
 AREA_TARGET = re.compile(rf"\barea\s+of\s+(?:the\s+)?({SHAPES})(?:\s+\$?((?-i:[A-Z]{{2,}}))\b)?", re.I)
 NAMED_SHAPE = re.compile(rf"\b({SHAPES})\s+\$?((?-i:[A-Z](?:[-–]?[A-Z]){{2,}}))\b", re.I)
 SHOELACE_DIFFERENCE = re.compile(r"\b(sum_?1|s_?1)\s*-\s*(sum_?2|s_?2)\s*=", re.I)
+ANNOTATED_AMOUNT = re.compile(r"(?<=\d)\s+\((?:required|excess|initial|extra|additional)\)", re.I)
+PRICE_RATE_PRODUCT = re.compile(
+    r"(?P<quantity>\d+(?:\.\d+)?)\s*(?P<unit>kWh|Wh|hours?|miles?|km)\b\s*\*\s*"
+    r"(?P<rate>\d+(?:\.\d+)?)\s*(?P<currency>cents?|dollars?)\s*(?:/|per\s+)\s*(?P=unit)\b",
+    re.I,
+)
 NUMERIC_TAIL = re.compile(
     rf"(?<!\w)((?:{FUNCTION}|[0-9(+\-])(?:{FUNCTION}|[0-9+*/%().,\-\s]|[eE](?=[+-]?\d))*)$"
 )
@@ -243,6 +249,20 @@ def eligible(expression, item, bindings=None):
     return matches[0] if len(matches) == 1 else None
 
 
+def normalize_choice_calculation(excerpt, item):
+    excerpt = ANNOTATED_AMOUNT.sub("", excerpt)
+    match = PRICE_RATE_PRODUCT.search(excerpt)
+    if match is None:
+        return excerpt
+    unit = match["currency"].lower().rstrip("s")
+    denominated = re.compile(r"\b" + unit + r"s?[.]?$", re.I)
+    choices = [choice.strip() for choice in options(item).values()]
+    if choices and all(denominated.search(choice) or (unit == "dollar" and choice.startswith("$"))
+                       for choice in choices):
+        return excerpt[:match.start()] + f'{match["quantity"]} * {match["rate"]}' + excerpt[match.end():]
+    return excerpt
+
+
 def named_shoelace_scope(trace, shape):
     if not shape.group(2) or "shoelace" not in trace.lower():
         return ""
@@ -309,6 +329,8 @@ def certificate(item, text):
     statements = re.split(r"(?<=[.!?])\s+", lines[-1])
     statement = statements[-1]
     excerpt = normalize_math(statement).rstrip(" \t\n.!?;,")
+    if item["kind"] == "choice":
+        excerpt = normalize_choice_calculation(excerpt, item)
     shape = AREA_TARGET.search(target_text)
     scope = named_shoelace_scope(tail, shape) if shape else ""
     if scope and (proof := shoelace_certificate(item, scope, excerpt)):
@@ -327,6 +349,9 @@ def certificate(item, text):
             elif len(lines) > 1:
                 context = normalize_math(lines[-2])
         words = [pattern for key, pattern in TARGET_WORDS.items() if re.search(r"\b"+key+r"\b", request)]
+        if (item["kind"] == "choice" and (
+                counted := re.search(r"\btotal\s+number\s+of\s+([a-z]+)\b", request))):
+            words.append(r"\btotal\s+" + re.escape(counted[1]) + r"\b")
         if re.search(r"\bhow many\b", question, re.I):
             words.append(TARGET_WORDS["number"])
         if "mean" in request:
