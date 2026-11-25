@@ -174,6 +174,40 @@ def test_counting_cannot_be_stopped_by_arithmetic_describing_a_listed_option():
     assert verified.packet(trace, item, "ready", trace)[1] == verified.ACCEPTED
 
 
+def test_constrained_extremum_requires_the_counted_property_and_an_attained_bound():
+    item = {
+        "dataset": "supergpqa", "kind": "choice", "answer": "J",
+        "question": r"At most how many ordered triples of points $(A,B,C)$ exist such that $\angle ABC$ is obtuse?"
+                    "\n(A) 585\n(J) 572",
+    }
+    draft = ("Let me check the total number of ordered triples: 13*12*11 = 1716. "
+             "But the number of ordered triples where B is the middle point is 13*12*11 / 3.")
+    target = "The maximum number of obtuse ordered triples is 2 * C(13, 3)."
+    bound = "Each triangle has at most one obtuse angle and contributes at most two endpoint orderings."
+    attainment = ("The upper bound is attained by placing all points on a short circular arc, "
+                  "where every middle point makes an obtuse angle with the two endpoints.")
+    assert verified.certificate(item, draft) is None
+    assert verified.certificate(item, bound + "\n" + target) is None
+    for provisional in ("Can the upper bound be attained by choosing these points?",
+                        "The upper bound is not attained by choosing these points."):
+        assert verified.certificate(item, bound + "\n" + provisional + "\n" + target) is None
+    assert verified.certificate(item, attainment + "\n" + draft) is None
+    assert verified.certificate(item, attainment + "\n" + target.replace("obtuse ", "")) is None
+
+    trace = "\n".join((draft, bound, attainment, target))
+    tok = MockTokenizer()
+    watcher = verified.LiveVerifier(tok, MODELS["qwen3_8b"], item, lambda _: None)
+    actual = "<think>\n" + trace
+    assert first_stop(watcher, tok.encode(actual + " The answer is option J.")) == len(tok.encode(actual))
+    assert watcher.selected == trace
+    proof = watcher.events[0]["proof"]
+    assert proof["kind"] == "attained_constrained_count"
+    assert proof["attainment"] == attainment
+    assert proof["derived"] == "J"
+    assert verified.certificate({**item, "answer": "A"}, trace) == proof
+    assert verified.packet(trace, item, watcher.reason, trace)[1] == verified.ACCEPTED
+
+
 def test_geometry_vertex_does_not_stop_choice_reasoning_before_the_calculation():
     item = {
         "dataset": "supergpqa", "kind": "choice", "answer": "C",

@@ -90,6 +90,18 @@ TARGET_WORDS = {
     "largest": r"\b(?:maximum|maximal|largest|greatest)\b",
 }
 GENERIC_TARGET = r"\b(?:requested|desired|final (?:expression|value|calculation)|answer)\b"
+CONSTRAINED_COUNT = re.compile(
+    r"\bat (?P<direction>most|least) how many\s+"
+    r"(?P<counted>(?:un)?ordered (?:pairs|triples|quadruples))"
+    r"[^?]*?\bsuch that\s+[^?]*?\b(?:is|are)\s+(?P<predicate>[a-z]+)\s*\?",
+    re.I,
+)
+ATTAINED_BOUND = re.compile(
+    r"\b(?:upper |lower )?bound (?:is|can be) (?:attained|achieved|realized)"
+    r"\s+(?:by|when)\s+[^.!?\n]+"
+    r"|[^.!?\n]+\b(?:attains|achieves|realizes) (?:the|this|that) (?:upper |lower )?bound\b",
+    re.I,
+)
 POSITIVE_THRESHOLD = re.compile(
     r"\b(?:smallest|least|minimal)\s+(?:(?:positive\s+)?integer\s+)?(?P<variable>[a-z])\s+"
     r"(?:such that|for which|where)\s+(?P<expression>.+?)\s*(?P<relation>>=?)\s*"
@@ -404,6 +416,27 @@ def declares_requested_quantity(trace, context, request):
     return noun in TARGET_WORDS and re.search(r"\b" + noun + r"\b", request) is not None
 
 
+def extremal_count_certificate(item, count, tail, context, expression):
+    extremum = "maximum" if count["direction"].lower() == "most" else "minimum"
+    counted = r"\b" + re.escape(count["counted"]) + r"\b"
+    predicate = r"\b" + re.escape(count["predicate"]) + r"\b"
+    if not all(re.search(term, context, re.I) for term in (TARGET_WORDS[extremum], counted, predicate)):
+        return None
+    # An extremal count requires an admissible construction attaining the bound.
+    # A calculation that counts the objects without their required property can
+    # produce an available answer choice even when the derivation is incomplete.
+    attainment = None
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", tail[-1600:]):
+        if sentence.endswith("?") or re.search(r"\b(?:cannot|could not|not|impossible)\b", sentence, re.I):
+            continue
+        if ATTAINED_BOUND.search(sentence):
+            attainment = sentence.strip()
+    if attainment and (derived := eligible(expression, item)):
+        return {"kind": "attained_constrained_count", "expression": expression,
+                "source": "\n".join(tail.splitlines()[-3:]), "attainment": attainment, "derived": derived}
+    return None
+
+
 def certificate(item, text):
     question = OPTION.split(item["question"], maxsplit=1)[0]
     target_text = REQUEST.split(question)[-1]
@@ -470,6 +503,8 @@ def certificate(item, text):
         # Re-expressing a listed option is not a derivation of the requested quantity.
         if item["kind"] == "choice" and OPTION_REFERENCE.search(context):
             return None
+        if count := CONSTRAINED_COUNT.search(question):
+            return extremal_count_certificate(item, count, tail, context, expression)
         words = [pattern for key, pattern in TARGET_WORDS.items() if re.search(r"\b"+key+r"\b", request)]
         if (item["kind"] == "choice" and (
                 counted := re.search(r"\btotal\s+number\s+of\s+([a-z]+)\b", request))):
