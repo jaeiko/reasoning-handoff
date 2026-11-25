@@ -173,6 +173,29 @@ def test_answer_to_small_example_does_not_end_numeric_choice_reasoning():
     assert verified.answer_cue(ITEM, "The answer is 1.")
 
 
+def test_smallest_positive_integer_uses_the_completed_threshold_before_option_evaluation():
+    item = {
+        "dataset": "supergpqa", "kind": "choice", "answer": "C",
+        "question": "Given a positive integer $x$, determine the smallest $x$ such that $|d''_x(0)| > 13357$."
+                    "\n(A) 32\n(B) 33\n(C) 34\n(D) 35",
+    }
+    setup = "The absolute second derivative is the sum of squares from 1 to x.\n"
+    inequality = "I need to find the smallest x such that x(x + 1)(2x + 1)/6 > 13357."
+    prefix = setup + inequality
+    tok = MockTokenizer()
+    watcher = verified.LiveVerifier(tok, MODELS["qwen3_4b"], item, lambda _: None)
+    actual = "<think>\n" + prefix + " "
+    assert first_stop(watcher, tok.encode(actual + "Now evaluate the choices, including 34.")) == len(tok.encode(actual))
+    assert watcher.selected == prefix
+    assert watcher.events[0]["proof"]["derived"] == "C"
+    assert verified.packet(prefix, item, "ready", prefix)[1] == verified.ACCEPTED
+    assert verified.certificate(item, setup) is None
+    assert verified.certificate(item, prefix.replace("13357", "13358")) is None
+    assert verified.certificate(item, prefix.replace("2x", "2y")) is None
+    assert verified.certificate(item, prefix.replace("x(x + 1)(2x + 1)/6", "|d''_x(0)|")) is None
+    assert verified.certificate({**item, "question": item["question"].replace("(C) 34", "(C) 30")}, prefix) is None
+
+
 def test_symbolic_choice_needs_every_numeric_binding():
     item = {"dataset": "supergpqa", "kind": "choice", "answer": "C",
             "question": r"Find $\lfloor \frac{S}{10^{n-2}}\rfloor$" + "\n(A) 19\n(B) 21\n(C) 20"}

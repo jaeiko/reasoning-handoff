@@ -90,6 +90,11 @@ TARGET_WORDS = {
     "largest": r"\b(?:maximum|maximal|largest|greatest)\b",
 }
 GENERIC_TARGET = r"\b(?:requested|desired|final (?:expression|value|calculation)|answer)\b"
+POSITIVE_THRESHOLD = re.compile(
+    r"\b(?:smallest|least|minimal)\s+(?:(?:positive\s+)?integer\s+)?(?P<variable>[a-z])\s+"
+    r"(?:such that|for which|where)\s+(?P<expression>.+?)\s*(?P<relation>>=?)\s*"
+    r"(?P<limit>\d+(?:\.\d+)?)$", re.I,
+)
 CONTINUOUS_TARGET = re.compile(
     r"\b(?:approximate(?:ly)?|estimate|round(?:ed|ing)?|standard deviation|radius|mean|average|"
     r"area|distance|probability|percentage|rate|cost|price|current|power|voltage|resistance|"
@@ -271,6 +276,63 @@ def normalize_choice_calculation(excerpt, item):
     return excerpt
 
 
+def nonnegative_polynomial(node, variable):
+    if isinstance(node, ast.Name):
+        return node.id == variable
+    if isinstance(node, ast.Constant):
+        return type(node.value) in (int, float) and node.value >= 0
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, (ast.Add, ast.Mult)):
+            return nonnegative_polynomial(node.left, variable) and nonnegative_polynomial(node.right, variable)
+        if isinstance(node.op, ast.Div) and isinstance(node.right, ast.Constant):
+            return (type(node.right.value) in (int, float) and node.right.value > 0
+                    and nonnegative_polynomial(node.left, variable))
+        if isinstance(node.op, ast.Pow) and isinstance(node.right, ast.Constant):
+            return (type(node.right.value) is int and node.right.value > 0
+                    and nonnegative_polynomial(node.left, variable))
+    return False
+
+
+def positive_threshold_certificate(item, question, target, statement):
+    requested = POSITIVE_THRESHOLD.search(normalize_math(target).strip().rstrip(".!?"))
+    if not requested or not (derived := POSITIVE_THRESHOLD.search(statement)):
+        return None
+    variable = requested["variable"]
+    relation = requested["relation"]
+    limit = Decimal(requested["limit"])
+    if (derived["variable"] != variable or derived["relation"] != relation
+            or Decimal(derived["limit"]) != limit
+            or not re.search(r"\bpositive integer\s+" + re.escape(variable) + r"\b", normalize_math(question))):
+        return None
+    choices = {label: option_value(choice) for label, choice in options(item).items()}
+    if not choices or any(n is None or n != n.to_integral_value() or n < 1
+                          for n in choices.values()):
+        return None
+    expression = re.sub(r"(?<=\d)(?=[A-Za-z(])|(?<=[A-Za-z)])(?=\()", "*", derived["expression"])
+    try:
+        tree = ast.parse(expression.strip(), mode="eval").body
+        if not nonnegative_polynomial(tree, variable):
+            return None
+    except (SyntaxError, RecursionError):
+        return None
+    compare = operator.gt if relation == ">" else operator.ge
+    # Nonnegative polynomial coefficients guarantee monotonicity on positive integers.
+    # Check the preceding integer too, even when it is not a listed choice.
+    for label, candidate in sorted(choices.items(), key=lambda entry: entry[1]):
+        value = calculate(expression, {variable: candidate})
+        if value is None:
+            return None
+        if not compare(value, limit):
+            continue
+        previous = calculate(expression, {variable: candidate - 1})
+        if (list(choices.values()).count(candidate) != 1
+                or (candidate != 1 and (previous is None or compare(previous, limit)))):
+            return None
+        return {"kind": "positive_integer_threshold", "expression": f"{expression} {relation} {limit}",
+                "source": statement, "derived": label}
+    return None
+
+
 def named_shoelace_scope(trace, shape):
     if not shape.group(2) or "shoelace" not in trace.lower():
         return ""
@@ -339,6 +401,8 @@ def certificate(item, text):
     excerpt = normalize_math(statement).rstrip(" \t\n.!?;,")
     if item["kind"] == "choice":
         excerpt = normalize_choice_calculation(excerpt, item)
+        if proof := positive_threshold_certificate(item, question, target_text, excerpt):
+            return proof
     shape = AREA_TARGET.search(target_text)
     scope = named_shoelace_scope(tail, shape) if shape else ""
     if scope and (proof := shoelace_certificate(item, scope, excerpt)):
