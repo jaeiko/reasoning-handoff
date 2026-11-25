@@ -15,11 +15,13 @@ from .controlled import (
     AIME_STAGE_PROTOCOLS, IntegrityError, Journal, audit, now, prepare, read_json, revision, verify,
 )
 from .core import atomic_json, digest
+from .runner import locked
 from .stage_study import ROOT, measure, report, stage_method
 
 
 JOBS = (("aime2025", 256), ("aime2025", 2048), ("musr", 256), ("supergpqa", 256))
 SEEDS = [17, 29, 43]
+REVIEW_FILE = "semantic-review.json"
 
 
 def export(name, source_file, output):
@@ -136,16 +138,30 @@ def qualify(path, expected):
     return result
 
 
-def review_verified(path, note):
+def review_verified(path, note, *, reject=False):
     plan, cfg, _ = verify(path)
     if cfg.get("stage_protocol") != verified_handoff.PROTOCOL or not note.strip():
         raise ValueError("A written review of the actual verified hint is required")
     first = 2 * min(verified_handoff.FIRST_PAIRS, sum(plan["counts"].values()))
     checked = qualify(path, first)
-    with (path / "semantic-review.json").open("x", encoding="utf-8") as out:
-        json.dump({"at": now(), "protocol": plan["fingerprint"],
-                   "reviewed_records": checked["verified_records"],
-                   "content_review": note.strip()}, out, indent=2, ensure_ascii=False)
+    target = path / REVIEW_FILE
+    with locked(path / ".review"):
+        if target.exists():
+            raise FileExistsError(target)
+        atomic_json(target, {"at": now(), "protocol": plan["fingerprint"],
+                             "reviewed_records": checked["verified_records"],
+                             "decision": "rejected" if reject else "accepted",
+                             "content_review": note.strip()})
+
+
+def check_review(path, first, fingerprint):
+    reviewed = read_json(path / REVIEW_FILE)
+    checked = qualify(path, first)
+    if (reviewed.get("decision", "accepted") != "accepted"
+            or reviewed["protocol"] != fingerprint
+            or reviewed["reviewed_records"] != checked["verified_records"]
+            or not reviewed["content_review"].strip()):
+        raise IntegrityError("The actual transferred traces did not pass content review")
 
 
 def summarize_run(path):
@@ -215,12 +231,7 @@ def run_queue(root, *, resume_verified=False):
             first = (2 * verified_handoff.FIRST_PAIRS if verified_queue
                      else 2 if q.get("stage_protocol") == aime_core_handoff.PROTOCOL else 15)
             if resume_verified:
-                reviewed = read_json(path / "semantic-review.json")
-                checked = qualify(path, first)
-                if (reviewed["protocol"] != plan["fingerprint"]
-                        or reviewed["reviewed_records"] != checked["verified_records"]
-                        or not reviewed["content_review"].strip()):
-                    raise IntegrityError("The review does not cover the actual transferred trace")
+                check_review(path, first, plan["fingerprint"])
             status["jobs"][name] = "checking_gpu"
             atomic_json(state, status)
             while subprocess.check_output(
@@ -265,6 +276,54 @@ def run_queue(root, *, resume_verified=False):
         raise RuntimeError("One or more jobs failed; individual records and errors are preserved")
 
 
+def reserve(root, lock, *, resume_verified=False):
+    filename = "main-reservation.json" if resume_verified else "queue-reservation.json"
+    with (root / filename).open("x", encoding="utf-8") as receipt:
+        json.dump({"reserved": now(), "pid": os.getpid(), "revision": revision(),
+                   "lock": str(lock.resolve())}, receipt, indent=2)
+
+
+def run_bidirectional(roots, lock):
+    queues = [read_json(root / "queue.json") for root in roots]
+    names = [f"{dataset}-{cap}" for dataset, cap in scheduled(verified_handoff.PROTOCOL)]
+    if ({q.get("stage_provider") for q in queues} != {"qwen3_4b", "qwen3_8b"}
+            or any(q.get("stage_protocol") != verified_handoff.PROTOCOL
+                   or [job["name"] for job in q["jobs"]] != names for q in queues)):
+        raise IntegrityError("Use both directions of the same verified three-dataset experiment")
+    jobs = {}
+    for name in names:
+        matched = [verify(root / name) for root in roots]
+        left, right = (entry[0] for entry in matched)
+        if left["files"] != right["files"] or left["session"] != right["session"]:
+            raise IntegrityError(f"The directions use different frozen inputs or sessions: {name}")
+        for root, (plan, _, _) in zip(roots, matched):
+            jobs[root / name] = plan["fingerprint"]
+
+    with lock.open("a") as gpu:
+        fcntl.flock(gpu, fcntl.LOCK_EX)
+        for root in roots:
+            reserve(root, lock)
+        for root in roots:
+            run_queue(root)
+
+    first = 2 * verified_handoff.FIRST_PAIRS
+    pending = jobs.copy()
+    while pending:
+        for path in list(pending):
+            if (path / REVIEW_FILE).is_file():
+                check_review(path, first, pending[path])
+                del pending[path]
+        if pending:
+            time.sleep(5)
+
+    with lock.open("a") as gpu:
+        fcntl.flock(gpu, fcntl.LOCK_EX)
+        for root in roots:
+            reserve(root, lock, resume_verified=True)
+        for root in roots:
+            run_queue(root, resume_verified=True)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="cmd", required=True)
@@ -285,9 +344,13 @@ def main():
         "--lock", type=Path, required=True, help="Shared school GPU lock used by all experiments"
     )
     work.add_argument("--resume-verified", action="store_true")
+    both = sub.add_parser("run-bidirectional")
+    both.add_argument("roots", type=Path, nargs=2)
+    both.add_argument("--lock", type=Path, required=True)
     review = sub.add_parser("review")
     review.add_argument("job", type=Path)
     review.add_argument("--note", required=True)
+    review.add_argument("--reject", action="store_true")
     args = cli.parse_args()
     if args.cmd == "export":
         export(args.dataset, args.source, args.output)
@@ -295,21 +358,11 @@ def main():
         print(json.dumps(configure(args.inputs, args.output, args.session, args.protocol,
                                    args.provider), indent=2))
     elif args.cmd == "review":
-        review_verified(args.job, args.note)
+        review_verified(args.job, args.note, reject=args.reject)
+    elif args.cmd == "run-bidirectional":
+        run_bidirectional([root.resolve() for root in args.roots], args.lock)
     else:
-        # Publish a durable receipt before blocking on the running MMLU-Pro job.
-        reservation = "main-reservation.json" if args.resume_verified else "queue-reservation.json"
-        with (args.root / reservation).open("x", encoding="utf-8") as receipt:
-            json.dump(
-                {
-                    "reserved": now(),
-                    "pid": os.getpid(),
-                    "revision": revision(),
-                    "lock": str(args.lock.resolve()),
-                },
-                receipt,
-                indent=2,
-            )
+        reserve(args.root, args.lock, resume_verified=args.resume_verified)
         with args.lock.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             run_queue(args.root, resume_verified=args.resume_verified)

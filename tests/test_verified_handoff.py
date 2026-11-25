@@ -1,9 +1,11 @@
+import fcntl
 import json
 from pathlib import Path
 
 import pytest
 
 from handoff import verified_handoff as verified
+from handoff import stage_queue
 from handoff.backend import MockBackend, MockTokenizer
 from handoff.controlled import (
     IntegrityError, Journal, STOP_INSTRUCTION, audit, plan_cases, prepare, run, validate,
@@ -151,6 +153,53 @@ def test_first_five_handoffs_and_direct_controls_precede_solo_generation(dataset
     assert tags[:10] == [verified.METHOD, "no_hint"] * 5
     assert len(planned) == 18
     assert sum(condition["kind"] == "online_solo" for condition in planned) == 6
+
+
+@pytest.mark.parametrize("decision", ["accepted", "rejected", "wrong_record"])
+def test_bidirectional_queue_waits_for_every_actual_content_review(tmp_path, monkeypatch, decision):
+    roots = [tmp_path / model for model in ("qwen3_4b", "qwen3_8b")]
+    names = [f"{dataset}-{cap}" for dataset, cap in stage_queue.scheduled(verified.PROTOCOL)]
+    lock = tmp_path / "gpu.lock"
+    started = []
+    for root in roots:
+        for name in names:
+            (root / name).mkdir(parents=True)
+        atomic_json(root / "queue.json", {"stage_provider": root.name,
+                    "stage_protocol": verified.PROTOCOL, "jobs": [{"name": name} for name in names]})
+
+    def verify_job(path):
+        return {"fingerprint": str(path), "files": {path.name: "same"}, "session": "test"}, {}, []
+
+    def qualify_job(path, count):
+        assert count == 2 * verified.FIRST_PAIRS
+        return {"verified_records": [str(path)]}
+
+    def run_job(root, *, resume_verified=False):
+        started.append((root.name, resume_verified))
+
+    def finish_reviews_after_wait(_seconds):
+        assert started == [(root.name, False) for root in roots]
+        with lock.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        jobs = [root / name for root in roots for name in names]
+        for path in jobs:
+            outcome = decision if path == jobs[-1] else "accepted"
+            atomic_json(path / stage_queue.REVIEW_FILE, {"protocol": str(path),
+                        "reviewed_records": ["stale" if outcome == "wrong_record" else str(path)],
+                        "decision": "accepted" if outcome == "wrong_record" else outcome,
+                        "content_review": "Checked arithmetic and answer exposure."})
+
+    monkeypatch.setattr(stage_queue, "verify", verify_job)
+    monkeypatch.setattr(stage_queue, "qualify", qualify_job)
+    monkeypatch.setattr(stage_queue, "run_queue", run_job)
+    monkeypatch.setattr(stage_queue.time, "sleep", finish_reviews_after_wait)
+    if decision == "accepted":
+        stage_queue.run_bidirectional(roots, lock)
+        assert started == [(root.name, resume) for resume in (False, True) for root in roots]
+    else:
+        with pytest.raises(IntegrityError, match="did not pass content review"):
+            stage_queue.run_bidirectional(roots, lock)
+        assert started == [(root.name, False) for root in roots]
 
 
 @pytest.mark.parametrize("provider", ["qwen3_4b", "qwen3_8b"])
