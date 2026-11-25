@@ -121,6 +121,31 @@ def test_calculation_choices_require_unique_mapping_and_hide_the_chosen_option(d
     assert verified.certificate({**item, "question": item["question"] + "\n(D) 1,200"}, prefix) is None
 
 
+def test_currency_calculation_can_follow_its_caption_on_the_previous_line():
+    item = {"dataset": "mmlupro", "kind": "choice", "answer": "B",
+            "question": "What does the electricity cost?\n(A) 10 cents\n(B) 6 cents"}
+    caption = "So total cost = Energy (kWh) * Cost per kWh."
+    calculation = "So that's 1.2 kWh * 5 cents/kWh."
+    prefix = caption + "\n\n" + calculation
+    assert verified.certificate(item, prefix)["derived"] == "B"
+    assert verified.packet(prefix, item, "ready", prefix)[1] == verified.ACCEPTED
+    assert verified.certificate(item, calculation) is None
+    assert verified.certificate(item, prefix.replace("/kWh", "/Wh")) is None
+
+
+def test_named_quantity_can_be_transferred_when_its_variable_has_a_numeric_expression():
+    item = {"dataset": "mmlupro", "kind": "choice", "answer": "B",
+            "question": "Find the cost of the item.\n(A) $158.90\n(B) $174.23"}
+    setup = "If I let the cost be some amount, let's call it C, then the markup would be 0.30 * C."
+    expression = "So, C = 226.50 / 1.30."
+    prefix = setup + "\n" + expression
+    assert verified.certificate(item, prefix)["derived"] == "B"
+    assert verified.packet(prefix, item, "ready", prefix)[1] == verified.ACCEPTED
+    assert verified.certificate(item, expression) is None
+    assert verified.certificate(item, prefix.replace("the cost", "the markup")) is None
+    assert verified.certificate(item, setup + "\nLet C be the markup.\n" + expression) is None
+
+
 def test_choice_combinations_are_checked_without_calculating_them_in_the_trace():
     item = {
         "dataset": "supergpqa", "kind": "choice", "answer": "B",

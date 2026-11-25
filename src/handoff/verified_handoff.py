@@ -94,6 +94,11 @@ POSITIVE_THRESHOLD = re.compile(
     r"(?:such that|for which|where)\s+(?P<expression>.+?)\s*(?P<relation>>=?)\s*"
     r"(?P<limit>\d+(?:\.\d+)?)$", re.I,
 )
+QUANTITY_DECLARATION = re.compile(
+    r"\blet\s+(?:(?P<variable>[a-z])\s+(?:be|denote|represent)\s+(?:the\s+)?(?P<role>[a-z][a-z ]*)"
+    r"|(?:the\s+)?(?P<alias_role>[a-z][a-z ]*?)\s+be\s+some\s+(?:amount|value),\s+"
+    r"let['’]s\s+call\s+it\s+(?P<alias>[a-z]))(?=[,.;:\n])", re.I,
+)
 CONTINUOUS_TARGET = re.compile(
     r"\b(?:approximate(?:ly)?|estimate|round(?:ed|ing)?|standard deviation|radius|mean|average|"
     r"area|distance|probability|percentage|rate|cost|price|current|power|voltage|resistance|"
@@ -276,7 +281,11 @@ def normalize_choice_calculation(excerpt, item):
     choices = [choice.strip() for choice in options(item).values()]
     if choices and all(denominated.search(choice) or (unit == "dollar" and choice.startswith("$"))
                        for choice in choices):
-        return excerpt[:match.start()] + f'{match["quantity"]} * {match["rate"]}' + excerpt[match.end():]
+        lead = excerpt[:match.start()]
+        # A deictic continuation borrows its target from the preceding caption.
+        if re.fullmatch(r"(?:so\s+)?that(?:['’]s|\s+is)\s*", lead, re.I):
+            lead = ""
+        return lead + f'{match["quantity"]} * {match["rate"]}' + excerpt[match.end():]
     return excerpt
 
 
@@ -381,6 +390,19 @@ def shoelace_term_certificate(item, shape, scope):
     return None
 
 
+def declares_requested_quantity(trace, context, request):
+    assignment = re.search(r"\b([A-Za-z])\s*=\s*$", context)
+    if not assignment:
+        return False
+    declarations = [m for m in QUANTITY_DECLARATION.finditer(trace) if (m["variable"] or m["alias"]) == assignment[1]]
+    if not declarations:
+        return False
+    latest = declarations[-1]
+    role = (latest["role"] or latest["alias_role"]).lower()
+    noun = re.split(r"\s+(?:of|for)\s+", role, maxsplit=1)[0].strip()
+    return noun in TARGET_WORDS and re.search(r"\b" + noun + r"\b", request) is not None
+
+
 def certificate(item, text):
     question = OPTION.split(item["question"], maxsplit=1)[0]
     target_text = REQUEST.split(question)[-1]
@@ -467,6 +489,8 @@ def certificate(item, text):
         )) if shape else bool(
                        re.search("|".join((GENERIC_TARGET, *words)), context, re.I) or target_equation
                    )
+        if not aligned and item["kind"] == "choice" and not shape:
+            aligned = declares_requested_quantity(tail, context, request)
         if difference and not target_equation:
             aligned = aligned and re.search(r"(?<!\d)" + difference.group(2) + r"(?!\d)", expression)
         if "proportion" in request and re.search(r"\b(?:carry|carrier)\b", request):
