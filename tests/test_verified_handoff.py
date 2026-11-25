@@ -141,6 +141,31 @@ def test_intermediate_divisors_and_unrelated_geometry_are_not_finishable_targets
     )["derived"] == "588"
 
 
+def test_live_polygon_area_cut_follows_the_requested_shoelace_difference():
+    item = {**ITEM, "question": r"Find the area of heptagon $AFNBCEM$.", "answer": "588"}
+    irrelevant = (
+        "Heptagon AFNBCEM is requested.\n"
+        "Using the shoelace formula for quadrilateral D-E-G-F.\n"
+        "Sum1 = 1300\nSum2 = 52\nSum1 - Sum2 = 1300 - 52\n"
+    )
+    method = (
+        "The vertices of heptagon AFNBCEM are known.\n"
+        "For the area of this heptagon, we can use the shoelace formula.\n"
+        "Sum1 = 1416 - 30p/7\nSum2 = 240 - 30p/7\n"
+    )
+    difference = "Therefore, Sum1 − Sum2 = (1416 - 30p/7) - (240 - 30p/7) = 1416 − 240"
+    tok = MockTokenizer()
+    watcher = verified.LiveVerifier(tok, MODELS["qwen3_4b"], item, lambda _: None)
+    prefix = irrelevant + method + difference
+    opening = "<think>\n"
+    suffix = " = 1176\nTherefore, the area is |1176| / 2 = 588."
+    assert first_stop(watcher, tok.encode(opening + prefix + suffix)) == len(tok.encode(opening + prefix + " ="))
+    assert watcher.selected == prefix
+    assert watcher.events[0]["proof"]["derived"] == "588"
+    assert verified.certificate(item, method + "Therefore, the area is |1176| / 2")["derived"] == "588"
+    assert verified.certificate(item, irrelevant + "Therefore, the area is |1248| / 2") is None
+
+
 @pytest.mark.parametrize("dataset", list(verified.DATASETS))
 def test_first_five_handoffs_and_direct_controls_precede_solo_generation(dataset):
     cfg = validate(config("qwen3_8b", dataset))

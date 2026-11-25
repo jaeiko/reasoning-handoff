@@ -91,7 +91,11 @@ ARITHMETIC_LEAD = re.compile(
     r"(?:let me|let's|now)\s+(?:do the math|calculate|compute)(?:\s+it)?\W*", re.I,
 )
 INCOMPLETE_NUMERIC_PUNCTUATION = re.compile(r"\d[.,]$")
-FUNCTION = r"(?:sqrt|comb|fact|lcm|gcd|floor|ceil)"
+FUNCTION = r"(?:abs|sqrt|comb|fact|lcm|gcd|floor|ceil)"
+SHAPES = r"triangle|quadrilateral|rectangle|parallelogram|trapezoid|polygon|heptagon|pentagon|hexagon|octagon|circle"
+AREA_TARGET = re.compile(rf"\barea\s+of\s+(?:the\s+)?({SHAPES})(?:\s+\$?((?-i:[A-Z]{{2,}}))\b)?", re.I)
+NAMED_SHAPE = re.compile(rf"\b({SHAPES})\s+\$?((?-i:[A-Z](?:[-–]?[A-Z]){{2,}}))\b", re.I)
+SHOELACE_DIFFERENCE = re.compile(r"\b(sum_?1|s_?1)\s*-\s*(sum_?2|s_?2)\s*=", re.I)
 NUMERIC_TAIL = re.compile(
     rf"(?<!\w)((?:{FUNCTION}|[0-9(+\-])(?:{FUNCTION}|[0-9+*/%().,\-\s]|[eE](?=[+-]?\d))*)$"
 )
@@ -137,8 +141,10 @@ def normalize_math(text):
     text = re.sub(r"\b(?:C|comb|choose)\s*\(\s*(\d+),\s*(\d+)\s*\)", r"comb(\1, \2)", text)
     text = re.sub(r"(?<!\w)(\d+)!(?!\w)", r"fact(\1)", text)
     for command, name in (("lfloor", "floor("), ("rfloor", ")"),
-                          ("lceil", "ceil("), ("rceil", ")")):
+                          ("lceil", "ceil("), ("rceil", ")"),
+                          ("lvert", "|"), ("rvert", "|")):
         text = text.replace("\\" + command, name)
+    text = re.sub(r"\|([^|\n]+)\|", r"abs(\1)", text)
     text = re.sub(rf"(?<=\d)(?={FUNCTION}\()", "*", text)
     text = text.replace("{", "(").replace("}", ")")
     text = re.sub(r"(?<=\d)\s+(?:volts?|amperes?|amps?)\b", "", text, flags=re.I)
@@ -167,6 +173,8 @@ def number(node, bindings):
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
         name = node.func.id
         values = [number(a, bindings) for a in node.args]
+        if name == "abs" and len(values) == 1:
+            return abs(values[0])
         if name == "sqrt" and len(values) == 1:
             return values[0].sqrt()
         if name in ("floor", "ceil") and len(values) == 1:
@@ -235,6 +243,31 @@ def eligible(expression, item, bindings=None):
     return matches[0] if len(matches) == 1 else None
 
 
+def named_shoelace_scope(trace, shape):
+    if not shape.group(2) or "shoelace" not in trace.lower():
+        return ""
+    names = list(NAMED_SHAPE.finditer(trace))
+    if not names or names[-1].group(2) != shape.group(2):
+        return ""
+    scope = trace[names[-1].end():]
+    method = re.search(r"\bshoelace\b", scope, re.I)
+    return scope[method.end():] if method else ""
+
+
+def shoelace_certificate(item, scope, excerpt):
+    equation = SHOELACE_DIFFERENCE.search(excerpt)
+    if not equation:
+        return None
+    if not all(re.search(r"(?im)^\s*" + re.escape(var) + r"\s*=", scope) for var in equation.groups()):
+        return None
+    arithmetic = excerpt.rsplit("=", 1)[-1].strip()
+    expression = f"abs({arithmetic}) / 2"
+    if derived := eligible(expression, item):
+        return {"kind": "shoelace_difference_to_area", "expression": expression,
+                "source": excerpt, "derived": derived}
+    return None
+
+
 def certificate(item, text):
     question = OPTION.split(item["question"], maxsplit=1)[0]
     target_text = REQUEST.split(question)[-1]
@@ -276,6 +309,10 @@ def certificate(item, text):
     statements = re.split(r"(?<=[.!?])\s+", lines[-1])
     statement = statements[-1]
     excerpt = normalize_math(statement).rstrip(" \t\n.!?;,")
+    shape = AREA_TARGET.search(target_text)
+    scope = named_shoelace_scope(tail, shape) if shape else ""
+    if scope and (proof := shoelace_certificate(item, scope, excerpt)):
+        return proof
     if match := NUMERIC_TAIL.search(excerpt):
         expression = match.group(1).strip()
         context = excerpt[:match.start()].rstrip()
@@ -302,11 +339,10 @@ def certificate(item, text):
                 return {"kind": "remainder_from_derived_total", "expression": f"({expression})%{divisor}",
                         "source": "\n".join(tail.splitlines()[-3:]), "derived": derived}
         target_equation = target_math and re.sub(r"\s+", "", target_math) in re.sub(r"\s+", "", context)
-        shape = re.search(r"\barea\s+of\s+(?:the\s+)?(triangle|quadrilateral|polygon|heptagon|pentagon|circle)"
-                          r"(?:\s+\$?([A-Z]{2,})\b)?", target_text)
         aligned = (bool(re.search(r"\barea\b", context, re.I)) and (
             bool(re.search(r"\b" + shape.group(1) + r"\b", context, re.I))
             or bool(shape.group(2) and shape.group(2) in context)
+            or bool(scope and re.fullmatch(r"abs\(.+\)\s*/\s*2", expression))
         )) if shape else bool(
                        re.search("|".join((GENERIC_TARGET, *words)), context, re.I) or target_equation
                    )
