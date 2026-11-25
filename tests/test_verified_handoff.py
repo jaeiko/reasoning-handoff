@@ -153,6 +153,26 @@ def test_geometry_vertex_does_not_stop_choice_reasoning_before_the_calculation()
         assert verified.packet(prefix, item, "ready", answer + "\n" + prefix)[0] == ""
 
 
+def test_answer_to_small_example_does_not_end_numeric_choice_reasoning():
+    item = {
+        "dataset": "supergpqa", "kind": "choice", "answer": "C",
+        "question": "Find the maximum number of ordered triples.\n(A) 528\n(B) 568\n(C) 572",
+    }
+    example = "Let me check with n=3. If the triangle is obtuse, so the answer is 1."
+    calculation = "The maximum number of ordered triples is 2 * C(13, 3)."
+    text = example + "\n" + calculation
+    tok = MockTokenizer()
+    watcher = verified.LiveVerifier(tok, MODELS["qwen3_4b"], item, lambda _: None)
+    actual = "<think>\n" + text
+    assert first_stop(watcher, tok.encode(actual + " The answer is 572.")) == len(tok.encode(actual))
+    assert watcher.selected == text
+    assert not verified.answer_cue(item, example)
+    assert verified.answer_cue(item, "The answer is 572.")
+    assert verified.answer_cue(item, "The answer is 568.")
+    assert verified.answer_cue(item, "The final answer is 1.")
+    assert verified.answer_cue(ITEM, "The answer is 1.")
+
+
 def test_symbolic_choice_needs_every_numeric_binding():
     item = {"dataset": "supergpqa", "kind": "choice", "answer": "C",
             "question": r"Find $\lfloor \frac{S}{10^{n-2}}\rfloor$" + "\n(A) 19\n(B) 21\n(C) 20"}

@@ -41,8 +41,8 @@ CHOICE_SENTENCE = re.compile(
     r"(?=\s*[.!?;\n])", re.I,
 )
 NUMERIC_ANSWER = re.compile(
-    r"\b(?:final |numerical |requested )?answer\s*(?:is|equals|[:=])\s*"
-    r"(?:\$?[+-]?\d[\d,]*(?:\.\d+)?\$?|zero|one|two|three|four|five|six|seven|"
+    r"\b(?P<explicit>final |numerical |requested )?answer\s*(?:is|equals|[:=])\s*"
+    r"(?P<value>\$?[+-]?\d[\d,]*(?:\.\d+)?\$?|zero|one|two|three|four|five|six|seven|"
     r"eight|nine|ten|eleven|twelve|[a-z]+teen|[a-z]+ty)\s*(?=[.!?;\n])",
     re.I,
 )
@@ -392,13 +392,23 @@ def certificate(item, text):
 
 
 def answer_cue(item, text):
-    if re.search(r"\\boxed\s*\{|<answer>", text) or NUMERIC_ANSWER.search(text):
+    if re.search(r"\\boxed\s*\{|<answer>", text):
         return True
-    if item["kind"] == "choice":
-        labels = options(item)
-        return any(match[1] in labels for pattern in (CHOICE_CUE, EXPLICIT_CHOICE, CHOICE_SENTENCE)
-                   for match in pattern.finditer(text))
-    return False
+    numbers = list(NUMERIC_ANSWER.finditer(text))
+    if item["kind"] != "choice":
+        return bool(numbers)
+    choices = options(item)
+    if any(match[1] in choices for pattern in (CHOICE_CUE, EXPLICIT_CHOICE, CHOICE_SENTENCE)
+           for match in pattern.finditer(text)):
+        return True
+    if not numbers:
+        return False
+    values = {label: option_value(choice) for label, choice in choices.items()}
+    # A result for a smaller example can be called an answer in the draft.
+    # With numeric choices, only an available choice or an explicit final claim ends the run.
+    return any(match["explicit"] or None in values.values()
+               or (value := option_value(match["value"])) is None or option_matches(value, values)
+               for match in numbers)
 
 
 def gold_surface(item, text):
