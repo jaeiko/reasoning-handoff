@@ -248,6 +248,26 @@ def test_live_polygon_area_cut_follows_the_requested_shoelace_difference():
     assert verified.certificate(item, irrelevant + "Therefore, the area is |1248| / 2") is None
 
 
+def test_live_polygon_area_cut_accepts_all_the_cyclic_terms_for_the_requested_shape():
+    item = {**ITEM, "question": r"Find the area of heptagon $AFNBCEM$.", "answer": "588"}
+    values = (0, -240, 840, 1176, -840, 240, 0)
+    setup = "For heptagon AFNBCEM, compute the shoelace sum.\n" + "\n".join(
+        f"Term{i}: cross product = {value}" for i, value in enumerate(values, 1)
+    )
+    formula = "\nSo total Sum = Term1 + Term2 + Term3 + Term4 + Term5 + Term6 + Term7\n\n"
+    arithmetic = "= 0 + (−240) + 840 + 1176 + (−840) + 240 + 0"
+    prefix = setup + formula + arithmetic
+    tok = MockTokenizer()
+    watcher = verified.LiveVerifier(tok, MODELS["qwen3_8b"], item, lambda _: None)
+    actual = "<think>\n" + prefix + "\n"
+    assert first_stop(watcher, tok.encode(actual + "Area is 1/2 * |1176| = 588.")) == len(tok.encode(actual))
+    assert watcher.selected == prefix
+    assert watcher.events[0]["proof"]["derived"] == "588"
+    assert verified.certificate(item, prefix.removesuffix(" + 0")) is None
+    assert verified.certificate(item, prefix.replace("heptagon AFNBCEM", "heptagon QWERTYU")) is None
+    assert verified.certificate(item, setup + "\nTherefore, area is 1/2 * |1176|")["derived"] == "588"
+
+
 @pytest.mark.parametrize("dataset", list(verified.DATASETS))
 def test_first_five_handoffs_and_direct_controls_precede_solo_generation(dataset):
     cfg = validate(config("qwen3_8b", dataset))

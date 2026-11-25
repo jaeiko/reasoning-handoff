@@ -108,6 +108,11 @@ SHAPES = r"triangle|quadrilateral|rectangle|parallelogram|trapezoid|polygon|hept
 AREA_TARGET = re.compile(rf"\barea\s+of\s+(?:the\s+)?({SHAPES})(?:\s+\$?((?-i:[A-Z]{{2,}}))\b)?", re.I)
 NAMED_SHAPE = re.compile(rf"\b({SHAPES})\s+\$?((?-i:[A-Z](?:[-–]?[A-Z]){{2,}}))\b", re.I)
 SHOELACE_DIFFERENCE = re.compile(r"\b(sum_?1|s_?1)\s*-\s*(sum_?2|s_?2)\s*=", re.I)
+SHOELACE_TERM_SUM = re.compile(
+    r"(?im)^\s*(?:so\s+)?(?:the\s+)?(?:total\s+)?(?:shoelace\s+)?sum\s*=\s*"
+    r"(?P<terms>term\d+(?:\s*\+\s*term\d+)+)[ \t]*\n\s*=\s*(?P<values>[^\n]+)\Z",
+)
+HALF_ABSOLUTE = re.compile(r"abs\(.+\)\s*/\s*2|1\s*/\s*2\s*\*\s*abs\(.+\)")
 ANNOTATED_AMOUNT = re.compile(r"(?<=\d)\s+\((?:required|excess|initial|extra|additional)\)", re.I)
 PRICE_RATE_PRODUCT = re.compile(
     r"(?P<quantity>\d+(?:\.\d+)?)\s*(?P<unit>kWh|Wh|hours?|miles?|km)\b\s*\*\s*"
@@ -357,6 +362,25 @@ def shoelace_certificate(item, scope, excerpt):
     return None
 
 
+def shoelace_term_certificate(item, shape, scope):
+    if not (sum_statement := SHOELACE_TERM_SUM.search(scope)):
+        return None
+    expected = [str(n) for n in range(1, len(shape.group(2)) + 1)]
+    terms = re.findall(r"term(\d+)", sum_statement["terms"], re.I)
+    if terms != expected or not all(re.search(r"(?im)^\s*term" + term + r"\s*:", scope) for term in terms):
+        return None
+    arithmetic = normalize_math(sum_statement["values"]).strip()
+    terms = re.split(r"\s*\+\s*", arithmetic)
+    signed = r"[+-]?\d+(?:\.\d+)?"
+    if len(terms) != len(expected) or not all(re.fullmatch(rf"(?:{signed}|\({signed}\))", term) for term in terms):
+        return None
+    expression = f"abs({arithmetic}) / 2"
+    if derived := eligible(expression, item):
+        return {"kind": "shoelace_term_sum_to_area", "expression": expression,
+                "source": sum_statement.group().strip(), "derived": derived}
+    return None
+
+
 def certificate(item, text):
     question = OPTION.split(item["question"], maxsplit=1)[0]
     target_text = REQUEST.split(question)[-1]
@@ -404,7 +428,8 @@ def certificate(item, text):
             return proof
     shape = AREA_TARGET.search(target_text)
     scope = named_shoelace_scope(tail, shape) if shape else ""
-    if scope and (proof := shoelace_certificate(item, scope, excerpt)):
+    if scope and (proof := (shoelace_certificate(item, scope, excerpt)
+                            or shoelace_term_certificate(item, shape, scope))):
         return proof
     if match := NUMERIC_TAIL.search(excerpt):
         expression = match.group(1).strip()
@@ -438,7 +463,7 @@ def certificate(item, text):
         aligned = (bool(re.search(r"\barea\b", context, re.I)) and (
             bool(re.search(r"\b" + shape.group(1) + r"\b", context, re.I))
             or bool(shape.group(2) and shape.group(2) in context)
-            or bool(scope and re.fullmatch(r"abs\(.+\)\s*/\s*2", expression))
+            or bool(scope and HALF_ABSOLUTE.fullmatch(expression))
         )) if shape else bool(
                        re.search("|".join((GENERIC_TARGET, *words)), context, re.I) or target_equation
                    )
