@@ -25,10 +25,10 @@ from pathlib import Path
 from .backend import ContextBudgetError, create_backend
 from .aime25_inputs import CORRECTED_ITEMS_DIGEST, validate_source_metadata
 from .contracts import FiniteAnswerGrammar, answer_domain, answer_value_valid
-from .core import (MODELS, atomic_json, cut_trace, digest, evaluate_output,
+from .core import (MODELS, NOTHINKING_PREFILL, atomic_json, cut_trace, digest, evaluate_output,
                    find_sequence, make_prompt, parse_trace, question_prompt, read_json, validate_text)
 from .data import load_items
-from .exposure import exposure_audit
+from .exposure import DETECTOR_VERSION, exposure_audit, first_appearance
 from .prefix_budget import PrefixIntegrityError
 from .runner import case_seed, code_hash, locked, runtime_info
 
@@ -80,7 +80,8 @@ def validate(config):
             "short_ratio", "online_budgets", "online_short_source_budget",
             "prefill_chunk_size", "online_datasets"}
     transition_modes = {"transition_ab", "offline_b_only"} & set(config)
-    if (set(config) - transition_modes != keys or len(transition_modes) > 1
+    if (set(config) - transition_modes - {"pilot_donor_seed", "nothinking_baseline"} != keys
+            or type(config.get("nothinking_baseline", False)) is not bool or len(transition_modes) > 1
             or any(config[mode] is not True for mode in transition_modes)
             or type(config["schema_version"]) is not int or config["schema_version"] != 4):
         raise ValueError("v4 설정 키 또는 버전이 다릅니다")
@@ -97,6 +98,11 @@ def validate(config):
         if (not isinstance(values, list) or not values or len(values) != len(set(values))
                 or any(type(v) is not int or not 0 <= v < 2**32 for v in values)):
             raise ValueError("중복 없는 음이 아닌 정수 목록이 필요합니다: " + key)
+    pilot = "pilot_donor_seed" in config
+    if pilot and (transition_modes or type(config["pilot_donor_seed"]) is not int
+                  or not 0 <= config["pilot_donor_seed"] < 2**32
+                  or config["pilot_donor_seed"] in config["seeds"] or len(config["seeds"]) < 2):
+        raise ValueError("고정 prefix 파일럿에는 독립 송신 seed와 둘 이상의 수신 seed가 필요합니다")
     if 0 not in config["receiver_budgets"] or 0 in config["online_budgets"]:
         raise ValueError("수신 예산에는 0이, 송신 예산에는 양수가 필요합니다")
     for key in ("full_thinking_tokens", "answer_tokens", "prefill_chunk_size",
@@ -150,7 +156,7 @@ def baseline(item, seed, model):
 def transition_cases(cases, config):
     for condition in cases:
         kind, budget = condition["kind"], condition["receiver_budget"]
-        if ((kind == "solo" and budget in (0, "full"))
+        if (kind == "solo_nothinking" or (kind == "solo" and budget in (0, "full"))
                 or (kind == "online_solo" and budget in config["online_budgets"])):
             yield condition
         elif kind in ("offline_trace", "online") and budget == 0:
@@ -162,16 +168,21 @@ def transition_cases(cases, config):
                 yield {**condition, "answer_transition": mode}
 
 
-def offline_b_cases(cases):
+def offline_b_cases(cases, include_nothinking=False):
     for condition in cases:
         kind, budget = condition["kind"], condition["receiver_budget"]
-        if kind == "solo" and budget == "full":
+        if (kind == "solo" and budget == "full") or (include_nothinking and
+                (kind == "solo_nothinking" or (kind == "solo" and budget == 0))):
             yield condition
         elif kind == "offline_trace" and budget == 0:
             yield {**condition, "answer_transition": "stop_instruction"}
 
 
 def receiver_prefix(condition, prefix):
+    if condition["kind"] == "solo_nothinking":
+        if condition["receiver_budget"] != 0 or condition.get("provider") or prefix or condition.get("answer_transition"):
+            raise IntegrityError("NoThinking 단독 기준선에 제공 풀이 또는 추가 추론이 있습니다")
+        return NOTHINKING_PREFILL
     mode = condition.get("answer_transition")
     if mode is None:
         return prefix
@@ -189,8 +200,56 @@ def receiver_prefix(condition, prefix):
     return prefix + separator + STOP_INSTRUCTION
 
 
+def pilot_items(items, limit):
+    if limit is None:
+        return items
+    if type(limit) is not int or limit < 2:
+        raise ValueError("파일럿 부분집합에는 데이터셋별로 두 문항 이상이 필요합니다")
+    by_dataset = defaultdict(list)
+    for item in items:
+        by_dataset[item["dataset"]].append(item)
+    return [item for group in by_dataset.values()
+            for item in sorted(group, key=lambda i: digest(i["id"]))[:limit]]
+
+
+def fixed_prefix_cases(config, items):
+    """Freeze one complete donor trace per item/model before receiver draws."""
+    models = config["models"]
+    sources = [case(item, config["pilot_donor_seed"], "pilot_source", model, "full")
+               for item in items for model in models]
+    jobs = []
+    for item in items:
+        # Choose the control before observing trace lengths, answers or failures.
+        peers = sorted(other["id"] for other in items
+                       if other["dataset"] == item["dataset"] and other["id"] != item["id"]
+                       and (not item.get("puzzle_group_id")
+                            or item["puzzle_group_id"] != other.get("puzzle_group_id")))
+        peer = peers[int(digest(item["id"])[:8], 16) % len(peers)] if peers else None
+        for seed in config["seeds"]:
+            batch = []
+            for receiver in models:
+                if config.get("nothinking_baseline"):
+                    batch.append(case(item, seed, "solo_nothinking", receiver, 0))
+                for budget in [*config["receiver_budgets"], "full"]:
+                    batch.append(case(item, seed, "solo", receiver, budget))
+                    for provider in models:
+                        kind = "offline_self" if provider == receiver else "offline_trace"
+                        for ratio in config["ratios"]:
+                            batch.append(case(item, seed, kind, receiver, budget, provider, ratio))
+                        if provider != receiver:
+                            batch.append(case(item, seed, "offline_answer", receiver, budget, provider))
+                            control = case(item, seed, "offline_unrelated", receiver, budget,
+                                           provider, config["short_ratio"])
+                            batch.append({**control, "control_item_id": peer})
+            random.Random(case_seed(seed, item["id"], "pilot_order")).shuffle(batch)
+            jobs.extend(batch)
+    return sources + jobs
+
+
 def plan_cases(config, items):
     """Sources precede dependents; every seed includes the whole frozen cohort."""
+    if "pilot_donor_seed" in config:
+        return fixed_prefix_cases(config, items)
     result = []
     models, budgets = config["models"], config["receiver_budgets"]
     datasets = list(dict.fromkeys(i["dataset"] for i in items))
@@ -220,7 +279,7 @@ def plan_cases(config, items):
     if config.get("transition_ab"):
         result = list(transition_cases(result, config))
     if config.get("offline_b_only"):
-        result = list(offline_b_cases(result))
+        result = list(offline_b_cases(result, config.get("nothinking_baseline", False)))
     if len({digest(c) for c in result}) != len(result):
         raise IntegrityError("중복 실험 조건")
     return result
@@ -233,6 +292,8 @@ def offline_cases(config, items, seed):
         sources, jobs = [], []
         for receiver in config["models"]:
             sources.append(baseline(item, seed, receiver))
+            if config.get("nothinking_baseline"):
+                jobs.append(case(item, seed, "solo_nothinking", receiver, 0))
             jobs += [case(item, seed, "solo", receiver, b) for b in config["receiver_budgets"]]
             for provider in config["models"]:
                 if provider == receiver:
@@ -271,8 +332,8 @@ def reference_controls(directory, config, cases, files, purpose, *, reuse_tag_on
     if purpose == "canary" and source_revision == revision():
         expected_code = code_hash()
     environment = execution["environment"]
-    generation = {k: v for k, v in config.items() if k not in ("transition_ab", "seeds")}
-    original_generation = {k: v for k, v in source_config.items() if k != "seeds"}
+    generation = {k: v for k, v in config.items() if k not in ("transition_ab", "seeds", "nothinking_baseline")}
+    original_generation = {k: v for k, v in source_config.items() if k not in ("seeds", "nothinking_baseline")}
     if (plan["purpose"] != purpose or digest(body) != plan["fingerprint"]
             or expected_code is None or plan["code_digest"] != expected_code
             or execution["protocol"] != plan["fingerprint"] or execution["code_revision"] != source_revision
@@ -297,7 +358,8 @@ def reference_controls(directory, config, cases, files, purpose, *, reuse_tag_on
             raise IntegrityError("보존된 기준선 기록이 없거나 검수에 실패했습니다: " + str(condition))
         records[digest(condition)] = row["record_digest"]
         tag_only_rows += is_tag_only
-    return {"protocol": plan["fingerprint"], "code_revision": source_revision, "code_digest": expected_code,
+    return {"exposure_detector_version": plan.get("exposure_detector_version", 2),
+            "protocol": plan["fingerprint"], "code_revision": source_revision, "code_digest": expected_code,
             "environment": environment, "records": records, "tag_only_rows": tag_only_rows}
 
 
@@ -327,7 +389,7 @@ def copy_reference_controls(source, output, plan):
 
 def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="research",
             datasets=None, transition_ab=False, reuse_controls=None, reuse_tag_only=False,
-            offline_b_only=False):
+            offline_b_only=False, pilot_donor_seed=None, pilot_limit=None, nothinking_baseline=False):
     selected = list(COUNTS) if datasets is None else datasets
     if (not isinstance(selected, list) or not selected or len(set(selected)) != len(selected)
             or not set(selected) <= set(COUNTS)):
@@ -339,10 +401,14 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
     if purpose == "research" and counts != expected:
         raise ValueError("본 실험에는 선택한 데이터셋의 전체 개발 문항이 필요합니다")
     config = read_json(config_path)
+    if nothinking_baseline:
+        config["nothinking_baseline"] = True
     if transition_ab:
         config["transition_ab"] = True
     if offline_b_only:
         config["offline_b_only"] = True
+    if pilot_donor_seed is not None:
+        config["pilot_donor_seed"] = pilot_donor_seed
     validate(config)
     if reuse_tag_only and (not config.get("transition_ab") or reuse_controls is None):
         raise ValueError("기존 태그만 조건을 재사용하려면 전환 비교와 참조 실행이 필요합니다")
@@ -369,6 +435,9 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
         answer_domain(item)
         if not answer_value_valid(str(item["answer"]), item):
             raise IntegrityError("입력 정답 형식이 잘못되었습니다: " + item["id"])
+    if pilot_limit is not None and "pilot_donor_seed" not in config:
+        raise ValueError("pilot_limit은 고정 prefix 파일럿 전용입니다")
+    all_items = pilot_items(all_items, pilot_limit)
     cases = plan_cases(config, all_items)
     reference = None
     if reuse_controls is not None:
@@ -385,7 +454,7 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
     if any(sha(output / name) != checksum for name, checksum in files.items()):
         raise IntegrityError("실행 계획을 준비하는 동안 고정 입력이 바뀌었습니다")
     atomic_json(output / "config.json", config)
-    plan = {"schema_version": 4, "created_at_utc": now(), "purpose": purpose,
+    plan = {"schema_version": 4, "exposure_detector_version": DETECTOR_VERSION, "created_at_utc": now(), "purpose": purpose,
             "code_revision": revision(), "code_digest": code_hash(), "session": session,
             "counts": counts, "metadata": metadata,
             "files": files,
@@ -396,6 +465,12 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
             "timing_regime": "two_models_resident_warm_single_pass_bounded_thinking_and_answer",
             "full_thinking_limit_policy": "reserve_answer_space_mark_incomplete_as_quality_failure",
             "success_margin": None, "no_automatic_research_success_claim": True}
+    if "pilot_donor_seed" in config:
+        plan.update(timing_regime="offline_cached_fixed_donor_prefix",
+                    control_cost_scope="unrelated_donor_and_receiver_excludes_generation_of_length_reference")
+    if pilot_limit is not None:
+        plan.update(pilot_limit=pilot_limit, source_counts=counts,
+                    counts=dict(Counter(item["dataset"] for item in all_items)))
     if reference is not None:
         source_results = "verified_reference_controls_and_tag_only" if reuse_tag_only else "verified_reference_controls"
         plan.update(control_reference=reference, source_results=source_results)
@@ -422,6 +497,7 @@ def verify(directory):
         if sha(directory / name) != expected:
             raise IntegrityError("고정 입력이 변경되었습니다: " + name)
     items = [i for name in plan["counts"] for i in load_items(directory / "inputs" / (name + ".jsonl"))]
+    items = pilot_items(items, plan.get("pilot_limit"))
     if plan_cases(config, items) != plan["cases"]:
         raise IntegrityError("저장 계획과 다시 계산한 조건 목록이 다릅니다")
     return plan, config, items
@@ -688,8 +764,49 @@ def solve(journal, model, item, seed, config, budget, prefix=""):
     return evaluation
 
 
+def source_case(item, condition, config):
+    if "pilot_donor_seed" in config:
+        source_item = {**item, "id": condition.get("control_item_id", item["id"])}
+        return case(source_item, config["pilot_donor_seed"], "pilot_source", condition["provider"], "full")
+    return baseline(item, condition["seed"], condition["provider"])
+
+
+def unrelated_cut(journal, item, condition, config, trace, tokenizers):
+    reference = journal.get(case(item, config["pilot_donor_seed"], "pilot_source",
+                                 condition["provider"], "full"))
+    if reference is None:
+        raise IntegrityError("길이 기준 송신 기록이 없습니다")
+    original = reference.get("receiver_thought") or {}
+    if not original.get("natural_close") or not original.get("text", "").strip():
+        raise Unavailable("길이 기준 trace 미완결")
+    tokenizer = tokenizers[condition["provider"]]
+    target = cut_trace(original["ids"], tokenizer, condition["ratio"], "sentence_budget")
+    n = target["tokens"]
+    if len(trace["ids"]) < n:
+        raise Unavailable("사전 선택한 무관 trace가 참조 prefix보다 짧습니다")
+    cut = cut_trace(trace["ids"][:n], tokenizer, 1.0, "token")
+    if cut["text"] == target["text"]:
+        raise Unavailable("다른 문항의 prefix가 원래 prefix와 동일합니다")
+    receiver = tokenizers[condition["receiver"]]
+    spec = MODELS[condition["receiver"]]
+    question = question_prompt(item, 3)
+
+    def input_length(text):
+        prompt = (think_prompt(receiver, spec, question, text) if condition["receiver_budget"]
+                  else make_prompt(receiver, spec, question, False, text))
+        return len(receiver.encode(prompt, add_special_tokens=False))
+
+    if cut["tokens"] != n or input_length(cut["text"]) != input_length(target["text"]):
+        raise Unavailable("무관 대조군의 실제 토큰 길이가 일치하지 않습니다")
+    return {**cut, "full_tokens": len(trace["ids"]), "actual_ratio": n / len(trace["ids"]),
+            "requested_ratio": None, "matched_target_tokens": n,
+            "target_record_digest": reference["record_digest"]}
+
+
 def apply_source(journal, item, config, condition, tokenizers):
-    source = journal.get(baseline(item, condition["seed"], condition["provider"]))
+    if "control_item_id" in condition and condition["control_item_id"] is None:
+        raise Unavailable("같은 데이터셋에 독립된 대조 문항이 없습니다")
+    source = journal.get(source_case(item, condition, config))
     if source is None:
         raise IntegrityError("같은 실행·문항·반복 번호의 새 송신 기준선이 없습니다")
     journal.active.update(source_reference={"condition": source["condition"],
@@ -713,12 +830,18 @@ def apply_source(journal, item, config, condition, tokenizers):
         raise Unavailable("송신 풀이가 비었거나 완결되지 않아 부분 풀이 조건을 실행할 수 없습니다")
     tokenizer = tokenizers[condition["provider"]]
     try:
-        cut = cut_trace(trace["ids"], tokenizer, condition["ratio"], "sentence_budget")
+        if condition["kind"] == "offline_unrelated":
+            cut = unrelated_cut(journal, item, condition, config, trace, tokenizers)
+        else:
+            cut = cut_trace(trace["ids"], tokenizer, condition["ratio"], "sentence_budget")
     except PrefixIntegrityError as error:
         raise IntegrityError(str(error)) from error
+    except (IntegrityError, Unavailable):
+        raise
     except ValueError as error:
         raise Unavailable("유효한 토큰 경계가 없음: " + str(error)) from error
-    if (cut["tokens"] > math.floor(len(trace["ids"]) * condition["ratio"])
+    if ((condition["kind"] != "offline_unrelated"
+         and cut["tokens"] > math.floor(len(trace["ids"]) * condition["ratio"]))
             or cut["token_ids"] != trace["ids"][:cut["tokens"]]
             or cut["text"] != tokenizer.decode(cut["token_ids"], skip_special_tokens=False)):
         raise IntegrityError("요청 전달량·원본 토큰 경계 검수가 실패했습니다")
@@ -754,6 +877,11 @@ def execute(journal, condition, item, config, models):
                            config, condition["receiver_budget"], receiver_prefix(condition, prefix))
         journal.active["observed_wall_seconds"] = (time.perf_counter() - started
                                                    if journal.backend != "mock" else None)
+        if condition["kind"] == "pilot_source":
+            trace = journal.active["receiver_thought"]
+            if trace["natural_close"] and trace["text"].strip():
+                journal.active["first_appearance"] = first_appearance(
+                    trace, models[condition["receiver"]].tokenizer, item["answer"], item["kind"])
         if journal.active["quality_flags"]:
             evaluation = {**evaluation, "correct": False, "quality_failure_counted_as_incorrect": True}
         return journal.finish("quality_failure" if journal.active["quality_flags"] else "completed",
@@ -804,8 +932,20 @@ def audit(directory):
         observations.update(row.get("observations", []))
         condition = row["condition"]
         item = item_index[condition["item_id"]]
-        if condition.get("answer_transition") and (prefix := row.get("transferred_text")):
-            if row.get("exposure") != exposure_audit(prefix, item["answer"], item["kind"]):
+        pilot = "pilot_donor_seed" in config
+        if pilot and condition["kind"].startswith("offline_") and row["status"] in ("completed", "quality_failure"):
+            if not row.get("source_reference") or not row.get("transferred_text"):
+                errors.append([path.stem, "missing_pilot_source"])
+        if condition["kind"] == "pilot_source":
+            trace = row.get("receiver_thought") or {}
+            if trace.get("natural_close") and trace["text"].strip() and row["status"] in ("completed", "quality_failure"):
+                tok = tokenizer(condition["receiver"], row["backend"])
+                if row.get("first_appearance") != first_appearance(trace, tok, item["answer"], item["kind"]):
+                    errors.append([path.stem, "first_appearance"])
+        if (pilot or condition.get("answer_transition")) and (prefix := row.get("transferred_text")):
+            origin = plan["control_reference"] if path.stem in reference_keys else plan
+            if row.get("exposure") != exposure_audit(prefix, item["answer"], item["kind"],
+                                                      version=origin.get("exposure_detector_version", 2)):
                 errors.append([path.stem, "exposure_evidence"])
         for stage in row["stages"]:
             output = stage["generation"]
@@ -860,7 +1000,7 @@ def audit(directory):
         if row.get("prefix"):
             cut = row["prefix"]
             ratio = row["condition"]["ratio"] if row["condition"]["ratio"] is not None else 1.0
-            if cut["tokens"] > math.floor(cut["full_tokens"] * ratio):
+            if condition["kind"] != "offline_unrelated" and cut["tokens"] > math.floor(cut["full_tokens"] * ratio):
                 errors.append([path.stem, "prefix_budget"])
             if condition["kind"] in ("online", "online_self"):
                 original = row.get("donor_thought", {}).get("ids", [])
@@ -873,14 +1013,22 @@ def audit(directory):
         if reference := row.get("source_reference"):
             source = journal.get(reference["condition"])
             if (not source or source["record_digest"] != reference["record_digest"]
-                    or reference["condition"] != baseline(item, condition["seed"], condition["provider"])
-                    or source["condition"]["seed"] != row["condition"]["seed"]
-                    or source["condition"]["item_id"] != row["condition"]["item_id"]
+                    or reference["condition"] != source_case(item, condition, config)
                     or row["source_cost"] != source["cost"]):
                 errors.append([path.stem, "source_reference"])
             if row.get("prefix") and source:
                 cut, trace = row["prefix"], source.get("receiver_thought", {})
                 tok = tokenizer(condition["provider"], row["backend"])
+                if condition["kind"] == "offline_unrelated":
+                    toks = {m: tokenizer(m, row["backend"]) for m in config["models"]}
+                    try:
+                        expected_cut = unrelated_cut(journal, item, condition, config, trace, toks)
+                    except ValueError:
+                        expected_cut = None
+                    if cut != expected_cut:
+                        errors.append([path.stem, "unmatched_control_prefix"])
+                elif pilot and cut != cut_trace(trace["ids"], tok, condition["ratio"], "sentence_budget"):
+                    errors.append([path.stem, "fixed_source_cut"])
                 if (cut["token_ids"] != trace.get("ids", [])[:cut["tokens"]]
                         or cut["full_tokens"] != len(trace.get("ids", []))
                         or cut["text"] != tok.decode(cut["token_ids"], skip_special_tokens=False)
@@ -961,9 +1109,10 @@ def summarize(directory):
         timed = [r for r in eligible if r["cost"]["request_seconds"] is not None]
         wall_timed = [r for r in eligible if r["cost"]["observed_pipeline_seconds"] is not None]
         complete = len(rows) == n
+        group_seeds = [config["pilot_donor_seed"]] if key[1] == "pilot_source" else config["seeds"]
         values.append({"group": list(key), "planned": n, "saved": len(rows), "complete": complete,
-                       "n_questions": len(expected_questions[key, config["seeds"][0]]),
-                       "planned_seeds": config["seeds"],
+                       "n_questions": len(expected_questions[key, group_seeds[0]]),
+                       "planned_seeds": group_seeds,
                        "correct": sum(r["evaluation"].get("correct") is True for r in rows),
                        "pipeline_success_rate": sum(r["evaluation"].get("correct") is True for r in rows) / n if complete else None,
                        "answer_correct": sum(r.get("answer_evaluation", {}).get("correct") is True for r in rows),
@@ -983,7 +1132,7 @@ def summarize(directory):
                                      "saved": sum(r["condition"]["seed"] == seed for r in rows),
                                      "answer_correct": sum(r["condition"]["seed"] == seed and r.get("answer_evaluation", {}).get("correct") is True for r in rows),
                                      "pipeline_correct": sum(r["condition"]["seed"] == seed and r["evaluation"].get("correct") is True for r in rows)}
-                                    for seed in config["seeds"]]})
+                                    for seed in group_seeds]})
     report = {**result, "groups": values, "accuracy_margin": None, "purpose": plan["purpose"],
               "metric_definitions": {"answer_accuracy": "correct model answers / all planned item-seed cases",
                                      "pipeline_success_rate": "correct answers with valid complete protocol / all planned cases; quality failures count as incorrect"},
@@ -1259,7 +1408,10 @@ def main():
     p.add_argument("--session")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--transition-ab", action="store_true", help="수신 즉답의 닫기 태그와 전환 문장 추가를 비교")
+    mode.add_argument("--pilot-donor-seed", type=int, help="송신 seed를 고정하고 수신 seed·예산별 오프라인 파일럿 실행")
     mode.add_argument("--offline-b-only", action="store_true", help="오프라인 전환 문장 조건과 단독 전체 풀이를 비교")
+    p.add_argument("--pilot-limit", type=int, help="동결 입력에서 ID 해시 순으로 선택할 데이터셋별 문항 수")
+    p.add_argument("--nothinking-baseline", action="store_true", help="단독 즉답에 논문 더미 문장을 넣은 별도 기준선 추가")
     p.add_argument("--reuse-controls", help="같은 입력·모델·설정의 기준선 결과를 읽기 전용으로 재사용할 경로")
     p.add_argument("--reuse-tag-only", action="store_true", help="참조 실행의 일치하는 전환 문장 없는 A도 재사용")
     p.add_argument("--datasets", nargs="+", choices=list(COUNTS),
@@ -1277,7 +1429,9 @@ def main():
     if args.command == "prepare":
         value = prepare(args.inputs, args.config, args.output, session=args.session, datasets=args.datasets,
                         transition_ab=args.transition_ab, reuse_controls=args.reuse_controls,
-                        reuse_tag_only=args.reuse_tag_only, offline_b_only=args.offline_b_only)
+                        reuse_tag_only=args.reuse_tag_only, offline_b_only=args.offline_b_only,
+                        pilot_donor_seed=args.pilot_donor_seed, pilot_limit=args.pilot_limit,
+                        nothinking_baseline=args.nothinking_baseline)
         print(json.dumps({"fingerprint": value["fingerprint"], "planned": len(value["cases"])}))
     elif args.command == "run":
         run(args.directory, resume=args.resume, max_cases=args.max_cases)

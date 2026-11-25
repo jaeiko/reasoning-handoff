@@ -4,7 +4,7 @@ from pathlib import Path
 
 from .audit import audit_run, trace_from_raw
 from .core import ModelSpec, atomic_json, evaluate_output, read_json
-from .plan import planned_cases
+from .plan import planned_cases, solo_conditions
 from .prefix_budget import prefix_budget_policy
 
 
@@ -39,7 +39,7 @@ def check_solo(directory, output=None, *, allow_legacy_boundary=False):
     sample_failures = []
     items = {x["id"]: x for x in read_json(directory / "data_snapshot.json")["items"]}
     cases = {key: c for key, c in planned_cases(manifest["config"], items.values()).items()
-             if c["condition"] in ("solo_on", "solo_off")}
+             if c["condition"] in solo_conditions(manifest["config"])}
     if set(cases) - set(plan):
         blockers.append({"code": "incomplete_solo_plan"})
     present = 0

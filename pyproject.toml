@@ -18,6 +18,7 @@ dev = ["pytest==9.1.1", "ruff==0.14.2"]
 
 [project.scripts]
 handoff = "handoff.cli:main"
+handoff-compare = "handoff_analysis.compare:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -122,6 +122,8 @@ MODELS = {
     ]
 }
 
+NOTHINKING_PREFILL = "Okay, I think I have finished thinking."
+
 CONTROL_MARKERS = (
     "<think>",
     "</think>",

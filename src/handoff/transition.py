@@ -141,6 +141,7 @@ def metrics(totals, n):
 def report(directory, review=None):
     plan, index, journal, b_only = verified_run(directory)
     labels = load_reviews(review, plan["fingerprint"], index)
+    has_nothinking = any(c["kind"] == "solo_nothinking" for c in plan["cases"])
     seen = set()
     counts, measurements = defaultdict(Counter), defaultdict(lambda: defaultdict(Counter))
     for condition, rows, match in review_cases(plan, journal, b_only):
@@ -165,8 +166,11 @@ def report(directory, review=None):
         if control_kind == "online_solo":
             add_measurement(comparison["solo_same_cap"], journal.get(case(item, seed, control_kind, receiver,
                                                                         matched_budget)))
-        elif not b_only:
+        if has_nothinking or (control_kind == "solo" and not b_only):
             add_measurement(comparison["solo_no_thinking"], journal.get(case(item, seed, "solo", receiver, 0)))
+        if has_nothinking:
+            add_measurement(comparison["solo_nothinking_prefill"],
+                            journal.get(case(item, seed, "solo_nothinking", receiver, 0)))
     if labels.keys() - seen:
         raise IntegrityError("검토 목록에 이 실행의 일치하는 전달 문장이 아닌 항목이 있습니다")
     result = {"protocol": plan["fingerprint"], "code_revision": plan["code_revision"],

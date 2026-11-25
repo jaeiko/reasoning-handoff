@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import re
+from decimal import Decimal, InvalidOperation
 
 
-DETECTOR_VERSION = 2
+DETECTOR_VERSION = 3
+NUMBER = re.compile(
+    r"(?<![\w.])[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
+    r"(?:[Ee][+-]?\d+)?(?!\w)"
+)
 LABEL = r"(?P<value>[A-Z]|[0-9]{1,3})(?![\w])"
 DECORATION = r"\s*[:=]?\s*(?:\*\*)?\s*\(?"
 PATTERNS = (
@@ -24,7 +29,9 @@ PATTERNS = (
 )
 
 
-def exposure_audit(prefix, gold, kind):
+def exposure_audit(prefix, gold, kind, *, version=DETECTOR_VERSION):
+    if version not in (2, 3):
+        raise ValueError(f"지원하지 않는 정답 노출 탐지 버전: {version}")
     evidence = []
     normalized = str(gold).strip().strip("()").casefold()
     if kind == "choice":
@@ -42,9 +49,17 @@ def exposure_audit(prefix, gold, kind):
                 })
     else:
         expression = re.escape(str(gold))
-        if kind in ("integer", "number"):
+        numeric = kind in ("integer", "number")
+        if numeric and version == 2:
             expression = r"(?<![\w.])" + expression + r"(?![\w.])"
-        for match in re.finditer(expression, prefix, flags=re.I):
+        matches = NUMBER.finditer(prefix) if numeric and version == 3 else re.finditer(expression, prefix, re.I)
+        for match in matches:
+            if numeric and version == 3:
+                try:
+                    if Decimal(match.group().replace(",", "").replace("−", "-")) != Decimal(str(gold).replace(",", "")):
+                        continue
+                except InvalidOperation:
+                    continue
             evidence.append({
                 "pattern": "gold_surface", "value": match.group(),
                 "start_char": match.start(), "end_char": match.end(),
@@ -53,7 +68,7 @@ def exposure_audit(prefix, gold, kind):
     evidence.sort(key=lambda e: (e["start_char"], e["end_char"], e["pattern"]))
     gold_match = any(e["matches_gold"] for e in evidence)
     return {
-        "detector_version": DETECTOR_VERSION,
+        "detector_version": version,
         "status": "candidate_detected" if evidence else "unresolved",
         "gold_surface_match": gold_match,
         "gold_selection_candidate": any(
@@ -63,3 +78,28 @@ def exposure_audit(prefix, gold, kind):
         "human_review_required": True,
         "absence_proven": False,
     }
+
+
+def first_appearance(trace, tokenizer, gold, kind):
+    """Locate the end of the earliest matched evidence in the donor's original token IDs."""
+    ids = trace["ids"]
+    text = tokenizer.decode(ids, skip_special_tokens=False)
+    evidence = [e for e in exposure_audit(text, gold, kind)["evidence"] if e["matches_gold"]]
+    result = {"full_tokens": len(ids)}
+    for name in ("surface", "selection_candidate"):
+        matches = [e for e in evidence if name == "surface" or e["strength"] == name]
+        result[name] = None
+        if not matches:
+            continue
+        first = min(matches, key=lambda e: e["end_char"])
+        needle = text[:first["end_char"]]
+        low, high = 1, len(ids)
+        while low < high:
+            mid = (low + high) // 2
+            if tokenizer.decode(ids[:mid], skip_special_tokens=False).startswith(needle):
+                high = mid
+            else:
+                low = mid + 1
+        result[name] = {"pattern": first["pattern"], "end_char": first["end_char"],
+                        "tokens": low, "fraction": low / len(ids)}
+    return result

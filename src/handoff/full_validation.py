@@ -19,7 +19,7 @@ from pathlib import Path
 from .audit import audit_run
 from .core import atomic_json, digest, read_json
 from .data import load_items
-from .plan import planned_cases
+from .plan import planned_cases, solo_conditions
 from .readiness import check_solo
 from .report import export_review, paired_comparison, summarize
 from .runner import (
@@ -152,7 +152,7 @@ def paired_solos(config_v2, config_v3, data_path, control, primary, backend="tra
         if any(list((s.path / "records").glob("*.json")) for s in stores.values()):
             raise ValueError("전체 새 생성 검증에서 기존 결과를 가져오거나 덮어쓸 수 없습니다")
         solo_plan = {k: v for k, v in planned_cases(v2, items).items()
-                     if v["condition"] in ("solo_on", "solo_off")}
+                     if v["condition"] in solo_conditions(v2)}
         atomic_json(Path(control) / "plan.json", {"fingerprint": stores[2].fingerprint, "cases": solo_plan})
         stores[3].register_plan()
         # Previously failing questions lead the fixed full cohort; none are removed.
@@ -164,10 +164,11 @@ def paired_solos(config_v2, config_v3, data_path, control, primary, backend="tra
             try:
                 for item in ordered:
                     for seed in v3["seeds"]:
-                        jobs = [(version, thinking) for version in (2, 3) for thinking in (True, False)]
+                        jobs = [(version, kind) for version in (2, 3) for kind in solo_conditions(v3)]
                         random.Random(case_seed(seed, item["id"], key + ":paired_prompt_order")).shuffle(jobs)
-                        for version, thinking in jobs:
-                            record_solo(stores[version], model, key, item, seed, thinking)
+                        for version, kind in jobs:
+                            record_solo(stores[version], model, key, item, seed, kind == "solo_on",
+                                        nothinking=kind == "solo_nothinking")
             finally:
                 model.close()
         if not audit_run(control)["ok"]:
@@ -316,7 +317,7 @@ def compare_full_suite(directory):
         after_rows = [read_json(p) for p in (directory / task["primary"] / "records").glob("*.json")]
         old = {(g["condition"], g["receiver"]): g for g in control["groups"]}
         for group in primary["groups"]:
-            if group["condition"] not in ("solo_on", "solo_off"):
+            if group["condition"] not in ("solo_on", "solo_off", "solo_nothinking"):
                 continue
             before = old[group["condition"], group["receiver"]]
             selected = [r for r in after_rows if (r["condition"], r["receiver"]) ==

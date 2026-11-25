@@ -8,6 +8,7 @@
 
 **새 통제 비교는 [v4 실행 안내](docs/protocol-v4.md)와 `configs/controlled_qwen3_v4.json`을 사용합니다.** v4는 `python -m handoff.controlled` 전용 실행기를 사용하고 새 출력 폴더에 새 기준선을 만듭니다. 아래의 [출력 제약 v2 안내](docs/smoke-v2.md)와 기존 도우미는 이전 실행 재현을 위해 유지합니다. 기존 설정·실험 폴더를 v4로 바꾸지 않습니다.
 
+- [공통 문항 평가와 고정 prefix 파일럿 사용법·수정 기록](docs/evaluation-revisions-2026-11-25.md)
 - [설계 검토 및 교체 문장](docs/design-review.md)
 - [AIME 2025 수식 표기 복원·입력 검증·분리 재실행](docs/aime25-input-repair.md)
 - [실험 프로토콜](docs/protocol.md)

@@ -20,6 +20,7 @@ from .backend import ContextBudgetError, MockTokenizer, create_backend, cuda_mem
 from .core import (
     MAX_MODEL_PARAMETERS,
     MODELS,
+    NOTHINKING_PREFILL,
     atomic_json,
     cut_trace,
     digest,
@@ -32,9 +33,9 @@ from .core import (
 )
 from .contracts import answer_domain, answer_value_valid
 from .data import load_items
-from .exposure import exposure_audit
-from .plan import planned_cases
-from .prefix_budget import LEGACY_MESSAGE, prefix_budget_policy, validate_prefix_cut
+from .exposure import DETECTOR_VERSION, exposure_audit
+from .plan import planned_cases, solo_conditions
+from .prefix_budget import LEGACY_MESSAGE, PrefixIntegrityError, prefix_budget_policy, validate_prefix_cut
 
 
 def validate_config(config):
@@ -53,7 +54,7 @@ def validate_config(config):
     }
     optional = {
         "prompt_version", "answer_policy", "model_pair_policy",
-        "source_failure_policy", "fit_context", "prefill_chunk_size",
+        "source_failure_policy", "fit_context", "prefill_chunk_size", "nothinking_baseline",
     }
     if not required <= set(config) or set(config) - required - optional:
         raise ValueError(
@@ -68,6 +69,8 @@ def validate_config(config):
         raise ValueError("source_failure_policy는 abort 또는 record")
     if type(config.get("fit_context", False)) is not bool:
         raise ValueError("fit_context는 boolean이어야 합니다")
+    if type(config.get("nothinking_baseline", False)) is not bool:
+        raise ValueError("nothinking_baseline은 boolean이어야 합니다")
     chunk = config.get("prefill_chunk_size")
     if chunk is not None and (type(chunk) is not int or chunk < 1):
         raise ValueError("prefill_chunk_size는 양의 정수여야 합니다")
@@ -200,6 +203,7 @@ class Store:
         self.identity = {
             "config": config,
             "data_digest": digest(items),
+            "exposure_detector_version": DETECTOR_VERSION,
             "data_metadata": data_metadata,
             "dataset_counts": {
                 name: sum(r["dataset"] == name for r in items)
@@ -348,14 +352,17 @@ def solo_key(item, key, seed, thinking):
     return ["solo_on" if thinking else "solo_off", item["id"], key, seed]
 
 
-def record_solo(store, model, key, item, seed, thinking):
+def record_solo(store, model, key, item, seed, thinking, *, nothinking=False):
     """One fresh request, shared by ordinary and paired prompt experiments."""
     identity = solo_key(item, key, seed, thinking)
+    if nothinking:
+        identity[0] = "solo_nothinking"
     if store.get(identity):
         return store.get(identity)
     prompt_started = time.perf_counter()
     prompt = make_prompt(
-        model.tokenizer, MODELS[key], store.question(item), thinking
+        model.tokenizer, MODELS[key], store.question(item), thinking,
+        NOTHINKING_PREFILL if nothinking else None,
     )
     prompt_seconds = time.perf_counter() - prompt_started
     store.event("request_started", key=identity, prompt_version=store.config.get("prompt_version", 1),
@@ -433,18 +440,19 @@ def record_solo(store, model, key, item, seed, thinking):
 def offline_solos(store, selected=None):
     for key in selected or store.config["models"]:
         if all(
-            store.get(solo_key(item, key, seed, thinking))
+            store.get([condition, item["id"], key, seed])
             for item in store.items
             for seed in store.config["seeds"]
-            for thinking in (True, False)
+            for condition in solo_conditions(store.config)
         ):
             continue
         model = initialize_model(store, key)
         try:
             for item in store.items:
                 for seed in store.config["seeds"]:
-                    for thinking in (True, False):
-                        record_solo(store, model, key, item, seed, thinking)
+                    for condition in solo_conditions(store.config):
+                        record_solo(store, model, key, item, seed, condition == "solo_on",
+                                    nothinking=condition == "solo_nothinking")
         finally:
             model.close()
 
@@ -650,7 +658,7 @@ def _run_online_pairs(store, pairs):
 def online_pair(store, provider, receiver, source, target):
     for item in store.items:
         for seed in store.config["seeds"]:
-            jobs = [("solo_on", None), ("solo_off", None)] + [
+            jobs = [(kind, None) for kind in solo_conditions(store.config)] + [
                 ("handoff", n) for n in store.config["online_provider_budgets"]
             ]
             random.Random(case_seed(seed, item["id"], provider + receiver)).shuffle(jobs)
@@ -696,7 +704,11 @@ def online_pair(store, provider, receiver, source, target):
                         allow_partial=True,
                     )
                     try:
+                        if trace["status"] == "partial" and donor["finish_reason"] != "length":
+                            raise ValueError("donor_early_stop")
                         prefix = cut_trace(trace["ids"], source.tokenizer, 1.0, "token")
+                    except PrefixIntegrityError:
+                        raise
                     except ValueError as error:
                         failed_at = time.perf_counter()
                         store.save(
@@ -735,7 +747,8 @@ def online_pair(store, provider, receiver, source, target):
                     thinking = condition == "solo_on"
                     prefix = None
                     prompt = make_prompt(
-                        target.tokenizer, MODELS[receiver], store.question(item), thinking
+                        target.tokenizer, MODELS[receiver], store.question(item), thinking,
+                        NOTHINKING_PREFILL if condition == "solo_nothinking" else None,
                     )
                 receiver_started = time.perf_counter()
                 output = target.generate(
