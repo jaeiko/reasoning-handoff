@@ -5,6 +5,7 @@ import math
 import operator
 import re
 import time
+from bisect import bisect_right
 from decimal import Decimal, DecimalException, localcontext
 
 from .core import digest, validate_text
@@ -49,6 +50,16 @@ NUMERIC_ANSWER = re.compile(
 BOUNDARY = re.compile(r"\n|[.!?;,](?=\s|$)|(?<![<>=!])=(?!=)|\\[\])]|\$|\b(?:which equals|equals)\b")
 BOUNDARY_CHARS = "\n.!?;,=])$"
 REQUEST = re.compile(r"\b(?:find|calculate|determine|compute|what is|how many)\b", re.I)
+REQUESTED_EXPRESSION = re.compile(
+    r"\s*\$([^$]+)\$(?=\s*(?:[.!?](?:\s+Here\b|\s*$)|$))", re.I,
+)
+STATEMENT_BREAK = re.compile(r"(?<=[.!?])\s+|\n+")
+TENTATIVE_STATEMENT = re.compile(
+    r"\b(?:let(?: me|['’]s) (?:try|guess|assume)|(?:just|only) (?:a|an) (?:guess|assumption)"
+    r"|(?:this|that|it) is (?:still )?speculative"
+    r"|I (?:still )?can(?:not|['’]t) (?:simplify|determine|derive|compute)\b"
+    r"|maybe|perhaps)\b", re.I,
+)
 RESULT_LIST = re.compile(
     r"\b(?P<role>bases|integers|roots|solutions|sizes|values|numbers)(?:\s+[a-z])?"
     r"\s+(?:are|must be|can only be|:)\s*"
@@ -442,6 +453,13 @@ def certificate(item, text):
     target_text = REQUEST.split(question)[-1]
     request = target_text.lower()
     tail = text.rstrip(" \t\n.!?;,")
+    lines = [line.strip() for line in tail.splitlines() if line.strip()]
+    if not lines:
+        return None
+    statements = STATEMENT_BREAK.split(lines[-1])
+    statement = statements[-1]
+    if TENTATIVE_STATEMENT.search(statement):
+        return None
     if "sum" in request and (match := RESULT_LIST.search(tail)):
         expression = "+".join(re.findall(r"\d+", match["values"]))
         if (re.search(r"\b" + match["role"].lower() + r"\b", request)
@@ -449,34 +467,33 @@ def certificate(item, text):
             return {"kind": "exhaustive_list_to_sum", "expression": expression,
                     "source": match.group(), "derived": derived}
     # The final request sometimes already gives the operation, for example N-2025.
-    target = re.fullmatch(r"\s*\$([^$]+)\$\s*[.!?]?\s*", target_text)
+    target = REQUESTED_EXPRESSION.match(target_text)
     difference = re.search(r"\bdifference between\s*\$([A-Za-z]\w*)\$\s+and\s+\$(\d+)\.?\$",
                            target_text, re.I)
     target_math = (normalize_math(target.group(1)) if target else
                    f"{difference.group(1)}-{difference.group(2)}" if difference else "")
     if target_math:
         bindings = {}
-        statements = {}
+        binding_statements = {}
         original = normalize_math(tail)
+        boundaries = [0, *(m.end() for m in STATEMENT_BREAK.finditer(original)), len(original)]
         new_assignment = False
         for variable in sorted(set(re.findall(r"\b[a-zA-Z_]\w*\b", target_math))):
             pattern = (r"\b" + re.escape(variable) + r"\s*(?:=|is)\s*"
                        r"(-?\d+(?:\.\d+)?)\s*(?=[,.;\n]|(?:\s+and\b)|$)")
             if known := list(re.finditer(pattern, original)):
                 latest = known[-1]
+                boundary = bisect_right(boundaries, latest.start())
+                if TENTATIVE_STATEMENT.search(original, boundaries[boundary - 1], boundaries[boundary]):
+                    continue
                 bindings[variable] = Decimal(latest.group(1))
-                statements[variable] = latest.group()
+                binding_statements[variable] = latest.group()
                 new_assignment |= latest.end() == len(original)
         if new_assignment and (derived := eligible(target_math, item, bindings)):
             return {"kind": "stated_target_with_numeric_input", "expression": target_math,
-                    "source": "\n".join(statements.values()),
+                    "source": "\n".join(binding_statements.values()),
                     "inputs": {k: str(v) for k, v in bindings.items()}, "derived": derived}
     # Bind the calculation to its own assertion, or to an adjacent display-math caption.
-    lines = [line.strip() for line in tail.splitlines() if line.strip()]
-    if not lines:
-        return None
-    statements = re.split(r"(?<=[.!?])\s+", lines[-1])
-    statement = statements[-1]
     excerpt = normalize_math(statement).rstrip(" \t\n.!?;,")
     if item["kind"] == "choice":
         excerpt = normalize_choice_calculation(excerpt, item)

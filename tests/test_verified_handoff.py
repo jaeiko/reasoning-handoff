@@ -86,6 +86,37 @@ def test_numeric_choice_needs_the_requested_subpopulation_and_not_its_complement
     assert not verified.gold_surface(item, "The remaining calculation is 2*(19/20)*(1/20).")
 
 
+def test_live_verifier_uses_completed_bindings_before_an_explanatory_definition():
+    tok = MockTokenizer()
+    item = {**ITEM, "question": r"Find $m+n$. Here $i=\sqrt{-1}$.", "answer": "77"}
+    scenario = (
+        "Let me try m = 70, n = 8. That trial does not fit.\n"
+        "The sum reduces to 73/4. Therefore, m = 73, n = 4,"
+    )
+    stream = tok.encode("<think>\n" + scenario + " so m + n = 77.")
+    watcher = verified.LiveVerifier(tok, MODELS["qwen3_8b"], item, lambda _: None)
+    first_stop(watcher, stream)
+    assert watcher.selected == scenario
+    assert watcher.events[0]["proof"]["inputs"] == {"m": "73", "n": "4"}
+    assert watcher.events[0]["proof"]["derived"] == "77"
+    assert verified.packet(watcher.selected, item, watcher.reason, watcher.selected)[1] == verified.ACCEPTED
+    assert verified.certificate({**item, "question": "Find $m+n$ if the stated condition holds."},
+                                "m = 73, n = 4") is None
+    expression = verified.certificate(item, "m = 73 and n = 4.\nThe requested sum. 73 + 4")
+    assert expression["derived"] == "77"
+
+
+def test_tentative_values_and_incomplete_calculations_are_not_certificates():
+    bindings = {**ITEM, "question": "Find $a+b+c$."}
+    assert verified.certificate(bindings, "a = 3. c = 4. Let me try b = 5,") is None
+    assert verified.certificate(ITEM, "Since I cannot simplify further, the sum is 6 + 7 =") is None
+    assert verified.certificate(ITEM, "Since I cannot simplify further, the sum is 6 + 7") is None
+    assert verified.certificate(ITEM, "Perhaps the final expression is 6 + 7.") is None
+    assert verified.certificate(
+        ITEM, "That was just a guess. The disjoint group sizes are 9 and 4.",
+    )["derived"] == "13"
+
+
 def test_gold_number_detection_preserves_unevaluated_division():
     assert verified.gold_surface(ITEM, "The requested sum equals 13.0.")
     assert not verified.gold_surface(ITEM, "The requested sum is 39/3.")
