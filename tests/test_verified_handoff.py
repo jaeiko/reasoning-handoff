@@ -131,6 +131,28 @@ def test_choice_combinations_are_checked_without_calculating_them_in_the_trace()
     assert not verified.gold_surface(item, trace)
 
 
+def test_geometry_vertex_does_not_stop_choice_reasoning_before_the_calculation():
+    item = {
+        "dataset": "supergpqa", "kind": "choice", "answer": "C",
+        "question": "Find the maximum number of ordered triples.\n(A) 286\n(B) 312\n(C) 572",
+    }
+    setup = "For a circle, if we choose B as the middle point, consider the angle at B."
+    calculation = "The maximum number of ordered triples is 2 * C(13, 3)."
+    prefix = setup + "\n" + calculation
+    tok = MockTokenizer()
+    watcher = verified.LiveVerifier(tok, MODELS["qwen3_4b"], item, lambda _: None)
+    actual = "<think>\n" + prefix
+    assert first_stop(watcher, tok.encode(actual + " Therefore, I choose C.")) == len(tok.encode(actual))
+    assert watcher.selected == prefix
+    assert not verified.answer_cue(item, "For a circle, if we choose B")
+    assert not verified.answer_cue(item, "We choose B as the middle point.")
+    assert verified.packet(prefix, item, watcher.reason, prefix)[1] == verified.ACCEPTED
+    for answer in ("Therefore, I choose C.", "Choose option C", "That should be choice C.",
+                   "The correct answer is **(C)**."):
+        assert verified.answer_cue(item, answer)
+        assert verified.packet(prefix, item, "ready", answer + "\n" + prefix)[0] == ""
+
+
 def test_symbolic_choice_needs_every_numeric_binding():
     item = {"dataset": "supergpqa", "kind": "choice", "answer": "C",
             "question": r"Find $\lfloor \frac{S}{10^{n-2}}\rfloor$" + "\n(A) 19\n(B) 21\n(C) 20"}

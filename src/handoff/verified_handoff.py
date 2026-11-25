@@ -8,7 +8,6 @@ import time
 from decimal import Decimal, DecimalException, localcontext
 
 from .core import digest, validate_text
-from .exposure import exposure_audit
 
 
 PROTOCOL = "verified_pre_answer_v1"
@@ -29,8 +28,17 @@ LITERAL_FRACTION = re.compile(
     r"|(?<![\w.])[+-]?\d+\s*/\s*\d+(?!\w|\.\d)",
 )
 CHOICE_CUE = re.compile(
-    r"\b(?:answer|correct\s+(?:option|choice))\s*(?:is|would be|must be|:|=)"
-    r"\s*(?:option\s+|choice\s+)?\(?(?-i:[A-Z])\)?(?=\s*[.!?;\n])", re.I,
+    r"\b(?:answer|correct\s+(?:option|choice))\s*(?:is|would be|should be|must be|:|=)"
+    r"\s*(?:option\s+|choice\s+)?\*{0,2}\(?(?-i:([A-Z]))\)?\*{0,2}(?=\s*[.!?;\n])", re.I,
+)
+EXPLICIT_CHOICE = re.compile(
+    r"\b(?:choose|select|pick|(?:this|that|it)\s+(?:would|should|must)\s+be)\s+"
+    r"(?:option|choice)\s+\*{0,2}\(?(?-i:([A-Z]))\)?\*{0,2}(?=\s*[.!?;\n]|$)", re.I,
+)
+CHOICE_SENTENCE = re.compile(
+    r"(?:^|[.!?\n])\s*(?:(?:so|thus|therefore|hence|finally)[, ]+)?"
+    r"(?:(?:i|we)\s+)?(?:choose|select|pick)\s+\*{0,2}\(?(?-i:([A-Z]))\)?\*{0,2}"
+    r"(?=\s*[.!?;\n])", re.I,
 )
 NUMERIC_ANSWER = re.compile(
     r"\b(?:final |numerical |requested )?answer\s*(?:is|equals|[:=])\s*"
@@ -387,12 +395,9 @@ def answer_cue(item, text):
     if re.search(r"\\boxed\s*\{|<answer>", text) or NUMERIC_ANSWER.search(text):
         return True
     if item["kind"] == "choice":
-        return CHOICE_CUE.search(text) is not None or any(
-            event["strength"] == "selection_candidate"
-            and event["pattern"] != "answer_selection"
-            and event["value"] in options(item)
-            for event in exposure_audit(text, "", "choice")["evidence"]
-        )
+        labels = options(item)
+        return any(match[1] in labels for pattern in (CHOICE_CUE, EXPLICIT_CHOICE, CHOICE_SENTENCE)
+                   for match in pattern.finditer(text))
     return False
 
 
