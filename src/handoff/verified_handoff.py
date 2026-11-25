@@ -470,7 +470,7 @@ def certificate(item, text):
     target = REQUESTED_EXPRESSION.match(target_text)
     difference = re.search(r"\bdifference between\s*\$([A-Za-z]\w*)\$\s+and\s+\$(\d+)\.?\$",
                            target_text, re.I)
-    target_math = (normalize_math(target.group(1)) if target else
+    target_math = (normalize_math(target.group(1)).strip().removesuffix(".") if target else
                    f"{difference.group(1)}-{difference.group(2)}" if difference else "")
     if target_math:
         bindings = {}

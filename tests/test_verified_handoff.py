@@ -104,6 +104,9 @@ def test_live_verifier_uses_completed_bindings_before_an_explanatory_definition(
                                 "m = 73, n = 4") is None
     expression = verified.certificate(item, "m = 73 and n = 4.\nThe requested sum. 73 + 4")
     assert expression["derived"] == "77"
+    summed = verified.certificate({**item, "question": "Find $a+b.$"},
+                                 "The area is 507√3, where a = 507 and b = 3.")
+    assert summed["derived"] == "510"
 
 
 def test_tentative_values_and_incomplete_calculations_are_not_certificates():
