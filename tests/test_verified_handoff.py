@@ -156,6 +156,24 @@ def test_choice_combinations_are_checked_without_calculating_them_in_the_trace()
     assert not verified.gold_surface(item, trace)
 
 
+def test_counting_cannot_be_stopped_by_arithmetic_describing_a_listed_option():
+    item = {
+        "dataset": "supergpqa", "kind": "choice", "answer": "B",
+        "question": "Find the maximum number of ordered triples.\n(A) 585\n(B) 572",
+    }
+    draft = "Wait, but the answer choices go up to 585, which is 13*45."
+    setup = "Each chosen triangle has one qualifying middle vertex and two endpoint orderings."
+    calculation = "The maximum number of ordered triples is 2 * C(13, 3)."
+    trace = "\n".join((draft, setup, calculation))
+    assert verified.certificate(item, draft) is None
+    tok = MockTokenizer()
+    watcher = verified.LiveVerifier(tok, MODELS["qwen3_8b"], item, lambda _: None)
+    actual = "<think>\n" + trace
+    assert first_stop(watcher, tok.encode(actual + " The answer is option B.")) == len(tok.encode(actual))
+    assert watcher.selected == trace
+    assert verified.packet(trace, item, "ready", trace)[1] == verified.ACCEPTED
+
+
 def test_geometry_vertex_does_not_stop_choice_reasoning_before_the_calculation():
     item = {
         "dataset": "supergpqa", "kind": "choice", "answer": "C",

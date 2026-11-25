@@ -18,6 +18,7 @@ ACCEPTED = "accepted_verified_pre_answer"
 FIRST_PAIRS = 5
 DATASETS = {"aime2025": 30, "mmlupro": 24, "supergpqa": 24}
 OPTION = re.compile(r"(?m)^\(([A-Z])\)[ \t]+(.+)$")
+OPTION_REFERENCE = re.compile(r"\banswer\s+(?:choices?|options?)\b|\b(?:choice|option)\s+\(?(?-i:[A-Z])\b", re.I)
 DECIMAL_SURFACE = re.compile(
     r"(?<![\w.])[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
     r"(?:[eE][+-]?\d{1,4})?(?!\w|\.\d)",
@@ -466,6 +467,9 @@ def certificate(item, text):
                 context = normalize_math(statements[-2])
             elif len(lines) > 1:
                 context = normalize_math(lines[-2])
+        # Re-expressing a listed option is not a derivation of the requested quantity.
+        if item["kind"] == "choice" and OPTION_REFERENCE.search(context):
+            return None
         words = [pattern for key, pattern in TARGET_WORDS.items() if re.search(r"\b"+key+r"\b", request)]
         if (item["kind"] == "choice" and (
                 counted := re.search(r"\btotal\s+number\s+of\s+([a-z]+)\b", request))):
