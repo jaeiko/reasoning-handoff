@@ -940,7 +940,11 @@ def audit(directory):
             trace = row.get("receiver_thought") or {}
             if trace.get("natural_close") and trace["text"].strip() and row["status"] in ("completed", "quality_failure"):
                 tok = tokenizer(condition["receiver"], row["backend"])
-                if row.get("first_appearance") != first_appearance(trace, tok, item["answer"], item["kind"]):
+                expected_appearance = first_appearance(
+                    trace, tok, item["answer"], item["kind"],
+                    version=plan.get("exposure_detector_version", 2),
+                )
+                if row.get("first_appearance") != expected_appearance:
                     errors.append([path.stem, "first_appearance"])
         if (pilot or condition.get("answer_transition")) and (prefix := row.get("transferred_text")):
             origin = plan["control_reference"] if path.stem in reference_keys else plan

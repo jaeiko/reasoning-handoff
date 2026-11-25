@@ -6,11 +6,13 @@ import re
 from decimal import Decimal, InvalidOperation
 
 
-DETECTOR_VERSION = 3
-NUMBER = re.compile(
-    r"(?<![\w.])[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
-    r"(?:[Ee][+-]?\d+)?(?!\w)"
-)
+DETECTOR_VERSION = 4
+NUMBER_BODY = r"(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[Ee][+-]?\d+)?"
+SIGN_SPACING = r"(?:[^\S\r\n]|\\[,;:! ])"
+NUMBER_PATTERNS = {
+    3: re.compile(r"(?<![\w.])[+−-]?" + NUMBER_BODY + r"(?!\w)"),
+    4: re.compile(r"(?<![\w.])(?:[+−-]" + SIGN_SPACING + r"*)?" + NUMBER_BODY + r"(?!\w)"),
+}
 LABEL = r"(?P<value>[A-Z]|[0-9]{1,3})(?![\w])"
 DECORATION = r"\s*[:=]?\s*(?:\*\*)?\s*\(?"
 PATTERNS = (
@@ -30,7 +32,7 @@ PATTERNS = (
 
 
 def exposure_audit(prefix, gold, kind, *, version=DETECTOR_VERSION):
-    if version not in (2, 3):
+    if version != 2 and version not in NUMBER_PATTERNS:
         raise ValueError(f"지원하지 않는 정답 노출 탐지 버전: {version}")
     evidence = []
     normalized = str(gold).strip().strip("()").casefold()
@@ -50,13 +52,18 @@ def exposure_audit(prefix, gold, kind, *, version=DETECTOR_VERSION):
     else:
         expression = re.escape(str(gold))
         numeric = kind in ("integer", "number")
+        number_pattern = NUMBER_PATTERNS.get(version) if numeric else None
         if numeric and version == 2:
             expression = r"(?<![\w.])" + expression + r"(?![\w.])"
-        matches = NUMBER.finditer(prefix) if numeric and version == 3 else re.finditer(expression, prefix, re.I)
+        matches = number_pattern.finditer(prefix) if number_pattern else re.finditer(expression, prefix, re.I)
         for match in matches:
-            if numeric and version == 3:
+            if number_pattern:
+                literal = match.group()
+                if version >= 4:
+                    literal = re.sub(SIGN_SPACING, "", literal)
+                literal = literal.replace(",", "").replace("−", "-")
                 try:
-                    if Decimal(match.group().replace(",", "").replace("−", "-")) != Decimal(str(gold).replace(",", "")):
+                    if Decimal(literal) != Decimal(str(gold).replace(",", "")):
                         continue
                 except InvalidOperation:
                     continue
@@ -80,11 +87,13 @@ def exposure_audit(prefix, gold, kind, *, version=DETECTOR_VERSION):
     }
 
 
-def first_appearance(trace, tokenizer, gold, kind):
+def first_appearance(trace, tokenizer, gold, kind, *, version=DETECTOR_VERSION):
     """Locate the end of the earliest matched evidence in the donor's original token IDs."""
     ids = trace["ids"]
     text = tokenizer.decode(ids, skip_special_tokens=False)
-    evidence = [e for e in exposure_audit(text, gold, kind)["evidence"] if e["matches_gold"]]
+    evidence = [
+        e for e in exposure_audit(text, gold, kind, version=version)["evidence"] if e["matches_gold"]
+    ]
     result = {"full_tokens": len(ids)}
     for name in ("surface", "selection_candidate"):
         matches = [e for e in evidence if name == "surface" or e["strength"] == name]

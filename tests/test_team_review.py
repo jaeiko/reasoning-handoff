@@ -113,6 +113,25 @@ class TeamReviewTests(unittest.TestCase):
         loc = first_appearance({"ids": tok.encode(text)}, tok, "12", "integer")
         self.assertEqual(loc["surface"]["tokens"], len(tok.encode(text[:row["end_char"]])))
 
+    def test_numeric_surface_does_not_drop_a_spaced_sign(self):
+        from handoff.backend import MockTokenizer
+
+        tok = MockTokenizer()
+        for literal in ("- 12", "− 12", "-\t12", r"-\,12", r"−\; 12"):
+            with self.subTest(literal=literal):
+                negative = f"Discarded root: $x = {literal}$."
+                text = negative + " Final answer: $12$."
+                trace = {"ids": tok.encode(text)}
+                self.assertFalse(exposure_audit(negative, "12", "integer")["gold_surface_match"])
+                evidence = exposure_audit(negative, "-12", "integer")["evidence"]
+                self.assertEqual([entry["text"] for entry in evidence], [literal])
+                current = first_appearance(trace, tok, "12", "integer")["surface"]
+                historical = first_appearance(trace, tok, "12", "integer", version=3)["surface"]
+                self.assertEqual(current["tokens"], len(tok.encode(text[:text.rindex("12") + 2])))
+                self.assertLess(historical["tokens"], current["tokens"])
+        positive = exposure_audit("Result: + 12.", "12", "integer")
+        self.assertEqual([entry["text"] for entry in positive["evidence"]], ["+ 12"])
+
     def test_transition_is_an_appended_instruction(self):
         sentence = controlled.STOP_INSTRUCTION
         base = "question quotes " + sentence + "\nassistant\n<think>\n"
