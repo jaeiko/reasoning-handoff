@@ -8,7 +8,7 @@ from . import verified_handoff as v
 from .core import validate_text
 
 
-VERSION = "finishable_pre_answer_v3"
+VERSION = "finishable_pre_answer_v4"
 VARIABLES = r"[A-Za-z](?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)[A-Za-z])*"
 DOMAIN = r"(?P<domain>positive|non[- ]?negative|negative)?\s*(?P<type>integers?|real numbers?)"
 AFTER = re.compile(rf"\b(?P<vars>{VARIABLES})\s+(?:is|are)\s+(?:all\s+)?(?:an?\s+)?(?:(?:relatively prime|coprime|distinct)\s+)?{DOMAIN}\b", re.I)
@@ -41,11 +41,55 @@ def explicit_domains(question):
     return domains
 
 
+def price_with_public_rate(item, prefix):
+    question = v.OPTION.split(item["question"], maxsplit=1)[0]
+    request = re.search(r"(?:\bwhat\b.{0,70}\bcost\b|\bhow much\b|\b(?:find|calculate|determine)\b.{0,55}\bcost\b)",
+                        question, re.I)
+    if not request or re.search(r"\bcost\s+per\b|\bunit (?:cost|price)\b", question[request.start():], re.I):
+        return None
+
+    def units(text):
+        text = re.sub(r"\bkilowatt[- ]hours?\b", "kWh", text, flags=re.I)
+        text = re.sub(r"\bwatt[- ]hours?\b", "Wh", text, flags=re.I)
+        return re.sub(r"\bmultiplied by\b", "*", v.normalize_math(text), flags=re.I)
+
+    # Only a stated *total* cost can license a subsequent "that would be ...".
+    clauses = v.STATEMENT_BREAK.split(prefix.strip().rstrip(".!?;,"))
+    previous = clauses[-2] if len(clauses) > 1 else ""
+    line = units(clauses[-1]).strip()
+    amount = v.PRICE_RATE_PRODUCT.search(line)
+    if not amount or line[amount.end():].strip(" ."):
+        return None
+    lead = line[:amount.start()].strip(" ,:")
+    anaphora = re.fullmatch(r"(?:so,?\s+)?(?:that|this|it)(?:\s+would be|\s+is|['’]s)", lead, re.I)
+    caption = previous if anaphora else lead
+    if (not re.search(r"\b(?:total (?:electricity |energy )?cost|cost in (?:cents|dollars))\b", caption, re.I)
+            or re.search(r"\b(?:subtotal|example|first case|hypothetical)\b", caption, re.I)
+            or v.TENTATIVE_STATEMENT.search(caption) or v.TENTATIVE_STATEMENT.search(lead)):
+        return None
+    currency = amount["currency"].lower().rstrip("s")
+    if not all(re.search(r"\b" + currency + r"s?\.?$", choice, re.I) for choice in v.options(item).values()):
+        return None
+    rates = re.findall(r"(\d+(?:\.\d+)?)\s+" + currency + r"s?\s*(?:/|per\s+)\s*("
+                       + re.escape(amount["unit"]) + r")\b", units(question), re.I)
+    if not rates or {Decimal(rate) for rate, _ in rates} != {Decimal(amount["rate"])}:
+        return None
+    expression = amount["quantity"] + " * " + amount["rate"]
+    derived = v.eligible(expression, item)
+    if derived is None:
+        return None
+    return {"kind": "total_cost_with_matching_units", "expression": expression, "source": clauses[-1],
+            "target_evidence": caption, "public_rate": amount["rate"], "denominator_unit": amount["unit"],
+            "derived": derived}
+
+
 def certificate(item, prefix):
     base = v.certificate(item, prefix)
     if base or item["kind"] != "choice":
         return base
     # The receiver sees the original question. A literal input there need not be repeated by the donor.
+    if price := price_with_public_rate(item, prefix):
+        return price
     question = v.normalize_math(v.OPTION.split(item["question"], maxsplit=1)[0])
     target = v.REQUEST.split(question)[-1]
     if not re.match(r"\s*(?:the\s+)?value\s+of\b", target, re.I):

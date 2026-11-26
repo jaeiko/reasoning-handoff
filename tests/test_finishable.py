@@ -98,3 +98,15 @@ def test_certifies_source_expression_when_operand_is_already_in_the_question():
     assert proof["question_evidence"] == {"x":"Suppose x=sqrt(17)/17"}
     assert policy.packet(item, text, text, "ready", proof)[0] == text
     assert policy.certificate({**item, "question": item["question"].replace("x=", "y=")}, text) is None
+
+
+@pytest.mark.parametrize("quantity,rate_unit", [("kWh", "kWh"), ("kilowatt-hours","kilowatt-hour")])
+def test_cost_continuation_stops_before_a_numeric_answer(quantity, rate_unit):
+    item = {**ITEM, "kind": "choice", "question": "Electricity is 5 cents per kilowatt-hour. What does it cost to run a motor?\n(A) 3 cents\n(B) 6 cents"}
+    text = "Energy usage times the price per unit gives the total cost. That would be 1.2 " + quantity + " * 5 cents/" + rate_unit + "."
+    proof = policy.certificate(item, text)
+    assert proof["kind"] == "total_cost_with_matching_units" and proof["derived"] == "B"
+    assert policy.packet(item, text, text, "ready", proof)[0] == text
+    for wrong in (text.replace("total cost", "loss per unit"), text.replace("5 cents", "4 cents"),
+                  text.replace("cents/" + rate_unit, "cents/mile")):
+        assert policy.certificate(item, wrong) is None
