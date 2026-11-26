@@ -1516,6 +1516,19 @@ def monitor_live_handoff(directory, row, monitor):
     atomic_json(directory / "handoff-verification-progress.json", monitor)
 
 
+def verify_model_environment(path, metadata):
+    if not path.exists():
+        atomic_json(path, metadata)
+        return
+    stored = read_json(path)
+    # Keep the first load measurement. Only inference settings have to match on resume.
+    observed = dict(metadata)
+    stored.pop("load_seconds", None)
+    observed.pop("load_seconds", None)
+    if stored != observed:
+        raise IntegrityError("실제 적재 모델 정보가 달라졌습니다: " + str(path))
+
+
 def run(directory, backend="transformers", *, resume=False, max_cases=None):
     directory = Path(directory).resolve()
     plan, config, items = verify(directory)
@@ -1560,15 +1573,7 @@ def run(directory, backend="transformers", *, resume=False, max_cases=None):
                 model = create_backend(backend, MODELS[key], config["devices"][key], config["dtype"])
                 models[key] = model
                 path = directory / "environment" / (key + ".json")
-                if path.exists() and read_json(path) != model.metadata:
-                    # Loading duration can vary; substantive metadata may not.
-                    a, b = read_json(path), dict(model.metadata)
-                    a.pop("load_seconds", None)
-                    b.pop("load_seconds", None)
-                    if a != b:
-                        raise IntegrityError("실제 적재 모델 정보가 달라졌습니다")
-                elif not path.exists():
-                    atomic_json(path, model.metadata)
+                verify_model_environment(path, model.metadata)
                 warm = make_prompt(model.tokenizer, model.spec, "Return <answer>A</answer>.", False)
                 model.generate(warm, config["answer_tokens"], 0, config["sampling"],
                                answer_domain={"kind": "choice", "labels": ["A"]})

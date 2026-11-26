@@ -309,7 +309,7 @@ def run(directory):
         for key in MODELS_USED:
             model = create_backend("transformers", MODELS[key], config["devices"][key], config["dtype"])
             stack.callback(model.close)
-            write_or_match(directory / "environment" / (key + ".json"), model.metadata)
+            ctl.verify_model_environment(directory / "environment" / (key + ".json"), model.metadata)
             warm = make_prompt(model.tokenizer, model.spec, "Return <answer>A</answer>.", False)
             model.generate(warm, config["answer_tokens"], 0, config["sampling"], answer_domain={"kind": "choice", "labels": ["A"]})
             models[key] = model

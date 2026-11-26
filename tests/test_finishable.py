@@ -2,12 +2,24 @@ import pytest
 
 from handoff import finishable as policy, finishable_study as study, verified_handoff as v, visible_finish
 from handoff.backend import MockTokenizer
-from handoff.controlled import Journal
-from handoff.core import MODELS, digest
+from handoff.controlled import IntegrityError, Journal, verify_model_environment
+from handoff.core import MODELS, digest, read_json
 
 
 ITEM = {"id": "aime2025/test/0", "kind": "integer", "dataset": "aime2025",
         "question": "Let $a$, $b$, and $c$ be integers where $a$, $b$, and $c$ are positive integers. Find $a+b+c$."}
+
+
+def test_resume_ignores_only_model_loading_time(tmp_path):
+    path = tmp_path / "environment" / "example.json"
+    original = {"revision": "abc", "device": "cuda:1", "load_seconds": 1.2,
+                "generation_defaults": {"do_sample": True}}
+    verify_model_environment(path, original)
+    verify_model_environment(path, {**original, "load_seconds": 2.7})
+    assert read_json(path) == original
+    for difference in ({"device": "cuda:0"}, {"revision": "def"}, {"generation_defaults": {"do_sample": False}}):
+        with pytest.raises(IntegrityError):
+            verify_model_environment(path, {**original, **difference})
 
 
 def test_live_rejects_invalid_binding_and_waits_for_repair():
