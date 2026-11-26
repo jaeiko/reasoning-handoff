@@ -21,7 +21,7 @@ DATASETS = {"aime2025": 30, "mmlupro": 24, "supergpqa": 24}
 OPTION = re.compile(r"(?m)^\(([A-Z])\)[ \t]+(.+)$")
 OPTION_REFERENCE = re.compile(r"\banswer\s+(?:choices?|options?)\b|\b(?:choice|option)\s+\(?(?-i:[A-Z])\b", re.I)
 DECIMAL_SURFACE = re.compile(
-    r"(?<![\w.])[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
+    r"(?<![\w.])[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
     r"(?:[eE][+-]?\d{1,4})?(?!\w|\.\d)",
 )
 LITERAL_FRACTION = re.compile(
@@ -54,6 +54,28 @@ REQUESTED_EXPRESSION = re.compile(
     r"\s*\$([^$]+)\$(?=\s*(?:[.!?](?:\s+Here\b|\s*$)|$))", re.I,
 )
 STATEMENT_BREAK = re.compile(r"(?<=[.!?])\s+|\n+")
+EXAMPLE_SCOPE = re.compile(r"\b(?:for|in|as) (?:an? |the )?(?:small(?:er)?|toy|illustrative) example\b", re.I)
+INTERMEDIATE_ROLE = re.compile(
+    r"\b(?P<role>subtotal|summand|(?:partial|intermediate) (?:sum|count|result|value|quantity))"
+    r"\s*(?:\b(?:is|was|equals)\b|=)\s*\$?\s*$", re.I,
+)
+VALUE_ASSERTION = re.compile(
+    r"^\s*(?:the\s+)?(?P<quantity>[a-z]+(?:\s+[a-z]+)*)\s+"
+    r"(?:\b(?:is|was|equals)\b|=)\s*\$?\s*$", re.I,
+)
+OPTION_SELECTION_LEAD = re.compile(
+    r"\b(?:(?:answer|correct (?:option|choice))\s*(?:is|would be|should be|must be|[:=])"
+    r"|choose|select|pick)\s*(?:(?:option|choice)\s+)?$", re.I,
+)
+OPERAND_BEFORE = re.compile(r"[\w)]\s*[+−*/%^×÷-]\s*\(?\s*\$?\s*$")
+OPERAND_AFTER = re.compile(r"^\s*\$?\s*[+−*/%^×÷-]\s*(?:\d|[.(]|[a-z]\b|sqrt\()", re.I)
+BOUND_VALUE = re.compile(
+    r"\bthe value (?:is|equals) (?P<formula>[^,;]+),\s*where (?P<variable>[a-z])\s*=\s*(?P<binding>.+)$",
+    re.I,
+)
+VALUE_TARGET_CAPTION = re.compile(
+    r"\b(?:original|requested|entire) expression\s*(?:is\b|equals\b|=)", re.I,
+)
 TENTATIVE_STATEMENT = re.compile(
     r"\b(?:let(?: me|['’]s) (?:try|test|guess|assume)|(?:just|only) (?:a|an) (?:guess|assumption)"
     r"|(?:this|that|it) is (?:still )?speculative"
@@ -460,6 +482,32 @@ def extremal_count_certificate(item, count, tail, context, expression):
     return None
 
 
+def bound_target_value(item, question, target, tail, statement):
+    if not re.match(r"\s*(?:the\s+)?value\s+of\b", target, re.I):
+        return None
+    binding = BOUND_VALUE.search(normalize_math(statement))
+    if not binding:
+        return None
+    formula, variable, operand = binding.group("formula", "variable", "binding")
+    given = re.search(rf"\b{re.escape(variable)}\s*=\s*(.+?)(?=[.,;]\s|\?|$)", normalize_math(question))
+    value = calculate(operand, operation=False)
+    if not given or value is None or value != calculate(given[1], operation=False):
+        return None
+    # The preceding derivation has to identify this as the requested expression.
+    recent = STATEMENT_BREAK.split(tail[-1600:])[-6:-1]
+    original = next((caption for clause in reversed(recent)
+                     if (caption := VALUE_TARGET_CAPTION.search(normalize_math(clause)))), None)
+    if original is None or TENTATIVE_STATEMENT.search(original.string):
+        return None
+    result = original.string[original.end():].rsplit("=", 1)[-1].rstrip(" .")
+    if re.sub(r"\s+", "", result) != re.sub(r"\s+", "", formula):
+        return None
+    if derived := eligible(formula, item, {variable: value}):
+        return {"kind": "bound_target_value", "expression": formula, "source": statement,
+                "inputs": {variable: operand}, "derived": derived}
+    return None
+
+
 def certificate(item, text):
     question = OPTION.split(item["question"], maxsplit=1)[0]
     target_text = REQUEST.split(question)[-1]
@@ -510,6 +558,8 @@ def certificate(item, text):
     if item["kind"] == "choice":
         excerpt = normalize_choice_calculation(excerpt, item)
         if proof := positive_threshold_certificate(item, question, target_text, excerpt):
+            return proof
+        if proof := bound_target_value(item, question, target_text, tail, statement):
             return proof
     shape = AREA_TARGET.search(target_text)
     scope = named_shoelace_scope(tail, shape) if shape else ""
@@ -599,7 +649,8 @@ def certificate(item, text):
 def answer_cue(item, text):
     if re.search(r"\\boxed\s*\{|<answer>", text):
         return True
-    numbers = list(NUMERIC_ANSWER.finditer(text))
+    numbers = [m for m in NUMERIC_ANSWER.finditer(text)
+               if m["explicit"] or not EXAMPLE_SCOPE.search(statement_before(text, m.start()))]
     if item["kind"] != "choice":
         return bool(numbers)
     choices = options(item)
@@ -616,23 +667,73 @@ def answer_cue(item, text):
                for match in numbers)
 
 
-def gold_surface(item, text):
+def statement_before(text, offset):
+    return STATEMENT_BREAK.split(text[max(0, offset - 250):offset])[-1]
+
+
+def gold_mentions(item, text):
     fractional_answer = False
     if item["kind"] == "integer":
         value = Decimal(item["answer"])
     else:
         option = options(item)[item["answer"]].strip()
-        if re.search(r"(?<!\w)" + re.escape(option) + r"(?!\w)", text, re.I):
-            return True
+        yield from re.finditer(r"(?<!\w)" + re.escape(option) + r"(?!\w|\.\d)", text, re.I)
         value = option_value(option)
         if value is None:
-            return False
+            return
         fractional_answer = LITERAL_FRACTION.search(option) is not None
-    return (
-        any(Decimal(number.replace(",", "")) == value for number in DECIMAL_SURFACE.findall(text))
-        or (fractional_answer and any(calculate(normalize_math(m.group())) == value
-                                      for m in LITERAL_FRACTION.finditer(text)))
-    )
+    for mention in DECIMAL_SURFACE.finditer(text):
+        if Decimal(mention.group().replace(",", "").replace("−", "-")) == value:
+            yield mention
+    if fractional_answer:
+        for mention in LITERAL_FRACTION.finditer(text):
+            if calculate(normalize_math(mention.group())) == value:
+                yield mention
+
+
+def gold_surface(item, text):
+    return next(gold_mentions(item, text), None) is not None
+
+
+def omit_repeated_options(item, text):
+    choices = options(item)
+    if len(choices) < 2:
+        return text
+    lines = [rf"\({label}\)\s+" + r"\s+".join(map(re.escape, option.split()))
+             for label, option in choices.items()]
+    listing = r"(?:\s*[,;]\s*|\s+)".join(lines)
+    return re.sub(r"(?<!\w)" + listing + r"(?!\w|\.\d)",
+                  lambda m: m.group() if OPTION_SELECTION_LEAD.search(statement_before(text, m.start()))
+                  else "\n", text, flags=re.I)
+
+
+def incidental_gold_mention(mention, text, target, target_words):
+    before = statement_before(text, mention.start())
+    after = text[mention.end():mention.end() + 40]
+    if EXAMPLE_SCOPE.search(before):
+        return True
+    if (OPERAND_BEFORE.search(before) or OPERAND_AFTER.match(after)
+            or (mention.group()[0] in "+−-" and re.search(r"[\d)]\s*$", before))):
+        return True
+    if re.search(GENERIC_TARGET, before, re.I):
+        return False
+    if role := INTERMEDIATE_ROLE.search(before):
+        return role["role"].lower() not in target
+    assertion = VALUE_ASSERTION.fullmatch(before)
+    if not target_words or not assertion:
+        return False
+    quantity = assertion["quantity"]
+    if any(re.search(word, quantity, re.I) for word in target_words):
+        return False
+    return any(re.fullmatch(word, quantity, re.I) for word in TARGET_WORDS.values())
+
+
+def unresolved_gold_mention(item, text):
+    if item["kind"] == "choice":
+        text = omit_repeated_options(item, text)
+    target = REQUEST.split(OPTION.split(item["question"], maxsplit=1)[0])[-1].lower()
+    words = {pattern for key, pattern in TARGET_WORDS.items() if re.search(r"\b" + key + r"\b", target)}
+    return any(not incidental_gold_mention(hit, text, target, words) for hit in gold_mentions(item, text))
 
 
 def packet(prefix, item, reason, generated):
@@ -644,8 +745,8 @@ def packet(prefix, item, reason, generated):
         validate_text(prefix)
     except ValueError:
         return "", "invalid_verified_prefix"
-    if gold_surface(item, generated):
-        return "", "gold_number_in_verified_prefix"
+    if unresolved_gold_mention(item, generated):
+        return "", "unresolved_gold_mention"
     return prefix, ACCEPTED
 
 

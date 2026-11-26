@@ -148,6 +148,59 @@ def test_gold_number_detection_preserves_unevaluated_division():
     assert not verified.gold_surface(ITEM, "The requested sum is 39/3.")
 
 
+@pytest.mark.parametrize("earlier", [
+    "The subtotal is 13.",
+    "In a smaller example, the answer is 13.",
+    "There are 13 * 2 possible starting arrangements.",
+])
+def test_same_number_as_an_intermediate_does_not_block_the_handoff(earlier):
+    tok = MockTokenizer()
+    trace = earlier + "\n" + NEEDED
+    watcher = verified.LiveVerifier(tok, MODELS["qwen3_4b"], ITEM, lambda _: None)
+    first_stop(watcher, tok.encode("<think>\n" + trace + " The answer is 13."))
+    assert watcher.selected == trace
+    assert verified.gold_surface(ITEM, trace)
+    assert verified.packet(trace, ITEM, watcher.reason, trace) == (trace, verified.ACCEPTED)
+    for resolved in ("The requested sum equals 13.", "The requested subtotal is 13.",
+                     "The sum is 9 + 4 = 13.",
+                     "The answer is 13.", "In a small example, the final answer is 13."):
+        assert verified.packet(trace, ITEM, "ready", trace + "\n" + resolved)[0] == ""
+
+
+def test_equal_numeric_value_for_a_different_quantity_is_only_an_intermediate():
+    item = {"kind": "choice", "dataset": "mmlupro", "answer": "B",
+            "question": "Find the cost of the electricity.\n(A) 10 cents\n(B) 6 cents"}
+    trace = "The voltage is 6 volts.\nThe total cost is 1.2 kWh * 5 cents/kWh."
+    assert verified.gold_surface(item, trace)
+    assert verified.packet(trace, item, "ready", trace) == (trace, verified.ACCEPTED)
+    for computed in ("The requested cost is 6 cents.", "The product of energy and rate is 6 cents."):
+        assert verified.packet(trace, item, "ready", trace + "\n" + computed)[0] == ""
+
+
+@pytest.mark.parametrize("separator", ["\n", ", "])
+def test_repeated_complete_options_then_bound_expression_is_pre_answer(separator):
+    options = ["(A) 0.501", "(B) 0.757", "(C) 0.815"]
+    item = {"kind": "choice", "dataset": "supergpqa", "answer": "B",
+            "question": r"Suppose $x=\sqrt{17}/17$. What is the value of the scaled integral?"
+                        + "\n" + "\n".join(options)}
+    echoed = "Let me check the options again:\n" + separator.join(options) + "\n"
+    scope = "After correcting the sign, the original expression is (2/π) * I = 1 - x. "
+    bound = "So the value is 1 - x, where x = sqrt(17)/17."
+    trace = echoed + scope + bound
+    tok = MockTokenizer()
+    watcher = verified.LiveVerifier(tok, MODELS["qwen3_4b"], item, lambda _: None)
+    first_stop(watcher, tok.encode("<think>\n" + trace + " This gives 0.757, option B."))
+    assert watcher.selected.rstrip(".") == trace.rstrip(".")
+    assert watcher.events[0]["proof"]["kind"] == "bound_target_value"
+    assert watcher.events[0]["proof"]["derived"] == "B"
+    assert verified.packet(watcher.selected, item, watcher.reason, trace)[1] == verified.ACCEPTED
+    assert verified.certificate(item, echoed + bound) is None
+    assert verified.certificate(item, trace.replace("where x = sqrt(17)/17", "where x = 0.2")) is None
+    assert verified.packet(trace, item, "ready", trace + "\nThe answer is option B.")[0] == ""
+    assert verified.packet(trace, item, "ready", trace + "\nThe requested value is 0.757.")[0] == ""
+    assert verified.packet(trace, item, "ready", trace + "\n(B) 0.757")[0] == ""
+
+
 @pytest.mark.parametrize(("question", "choices", "statement"), [
     ("What does the electricity cost?", "(A) 10 cents\n(B) 6 cents",
      "So the total cost is 1.2 kWh × 5 cents/kWh."),
