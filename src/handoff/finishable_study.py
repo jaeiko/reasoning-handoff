@@ -19,7 +19,7 @@ from .stage_study import COHORT, SOURCE_SHA
 
 MODELS_USED = ("qwen3_4b", "qwen3_8b")
 SETTINGS = ("models", "devices", "dtype", "seeds", "sampling", "answer_tokens", "prefill_chunk_size")
-AREA_PATCH_PARENT = ("a0c16ca57089b1da85a7a498a7cce35f485a4ea3",
+REFERENCE_RELEASE = ("a0c16ca57089b1da85a7a498a7cce35f485a4ea3",
                      "79106dc103fb27047f40d53ee55eb0db234a82d07f847ad0d16afd5c97d3079d")
 
 
@@ -74,7 +74,7 @@ def freeze_reference(parent, directory, plan, items):
     if parent.parent != directory.parent or parent == directory:
         raise ctl.IntegrityError("A reference run must be a sibling of the new run")
     old = read_json(parent / "protocol.json")
-    if ((old["commit"], old["code_digest"]) != AREA_PATCH_PARENT or old["policy"] != "finishable_pre_answer_v4"
+    if ((old["commit"], old["code_digest"]) != REFERENCE_RELEASE or old["policy"] != "finishable_pre_answer_v4"
             or old["fingerprint"] != digest({k: v for k, v in old.items() if k != "fingerprint"})
             or any(old[key] != plan[key] for key in ("config", "files", "counts", "cases", "source_protocols"))
             or any(ctl.sha(parent / n) != h for n, h in plan["files"].items())):
@@ -86,7 +86,8 @@ def freeze_reference(parent, directory, plan, items):
             continue
         if case["kind"] == "cross":
             observed.add(case["item_id"])
-        if case["kind"] in ("full", "direct", "line_no_hint") or not policy.named_area_target(items[case["item_id"]]):
+        item = items[case["item_id"]]
+        if case["kind"] in ("full", "direct", "line_no_hint") or not (policy.named_area_target(item) or policy.threshold_target(item)):
             selected[digest(case)] = row["record_digest"]
     plan["previously_observed_in_source_run_or_replay"] = sorted(observed)
     plan["measurement_reference"] = {"run": parent.name, "protocol": old["fingerprint"], "records": selected}

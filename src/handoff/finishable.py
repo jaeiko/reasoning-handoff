@@ -8,7 +8,7 @@ from . import verified_handoff as v
 from .core import validate_text
 
 
-VERSION = "finishable_pre_answer_v5"
+VERSION = "finishable_pre_answer_v6"
 VARIABLES = r"[A-Za-z](?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)[A-Za-z])*"
 DOMAIN = r"(?P<domain>positive|non[- ]?negative|negative)?\s*(?P<type>integers?|real numbers?)"
 AFTER = re.compile(rf"\b(?P<vars>{VARIABLES})\s+(?:is|are)\s+(?:all\s+)?(?:an?\s+)?(?:(?:relatively prime|coprime|distinct)\s+)?{DOMAIN}\b", re.I)
@@ -91,6 +91,44 @@ def named_area_target(item):
     return None
 
 
+def threshold_target(item):
+    if item["kind"] == "choice":
+        question = v.OPTION.split(item["question"], maxsplit=1)[0]
+        target = v.REQUEST.split(question)[-1]
+        requested = v.POSITIVE_THRESHOLD.search(v.normalize_math(target).strip().rstrip(".!?"))
+        if requested:
+            return question, target, requested
+    return None
+
+
+def derived_threshold(item, prefix, threshold):
+    # A cutoff needs the provider's equivalent inequality and its preceding derivation.
+    question, target, requested = threshold
+    sentences = [s.strip(" .!?;,") for s in re.split(r"(?<=[.!?])\s+|\n+", prefix[-3500:].strip()) if s.strip()]
+    if len(sentences) < 3:
+        return None
+    statement = v.normalize_math(sentences[-1])
+    solve = re.search(r"\b(?:we|I) (?:need to|must|have to) solve\s+(.+?)\s*(>=?)\s*(\d+(?:\.\d+)?)$", statement, re.I)
+    if not solve or v.TENTATIVE_STATEMENT.search(statement) or v.EXAMPLE_SCOPE.search(statement):
+        return None
+    var = requested["variable"]
+    expression = re.sub(r"\s+", "", solve[1])
+    definition = v.normalize_math(sentences[-2])
+    if (not re.search(r"\bformula\b.*?\b(?:is|equals)\s+", definition, re.I)
+            or not re.sub(r"\s+", "", definition).endswith(expression)
+            or v.TENTATIVE_STATEMENT.search(definition) or v.EXAMPLE_SCOPE.search(definition)):
+        return None
+    for earlier in reversed(sentences[-7:-2]):
+        match = v.POSITIVE_THRESHOLD.search(v.normalize_math(earlier))
+        if (match and match["variable"] == var and match["relation"] == requested["relation"]
+                and Decimal(match["limit"]) == Decimal(requested["limit"]) and not v.TENTATIVE_STATEMENT.search(earlier)
+                and not v.EXAMPLE_SCOPE.search(earlier)):
+            normalized = f"smallest {var} such that {solve[1]} {solve[2]} {solve[3]}"
+            if proof := v.positive_threshold_certificate(item, question, target, normalized):
+                return {**proof, "source": sentences[-1], "derivation": [earlier, sentences[-2]]}
+    return None
+
+
 def shoelace_area_chain(item, prefix, target):
     line = prefix.rstrip(" .!?;,\n").rsplit("\n", 1)[-1]
     if "|" not in line or not re.search(r"\barea\s+(?:is|=)", line, re.I):
@@ -115,6 +153,9 @@ def certificate(item, prefix):
     if item["kind"] != "choice":
         target = named_area_target(item)
         return shoelace_area_chain(item, prefix, target) if target else None
+    if "solve" in prefix[-180:].lower() and (threshold := threshold_target(item)):
+        if proof := derived_threshold(item, prefix, threshold):
+            return proof
     # The receiver sees the original question. A literal input there need not be repeated by the donor.
     if price := price_with_public_rate(item, prefix):
         return price

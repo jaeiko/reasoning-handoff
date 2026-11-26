@@ -106,6 +106,17 @@ def test_reused_results_retain_original_costs_and_link_to_the_same_actual_reques
         study.reuse_measurement(new, cross, check_only=True)
 
 
+def test_explicit_minimum_can_be_bound_to_the_next_fully_derived_inequality():
+    item = {"kind":"choice", "question":"Given a positive integer n, determine the smallest n such that f(n) > 15.\n(A) 2\n(B) 3\n(C) 4\n(D) 5"}
+    prefix = ("The problem reduces to finding the smallest n such that the square sum > 15.\n"
+              "The formula for this quantity is n(n+1). Therefore, we need to solve n(n+1) > 15.")
+    assert policy.certificate(item, prefix)["derived"] == "C"
+    for broken in (prefix.replace("formula", "example"),prefix.replace("is n(n+1)", "is n*n"),
+                   prefix.replace("solve n(n+1) > 15", "solve n(n+1) >= 15"),
+                   prefix.replace("square sum > 15", "square sum > 14")):
+        assert policy.certificate(item, broken) is None
+
+
 def test_same_source_for_four_conditions_and_no_duplicate_allocation(tmp_path):
     cases = study.schedule({"aime2025": [ITEM]}, [17])
     assert len(cases) == 14 == len({digest(c) for c in cases})
