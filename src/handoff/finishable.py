@@ -1,0 +1,136 @@
+"""Prospective, answer-key-blind handoff selection for the calculation cohorts."""
+import ast
+import math
+import re
+from decimal import Decimal
+
+from . import verified_handoff as v
+from .core import validate_text
+
+
+VERSION = "finishable_pre_answer_v2"
+VARIABLES = r"[A-Za-z](?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)[A-Za-z])*"
+DOMAIN = r"(?P<domain>positive|non[- ]?negative|negative)?\s*(?P<type>integers?|real numbers?)"
+AFTER = re.compile(rf"\b(?P<vars>{VARIABLES})\s+(?:is|are)\s+(?:all\s+)?(?:an?\s+)?(?:(?:relatively prime|coprime|distinct)\s+)?{DOMAIN}\b", re.I)
+BEFORE = re.compile(rf"\b{DOMAIN}\s+(?P<vars>{VARIABLES})(?=\s*[,.;:]|\s+(?:such|with|satisf|where|and\b)|$)", re.I)
+COPRIME_PAIR = re.compile(r"\b([A-Za-z])\s+and\s+([A-Za-z])\s+are\s+(?:relatively prime|coprime)\b", re.I)
+ASSIGNMENT = r"\b{variable}\s*(?:=|\bis\b)\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?=\s*(?:[,;]|\.(?!\d)|\n|$|\band\b))"
+
+
+def public_item(item):
+    return {key: item[key] for key in ("id", "dataset", "kind", "question")}
+
+
+def donor_question(item):
+    return v.donor_prompt(item) + (
+        " Check the inputs against the explicit conditions of the problem. State what the "
+        "requested final operation acts on, including any required remainder or subtraction. "
+        "For division or a remainder you may first derive the numerator or subtotal. "
+        "Keep the final operation unevaluated and do not select an option."
+    )
+
+
+def explicit_domains(question):
+    stem = v.normalize_math(v.OPTION.split(question, maxsplit=1)[0])
+    domains = {}
+    for pattern in (BEFORE, AFTER):
+        for match in pattern.finditer(stem):
+            for var in re.findall(r"\b[A-Za-z]\b", match["vars"]):
+                domains[var] = ((match["domain"] or "").lower().replace("-", "").replace(" ", ""),
+                                match["type"].lower().startswith("int"))
+    return domains
+
+
+def reject_candidate(item, prefix, proof):
+    inputs = proof.get("inputs", {})
+    trace = v.normalize_math(prefix)
+    question = v.normalize_math(v.OPTION.split(item["question"], maxsplit=1)[0])
+    domains = explicit_domains(item["question"])
+    pairs = COPRIME_PAIR.findall(question)
+    values = {}
+    for var in dict.fromkeys([*domains, *(var for pair in pairs for var in pair)]):
+        sign, integer = domains.get(var, ("", False))
+        matches = list(re.finditer(ASSIGNMENT.format(variable=re.escape(var)), trace))
+        value = v.calculate(str(inputs[var]), operation=False) if var in inputs else None
+        if value is None and matches:
+            match = matches[-1]
+            previous = v.statement_before(trace, match.start())
+            if not v.TENTATIVE_STATEMENT.search(previous):
+                value = Decimal(match[1])
+        if value is None:
+            continue
+        values[var] = value
+        if ((integer and value != value.to_integral_value()) or (sign == "positive" and value <= 0)
+                or (sign == "nonnegative" and value < 0) or (sign == "negative" and value >= 0)):
+            return f"explicit_domain_violation {var}={value} ({sign} {'integer' if integer else 'real'})"
+    for left, right in pairs:
+        if left in values and right in values:
+            a, b = values[left], values[right]
+            if a == a.to_integral_value() and b == b.to_integral_value() and math.gcd(int(a), int(b)) != 1:
+                return f"explicit_coprime_violation {left}={a}, {right}={b}"
+    return None
+
+
+def bound_expression(proof):
+    def bind(match):
+        variable = match[0]
+        if variable not in proof.get("inputs", {}):
+            return variable
+        value = str(proof["inputs"][variable])
+        return value if re.fullmatch(r"\d+(?:\.\d+)?", value) else "(" + value + ")"
+    return re.sub(r"\b[A-Za-z_]\w*\b", bind, proof["expression"])
+
+
+def packet(item, prefix, generated, reason, proof):
+    if reason != "ready" or not proof:
+        return "", reason
+    if v.answer_cue(item, generated):
+        return "", "answer_cue_before_verified_boundary"
+    # This predicts an answer from the candidate, including when the candidate is wrong.
+    # It is never used as the receiver's answer or compared with the benchmark key here.
+    predicted = {**item, "answer": proof["derived"]}
+    if v.unresolved_gold_mention(predicted, generated):
+        return "", "possible_candidate_answer_in_source"
+    if item["kind"] == "choice":
+        text = prefix
+    else:
+        text = "The requested final calculation is " + bound_expression(proof) + "."
+    validate_text(text)
+    if v.answer_cue(item, text) or v.unresolved_gold_mention(predicted, text):
+        return "", "possible_candidate_answer_in_packet"
+    return text, v.ACCEPTED
+
+
+def assisted_packet(item, original, proof):
+    """Only evaluate a proper operand of / or %, or a nested quotient. Never the root."""
+    if not original or not proof:
+        return original, None
+    expression = bound_expression(proof)
+    try:
+        root = ast.parse(expression.strip(), mode="eval").body
+    except (SyntaxError, RecursionError):
+        return original, None
+    total = v.calculate(expression)
+    if total is None:
+        return original, None
+    for node in ast.walk(root):
+        if not isinstance(node, ast.BinOp) or not isinstance(node.op, (ast.Mod, ast.Div)):
+            continue
+        candidates = (node.left, node.right) if node is root else (node, node.left, node.right)
+        for child in candidates:
+            sub = ast.unparse(child)
+            value = v.calculate(sub)
+            if value is None or value == total or abs(value) > 10 ** 24:
+                continue
+            number = format(value, ".12f").rstrip("0").rstrip(".")
+            if Decimal(number) == 0 and value != 0:
+                continue
+            evidence = f"Intermediate calculation: {sub} " + ("= " if Decimal(number) == value else "≈ ") + number + "."
+            candidate = original + "\n" + evidence
+            predicted = {**item, "answer": proof["derived"]}
+            if (v.answer_cue(item, candidate) or v.gold_surface(predicted, number)
+                    or v.unresolved_gold_mention(predicted, candidate)):
+                continue
+            return candidate, {"origin": "external_arithmetic", "operand": sub, "value": number,
+                               "exact": Decimal(number) == value}
+    return original, None

@@ -751,11 +751,13 @@ def packet(prefix, item, reason, generated):
 
 
 class LiveVerifier:
-    def __init__(self, tokenizer, spec, item, record):
+    def __init__(self, tokenizer, spec, item, record, *, reject_candidate=None):
         self.tokenizer = tokenizer
         self.spec = spec
         self.item = item
         self.record = record
+        self.reject_candidate = reject_candidate
+        self.rejections = []
         self.selected = ""
         self.last_seen = 0
         self.last_prefix = ""
@@ -802,8 +804,15 @@ class LiveVerifier:
             self.last_prefix = prefix
             started = time.perf_counter()
             proof = certificate(self.item, prefix)
+            rejected = self.reject_candidate(self.item, prefix, proof) if proof and self.reject_candidate else None
             self.seconds += time.perf_counter() - started
             self.checks += 1
+            if rejected:
+                if not self.rejections or self.rejections[-1]["reason"] != rejected:
+                    self.rejections.append({"trace_chars": end, "donor_tokens": len(ids),
+                                            "prefix_digest": digest(prefix), "reason": rejected})
+                    self.record(self)
+                continue
             if proof is not None:
                 self.selected, self.reason = prefix, "ready"
                 self.events.append({"trace_chars": end, "prefix_digest": digest(prefix),

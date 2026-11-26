@@ -1,0 +1,273 @@
+"""Fresh, interleaved bidirectional study on the previously frozen calculation inputs."""
+import argparse
+import contextlib
+import dataclasses
+import fcntl
+import shutil
+import time
+from collections import Counter
+from pathlib import Path
+
+from . import controlled as ctl, finishable as policy, verified_handoff as v, visible_finish
+from .backend import ContextBudgetError, create_backend
+from .core import MODELS, atomic_json, digest, make_prompt, read_json
+from .data import load_items
+from .runner import case_seed, code_hash, locked, runtime_info
+from .stage_domains import verify_input
+
+MODELS_USED = ("qwen3_4b", "qwen3_8b")
+SETTINGS = ("models", "devices", "dtype", "seeds", "sampling", "answer_tokens", "prefill_chunk_size")
+
+
+def condition(item, seed, kind, receiver, provider=None):
+    return {"item_id": item["id"], "dataset": item["dataset"], "seed": seed, "kind": kind,
+            "receiver": receiver, "provider": provider}
+
+
+def schedule(groups, seeds):
+    cases = []
+    for seed in seeds:
+        for start in range(0, max(map(len, groups.values())), 2):
+            full = []
+            for i in (start, start + 1):
+                for name, items in groups.items():
+                    if i >= len(items):
+                        continue
+                    item = items[i]
+                    models = MODELS_USED if i % 2 == 0 else MODELS_USED[::-1]
+                    for provider, receiver in (models, models[::-1]):
+                        for kind, target in (("donor", provider), ("cross", receiver),
+                                             ("cross_assisted", receiver), ("self_early", provider)):
+                            cases.append(condition(item, seed, kind, target, provider))
+                        for kind in ("direct", "line_no_hint"):
+                            cases.append(condition(item, seed, kind, receiver))
+                        full.append(condition(item, seed, "full", receiver))
+            cases.extend(full)
+    return cases
+
+
+def prepare(previous, directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    with locked(directory):
+        if (directory / "protocol.json").exists():
+            raise FileExistsError("Use run to resume an existing frozen protocol")
+        inputs = directory / "inputs"
+        inputs.mkdir(exist_ok=True)
+        common, files, groups, ancestors = None, {}, {}, {}
+        previously_measured = set()
+        for replay in (previous / "diagnostics").glob("*/plan.json"):
+            cases = read_json(replay).get("cases", [])
+            previously_measured.update(c["item"] for c in cases if isinstance(c, dict) and isinstance(c.get("item"), str))
+        for name, count in v.DATASETS.items():
+            for model in MODELS_USED:
+                origin = previous / model / (name + "-context")
+                old = read_json(origin / "protocol.json")
+                config = read_json(origin / "config.json")
+                if (old["fingerprint"] != digest({k: x for k, x in old.items() if k != "fingerprint"})
+                        or old["config_digest"] != digest(config)):
+                    raise ctl.IntegrityError("Unverified parent manifest or configuration")
+                previously_measured.update(c["item_id"] for c in old["cases"] if c["kind"] == "online"
+                                           and (origin / "records" / (digest(c) + ".json")).is_file())
+                settings = {k: config[k] for k in SETTINGS}
+                if common is None:
+                    common = settings
+                if (settings != common or config["stage_provider"] != model
+                        or settings["seeds"] != [17, 29, 43] or set(settings["models"]) != set(MODELS_USED)
+                        or config["online_datasets"] != [name] or config["stage_protocol"] != v.PROTOCOL):
+                    raise ctl.IntegrityError("Source direction, cohort, seeds or inference settings mismatch")
+                ancestors[f"{name}/{model}"] = old["fingerprint"]
+                for suffix in (".jsonl", ".jsonl.meta.json"):
+                    rel = "inputs/" + name + suffix
+                    actual = ctl.sha(origin / rel)
+                    if actual != old["files"][rel] or actual != files.get(rel, actual):
+                        raise ctl.IntegrityError("Source input hash differs: " + rel)
+                    if rel not in files:
+                        shutil.copyfile(origin / rel, directory / rel)
+                    files[rel] = actual
+            groups[name] = load_items(inputs / (name + ".jsonl"))
+            if len(groups[name]) != count:
+                raise ctl.IntegrityError("Incomplete cohort: " + name)
+            verify_input(name, groups[name], read_json(inputs / (name + ".jsonl.meta.json")))
+        plan = {"policy": policy.VERSION, "code_digest": code_hash(), "commit": ctl.revision(),
+                "config": common, "files": files, "source_protocols": ancestors, "counts": v.DATASETS,
+                "previously_observed_in_source_run_or_replay": sorted(previously_measured),
+                "cases": schedule(groups, common["seeds"])}
+        plan["fingerprint"] = digest(plan)
+        atomic_json(directory / "protocol.json", plan)
+        return plan
+
+
+def verify(directory):
+    p = read_json(directory / "protocol.json")
+    if (p["code_digest"] != code_hash() or p["commit"] != ctl.revision() or p["policy"] != policy.VERSION
+            or p["fingerprint"] != digest({k: a for k, a in p.items() if k != "fingerprint"})
+            or any(ctl.sha(directory / name) != sha for name, sha in p["files"].items())):
+        raise ctl.IntegrityError("Code, manifest or frozen inputs changed")
+    groups = {name: load_items(directory / "inputs" / (name + ".jsonl")) for name in v.DATASETS}
+    if p["cases"] != schedule(groups, p["config"]["seeds"]):
+        raise ctl.IntegrityError("Case schedule differs")
+    return p, {item["id"]: item for rows in groups.values() for item in rows}
+
+
+def source_trial(journal, model, item, seed, config):
+    public = policy.public_item(item)
+
+    def record(verifier):
+        journal.active["handoff_verification"] = {
+            "reason": verifier.reason, "checks": verifier.checks, "wall_seconds": verifier.seconds,
+            "certificates": verifier.events, "rejections": verifier.rejections,
+        }
+        journal.checkpoint()
+
+    verifier = v.LiveVerifier(model.tokenizer, model.spec, public, record, reject_candidate=policy.reject_candidate)
+    record(verifier)
+    source = ctl.thought(journal, model, public, seed, config, "context", "", "donor_thought",
+                         question=policy.donor_question(public), watch_thought=verifier)
+    record(verifier)
+    # A natural close without usable reasoning is a held attempt. Preserve it and measure the actual fallback.
+    if not source["text"].strip():
+        journal.active["observations"].append("held_empty_source")
+        journal.active["quality_flags"] = [flag for flag in journal.active["quality_flags"]
+                                          if flag != "donor_thought:empty_thought"]
+    proof = verifier.events[-1]["proof"] if verifier.events else None
+    text, disposition = policy.packet(public, verifier.selected, source["text"], verifier.reason, proof)
+    journal.active.update(transferred_text=text, stage_disposition=disposition, selected_prefix=verifier.selected,
+                          certificate=proof, posthoc_exposure=bool(text and v.unresolved_gold_mention(item, text)))
+    return {"correct": None, "output_contract_valid": True}
+
+
+def visible_trial(journal, condition_info, model, item, config, packet):
+    prefix = ctl.receiver_prefix({"stage_cut": "finishable", "receiver_budget": 0,
+                                  "answer_transition": "stop_instruction"}, packet)
+    prompt = make_prompt(model.tokenizer, model.spec, item["question"] + "\n\n" + visible_finish.INSTRUCTION,
+                         False, prefix) + "Calculation: "
+    seed = case_seed(condition_info["seed"], item["id"], model.spec.key)
+    stage = {"name": "receiver_visible", "prompt": prompt, "prompt_digest": digest(prompt), "seed": seed,
+             "model": model.spec.key, "sampling": config["sampling"], "visible_lines": 1, "work_limit": 96}
+    journal.active["pending_stage"] = stage
+    journal.checkpoint()
+    output, score, elapsed = visible_finish.generate(model, prompt, item, seed, config, lines=1, work_limit=96)
+    if (len(model.tokenizer.encode(prompt, add_special_tokens=False)) != output["input_tokens"]
+            or len(output["ids"]) != output["output_tokens"]
+            or model.tokenizer.decode(output["ids"], skip_special_tokens=False) != output["raw_text"]):
+        raise ctl.IntegrityError("Receiver token accounting mismatch")
+    journal.active["stages"].append({**stage, "generation": output, "request_seconds": elapsed})
+    journal.active["pending_stage"] = None
+    return score
+
+
+def attach_source(journal, row):
+    journal.active.update(source_reference={"condition": row["condition"], "record_digest": row["record_digest"]},
+                          source_cost=row["cost"])
+
+
+def one(journal, c, item, models, config):
+    kind, seed = c["kind"], c["seed"]
+    model = models[c["receiver"]]
+    journal.start(c)
+    start = time.perf_counter()
+    try:
+        if kind == "donor":
+            score = source_trial(journal, model, item, seed, config)
+        elif kind in {"direct", "full"}:
+            score = ctl.solve(journal, model, item, seed, config, "context" if kind == "full" else 0,
+                              "" if kind == "full" else ctl.STOP_INSTRUCTION)
+        else:
+            packet = ""
+            if c["provider"]:
+                provider = c["provider"]
+                source = journal.get(condition(item, seed, "donor", provider, provider))
+                if source is None or source["status"] != "completed":
+                    raise ctl.Unavailable("No completed donor record")
+                attach_source(journal, source)
+                packet = source["transferred_text"]
+                journal.active.update(stage_disposition=source["stage_disposition"], transferred_text=packet,
+                                      used_no_hint_fallback=not bool(packet), packet_origin="donor_and_question")
+                if kind == "cross_assisted":
+                    packet, assist = policy.assisted_packet(policy.public_item(item), packet, source["certificate"])
+                    journal.active.update(transferred_text=packet, arithmetic_assistance=assist,
+                                          packet_origin="external_arithmetic" if assist else "donor_and_question")
+                    if not assist:
+                        same = journal.get(condition(item, seed, "cross", c["receiver"], provider))
+                        if not same or not same["cost"]["metrics_complete"] or same["transferred_text"] != packet:
+                            raise ctl.Unavailable("Missing identical receiver request")
+                        journal.active["identical_pipeline_reference"] = same["record_digest"]
+                        journal.active["posthoc_exposure"] = same["posthoc_exposure"]
+                        attach_source(journal, same)
+                        journal.active["observed_wall_seconds"] = 0.0
+                        return journal.finish(same["status"], evaluation=same["evaluation"])
+            journal.active["posthoc_exposure"] = bool(packet and v.unresolved_gold_mention(item, packet))
+            score = visible_trial(journal, c, model, item, config, packet)
+        journal.active["observed_wall_seconds"] = time.perf_counter() - start
+        if not score["output_contract_valid"]:
+            journal.active["quality_flags"].append("invalid_output_contract")
+        if journal.active["quality_flags"]:
+            score = {**score, "correct": False}
+        return journal.finish("quality_failure" if journal.active["quality_flags"] else "completed", evaluation=score)
+    except (ctl.Unavailable, ContextBudgetError) as error:
+        journal.active["observed_wall_seconds"] = time.perf_counter() - start
+        return journal.finish("unavailable", error=str(error), metrics_complete=journal.active["pending_stage"] is None)
+
+
+def run(directory):
+    plan, items = verify(directory)
+    config = plan["config"]
+    journal = ctl.Journal(directory, plan, "transformers")
+    with locked(directory), contextlib.ExitStack() as stack:
+        shared = stack.enter_context((directory.parent / ".controlled-pilot.lock").open("a"))
+        fcntl.flock(shared, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        journal.recover()
+        environment = {"runtime": runtime_info(), "models": {k: dataclasses.asdict(MODELS[k]) for k in MODELS_USED}}
+        write_or_match(directory / "environment.json", environment)
+        models = {}
+        for key in MODELS_USED:
+            model = create_backend("transformers", MODELS[key], config["devices"][key], config["dtype"])
+            stack.callback(model.close)
+            write_or_match(directory / "environment" / (key + ".json"), model.metadata)
+            warm = make_prompt(model.tokenizer, model.spec, "Return <answer>A</answer>.", False)
+            model.generate(warm, config["answer_tokens"], 0, config["sampling"], answer_domain={"kind": "choice", "labels": ["A"]})
+            models[key] = model
+        for i, c in enumerate(plan["cases"]):
+            if journal.get(c) is None:
+                atomic_json(directory / "progress.json", {"index": i, "planned": len(plan["cases"]), "case": c, "at": ctl.now()})
+                one(journal, c, items[c["item_id"]], models, config)
+        atomic_json(directory / "complete.json", {"records": len(plan["cases"]), "at": ctl.now()})
+
+
+def write_or_match(path, value):
+    if path.exists() and read_json(path) != value:
+        raise ctl.IntegrityError("Environment differs on resume: " + str(path))
+    atomic_json(path, value)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["prepare", "run", "status", "audit"])
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--previous", type=Path)
+    args = parser.parse_args()
+    directory = args.directory.resolve()
+    if args.action == "prepare":
+        if not args.previous:
+            parser.error("prepare requires --previous")
+        plan = prepare(args.previous.resolve(), directory)
+        print(plan["fingerprint"], len(plan["cases"]), flush=True)
+    elif args.action == "run":
+        run(directory)
+    elif args.action == "audit":
+        from .finishable_audit import audit
+        result = audit(directory)
+        atomic_json(directory / "audit.json", result)
+        print(result["records"], "records checked of", result["planned"], flush=True)
+    else:
+        import json
+        counts = Counter()
+        for path in (directory / "records").glob("*.json"):
+            row = read_json(path)
+            c = row["condition"]
+            counts[(c["dataset"], c["kind"], c["receiver"], row["status"])] += 1
+        print(json.dumps([[*k, n] for k, n in sorted(counts.items())]))
+
+
+if __name__ == "__main__":
+    main()
