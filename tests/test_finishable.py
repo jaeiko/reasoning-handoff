@@ -72,3 +72,17 @@ def test_same_source_for_four_conditions_and_no_duplicate_allocation(tmp_path):
     row = study.one(journal, assisted, {**ITEM, "answer": "117"}, {cross["receiver"]:None}, {})
     assert row["identical_pipeline_reference"] == reference["record_digest"]
     assert row["evaluation"] == reference["evaluation"] and row["cost"]["observed_pipeline_seconds"] == reference["cost"]["observed_pipeline_seconds"]
+
+
+def test_mmlupro_checks_its_quantitative_selection():
+    import csv
+    from handoff.controlled import IntegrityError, sha
+    with study.COHORT.open() as file:
+        ids = [int(r["question_id"]) for r in csv.DictReader(file, delimiter="\t") if r["split"] == "test"]
+    items = [{"id": f"mmlupro/test/{n}", "dataset": "mmlupro"} for n in ids]
+    repo, revision, _, _ = study.HF_DATA["mmlupro"]
+    meta = {"ids": ids, "cohort": "test", "selection_sha256": sha(study.COHORT), "content_sha256": digest(items),
+            "source": {"repo": repo, "revision": revision, "sha256": study.SOURCE_SHA["test"]}}
+    study.verify_cohort("mmlupro", items, meta)
+    with pytest.raises(IntegrityError):
+        study.verify_cohort("mmlupro", items, {**meta, "ids": ids[::-1]})

@@ -1,6 +1,7 @@
 """Fresh, interleaved bidirectional study on the previously frozen calculation inputs."""
 import argparse
 import contextlib
+import csv
 import dataclasses
 import fcntl
 import shutil
@@ -11,9 +12,10 @@ from pathlib import Path
 from . import controlled as ctl, finishable as policy, verified_handoff as v, visible_finish
 from .backend import ContextBudgetError, create_backend
 from .core import MODELS, atomic_json, digest, make_prompt, read_json
-from .data import load_items
+from .data import HF_DATA, load_items
 from .runner import case_seed, code_hash, locked, runtime_info
 from .stage_domains import verify_input
+from .stage_study import COHORT, SOURCE_SHA
 
 MODELS_USED = ("qwen3_4b", "qwen3_8b")
 SETTINGS = ("models", "devices", "dtype", "seeds", "sampling", "answer_tokens", "prefill_chunk_size")
@@ -44,6 +46,22 @@ def schedule(groups, seeds):
                         full.append(condition(item, seed, "full", receiver))
             cases.extend(full)
     return cases
+
+
+def verify_cohort(name, items, meta):
+    if meta.get("content_sha256") != digest(items) or any(i["dataset"] != name for i in items):
+        raise ctl.IntegrityError("Input content differs from metadata")
+    if name != "mmlupro":
+        verify_input(name, items, meta)
+        return
+    with COHORT.open(encoding="utf-8") as file:
+        ids = [int(row["question_id"]) for row in csv.DictReader(file, delimiter="\t") if row["split"] == "test"]
+    repo, revision, _, _ = HF_DATA[name]
+    source = meta["source"]
+    if (meta["cohort"] != "test" or meta["selection_sha256"] != ctl.sha(COHORT) or meta["ids"] != ids
+            or [i["id"] for i in items] != [f"mmlupro/test/{n}" for n in ids]
+            or (source["repo"], source["revision"], source["sha256"]) != (repo, revision, SOURCE_SHA["test"])):
+        raise ctl.IntegrityError("MMLU-Pro quantitative cohort differs from frozen selection")
 
 
 def prepare(previous, directory):
@@ -87,7 +105,7 @@ def prepare(previous, directory):
             groups[name] = load_items(inputs / (name + ".jsonl"))
             if len(groups[name]) != count:
                 raise ctl.IntegrityError("Incomplete cohort: " + name)
-            verify_input(name, groups[name], read_json(inputs / (name + ".jsonl.meta.json")))
+            verify_cohort(name, groups[name], read_json(inputs / (name + ".jsonl.meta.json")))
         plan = {"policy": policy.VERSION, "code_digest": code_hash(), "commit": ctl.revision(),
                 "config": common, "files": files, "source_protocols": ancestors, "counts": v.DATASETS,
                 "previously_observed_in_source_run_or_replay": sorted(previously_measured),
