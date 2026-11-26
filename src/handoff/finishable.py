@@ -8,7 +8,7 @@ from . import verified_handoff as v
 from .core import validate_text
 
 
-VERSION = "finishable_pre_answer_v4"
+VERSION = "finishable_pre_answer_v5"
 VARIABLES = r"[A-Za-z](?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)[A-Za-z])*"
 DOMAIN = r"(?P<domain>positive|non[- ]?negative|negative)?\s*(?P<type>integers?|real numbers?)"
 AFTER = re.compile(rf"\b(?P<vars>{VARIABLES})\s+(?:is|are)\s+(?:all\s+)?(?:an?\s+)?(?:(?:relatively prime|coprime|distinct)\s+)?{DOMAIN}\b", re.I)
@@ -83,10 +83,38 @@ def price_with_public_rate(item, prefix):
             "derived": derived}
 
 
+def named_area_target(item):
+    if item["kind"] == "integer":
+        target = v.AREA_TARGET.search(v.REQUEST.split(item["question"])[-1])
+        if target and target[2]:
+            return target
+    return None
+
+
+def shoelace_area_chain(item, prefix, target):
+    line = prefix.rstrip(" .!?;,\n").rsplit("\n", 1)[-1]
+    if "|" not in line or not re.search(r"\barea\s+(?:is|=)", line, re.I):
+        return None
+    line = re.sub(r"(?<=\d)\s+(?=abs\()", "*", v.normalize_math(line))
+    if (v.TENTATIVE_STATEMENT.search(line)
+            or not re.search(r"\barea\s+(?:is|=)\s*1\s*/\s*2\s*\*\s*abs\(\s*(?:sum|s)_?1\s*-\s*(?:sum|s)_?2\s*\)", line, re.I)
+            or not v.named_shoelace_scope(prefix, target)):
+        return None
+    expression = line.rsplit("=", 1)[-1].strip()
+    if not v.HALF_ABSOLUTE.fullmatch(expression):
+        return None
+    if derived := v.eligible(expression, item):
+        return {"kind": "named_polygon_area_chain", "expression": expression, "source": line, "derived": derived}
+    return None
+
+
 def certificate(item, prefix):
     base = v.certificate(item, prefix)
-    if base or item["kind"] != "choice":
+    if base:
         return base
+    if item["kind"] != "choice":
+        target = named_area_target(item)
+        return shoelace_area_chain(item, prefix, target) if target else None
     # The receiver sees the original question. A literal input there need not be repeated by the donor.
     if price := price_with_public_rate(item, prefix):
         return price
@@ -167,6 +195,44 @@ def bound_expression(proof):
     return re.sub(r"\b[A-Za-z_]\w*\b", bind, proof["expression"])
 
 
+AREA_OWNER = re.compile(
+    r"(?i:\barea\s+(?:of\s+)?(?:the\s+)?(?:(?:" + v.SHAPES + r")\s+)?)\$?([A-Z]{3,})\b"
+)
+
+
+def unrelated_area_value(text, hit, target, other_names):
+    # An unspecified area inherits a name only from the preceding sentence in the same paragraph.
+    paragraph = re.split(r"\n\s*\n", text[max(0, hit.start()-650):hit.start()])[-1]
+    sentences = re.split(r"(?<=[.!?])\s+", paragraph)
+    clause = sentences[-1]
+    if not AREA_OWNER.search(clause):
+        if len(sentences) < 2 or not re.search(r"\bthe area (?:is|=)", clause, re.I):
+            return False
+        clause = sentences[-2] + " " + clause
+    if (re.search(r"\b(?:answer|final|desired|requested|same area|equal in area)\b", clause, re.I)
+            or target[2] in clause or re.search(r"\b" + target[1] + r"\b", clause, re.I)):
+        return False
+    names = {m[1] for m in AREA_OWNER.finditer(clause)}
+    return len(names) == 1 and names <= other_names
+
+
+def unresolved_source_value(predicted, text):
+    target = named_area_target(predicted)
+    unresolved = v.unresolved_gold_mention(predicted, text)
+    if not target or not unresolved:
+        return unresolved
+    other_names = {m[2] for m in v.NAMED_SHAPE.finditer(predicted["question"])
+                   if set(m[2]) != set(target[2])}
+    for clause in re.split(r"(?<=[.!?])\s+|\n+", text):
+        if (re.search(r"\b(?:same (?:area|as)|equal (?:area|to|in area)|areas? (?:are|is) equal)\b", clause, re.I)
+                and (target[2] in clause or re.search(r"\b" + target[1] + r"\b", clause, re.I))
+                and any(name in clause for name in other_names)):
+            return True
+    request = v.REQUEST.split(predicted["question"])[-1].lower()
+    return any(not v.incidental_gold_mention(hit, text, request, {v.TARGET_WORDS["area"]})
+               and not unrelated_area_value(text, hit, target, other_names) for hit in v.gold_mentions(predicted, text))
+
+
 def packet(item, prefix, generated, reason, proof):
     if reason != "ready" or not proof:
         return "", reason
@@ -175,7 +241,7 @@ def packet(item, prefix, generated, reason, proof):
     # This predicts an answer from the candidate, including when the candidate is wrong.
     # It is never used as the receiver's answer or compared with the benchmark key here.
     predicted = {**item, "answer": proof["derived"]}
-    if v.unresolved_gold_mention(predicted, generated):
+    if unresolved_source_value(predicted, generated):
         return "", "possible_candidate_answer_in_source"
     if item["kind"] == "choice":
         text = prefix

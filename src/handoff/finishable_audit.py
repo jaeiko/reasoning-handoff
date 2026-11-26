@@ -4,7 +4,7 @@ from statistics import mean
 
 from . import controlled as ctl, finishable as policy, verified_handoff as v, visible_finish
 from .core import digest
-from .finishable_study import condition, verify
+from .finishable_study import condition, reuse_measurement, verify
 
 
 def summarize(rows):
@@ -30,6 +30,8 @@ def audit(directory):
     samples = []
     for row in rows.values():
         c = row["condition"]
+        if row.get("measurement_origin") or digest(c) in plan.get("measurement_reference", {}).get("records", {}):
+            reuse_measurement(journal, c, check_only=True)
         item, kind = items[c["item_id"]], c["kind"]
         public = policy.public_item(item)
         if row["status"] == "completed" and kind == "donor":

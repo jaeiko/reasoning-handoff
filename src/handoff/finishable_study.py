@@ -19,6 +19,8 @@ from .stage_study import COHORT, SOURCE_SHA
 
 MODELS_USED = ("qwen3_4b", "qwen3_8b")
 SETTINGS = ("models", "devices", "dtype", "seeds", "sampling", "answer_tokens", "prefill_chunk_size")
+AREA_PATCH_PARENT = ("a0c16ca57089b1da85a7a498a7cce35f485a4ea3",
+                     "79106dc103fb27047f40d53ee55eb0db234a82d07f847ad0d16afd5c97d3079d")
 
 
 def condition(item, seed, kind, receiver, provider=None):
@@ -68,7 +70,62 @@ def verify_cohort(name, items, meta):
         raise ctl.IntegrityError("MMLU-Pro quantitative cohort differs from frozen selection")
 
 
-def prepare(previous, directory):
+def freeze_reference(parent, directory, plan, items):
+    if parent.parent != directory.parent or parent == directory:
+        raise ctl.IntegrityError("A reference run must be a sibling of the new run")
+    old = read_json(parent / "protocol.json")
+    if ((old["commit"], old["code_digest"]) != AREA_PATCH_PARENT or old["policy"] != "finishable_pre_answer_v4"
+            or old["fingerprint"] != digest({k: v for k, v in old.items() if k != "fingerprint"})
+            or any(old[key] != plan[key] for key in ("config", "files", "counts", "cases", "source_protocols"))
+            or any(ctl.sha(parent / n) != h for n, h in plan["files"].items())):
+        raise ctl.IntegrityError("Reference code, cases, model settings or inputs differ")
+    journal = ctl.Journal(parent, old, "transformers")
+    selected, observed = {}, set(plan["previously_observed_in_source_run_or_replay"])
+    for case in plan["cases"]:
+        if (row := journal.get(case)) is None:
+            continue
+        if case["kind"] == "cross":
+            observed.add(case["item_id"])
+        if case["kind"] in ("full", "direct", "line_no_hint") or not policy.named_area_target(items[case["item_id"]]):
+            selected[digest(case)] = row["record_digest"]
+    plan["previously_observed_in_source_run_or_replay"] = sorted(observed)
+    plan["measurement_reference"] = {"run": parent.name, "protocol": old["fingerprint"], "records": selected}
+    for name in ("environment.json", *("environment/" + k + ".json" for k in MODELS_USED)):
+        write_or_match(directory / name, read_json(parent / name))
+
+
+def reuse_measurement(journal, case, *, check_only=False):
+    reference = journal.plan.get("measurement_reference", {})
+    key = digest(case)
+    parent_hash = reference.get("records", {}).get(key)
+    if parent_hash is None:
+        return
+    parent = journal.path.parent / reference["run"]
+    old = read_json(parent / "records" / (key + ".json"))
+    stored_hash = old.pop("record_digest")
+    if (old["condition"] != case or old["protocol"] != reference["protocol"]
+            or stored_hash != parent_hash or digest(old) != parent_hash):
+        raise ctl.IntegrityError("Referenced raw measurement changed")
+    old["protocol"] = journal.plan["fingerprint"]
+    old["measurement_origin"] = {"run": parent.name, "protocol": reference["protocol"], "record_digest": parent_hash}
+    if link := old.get("source_reference"):
+        source = journal.get(link["condition"])
+        if source is None or source.get("measurement_origin", {}).get("record_digest") != link["record_digest"]:
+            raise ctl.IntegrityError("Referenced source or receiver no longer matches")
+        if "identical_pipeline_reference" in old:
+            if old["identical_pipeline_reference"] != link["record_digest"]:
+                raise ctl.IntegrityError("Referenced identical request differs")
+            old["identical_pipeline_reference"] = source["record_digest"]
+        old["source_reference"] = {**link, "record_digest": source["record_digest"]}
+    old["record_digest"] = digest(old)
+    saved = journal.get(case)
+    if saved is None and not check_only:
+        atomic_json(journal.path / "records" / (key + ".json"), old)
+    elif saved != old:
+        raise ctl.IntegrityError("Imported measurement differs from its original")
+
+
+def prepare(previous, directory, reuse=None):
     directory.mkdir(parents=True, exist_ok=True)
     with locked(directory):
         if (directory / "protocol.json").exists():
@@ -114,6 +171,8 @@ def prepare(previous, directory):
                 "config": common, "files": files, "source_protocols": ancestors, "counts": v.DATASETS,
                 "previously_observed_in_source_run_or_replay": sorted(previously_measured),
                 "cases": schedule(groups, common["seeds"])}
+        if reuse is not None:
+            freeze_reference(reuse, directory, plan, {i["id"]: i for group in groups.values() for i in group})
         plan["fingerprint"] = digest(plan)
         atomic_json(directory / "protocol.json", plan)
         return plan
@@ -239,6 +298,9 @@ def run(directory):
     with locked(directory), contextlib.ExitStack() as stack:
         shared = stack.enter_context((directory.parent / ".controlled-pilot.lock").open("a"))
         fcntl.flock(shared, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if plan.get("measurement_reference"):
+            for case in plan["cases"]:
+                reuse_measurement(journal, case)
         journal.recover()
         environment = {"runtime": runtime_info(), "models": {k: dataclasses.asdict(MODELS[k]) for k in MODELS_USED}}
         write_or_match(directory / "environment.json", environment)
@@ -268,12 +330,13 @@ def main():
     parser.add_argument("action", choices=["prepare", "run", "status", "audit"])
     parser.add_argument("directory", type=Path)
     parser.add_argument("--previous", type=Path)
+    parser.add_argument("--reuse-from", type=Path)
     args = parser.parse_args()
     directory = args.directory.resolve()
     if args.action == "prepare":
         if not args.previous:
             parser.error("prepare requires --previous")
-        plan = prepare(args.previous.resolve(), directory)
+        plan = prepare(args.previous.resolve(), directory, args.reuse_from.resolve() if args.reuse_from else None)
         print(plan["fingerprint"], len(plan["cases"]), flush=True)
     elif args.action == "run":
         run(directory)

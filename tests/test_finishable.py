@@ -55,6 +55,57 @@ def test_visible_limits_and_blinded_selection():
     assert policy.public_item({**ITEM, "answer": "123"}) == policy.public_item({**ITEM, "answer": "234"})
 
 
+def test_area_of_a_different_named_shape_can_equal_the_target():
+    item = {**ITEM, "question": "Given triangle ABC and quadrilateral DEFG, find the area of heptagon ABHIDJK."}
+    predicted = {**item, "answer": "40"}
+    history = "The area of ABC is 8 * 5 = 40.\n\nLet me confirm the area of ABC. Since the height is 5, the area is 8 * 5 = 40."
+    assert not policy.unresolved_source_value(predicted, history)
+    for disclosure in ("The total is 40.", "The heptagon's area is 40.", "The area of ABHIDJK is 40.",
+                       "The requested value is 40.", "The heptagon has the same area as ABC."):
+        assert policy.unresolved_source_value(predicted, history + "\n\n" + disclosure)
+    assert policy.unresolved_source_value(predicted, "The area of unknown polygon XYZ is 40.")
+
+
+def test_named_polygon_chain_must_include_the_signed_shoelace_sum():
+    item = {**ITEM, "question": "Given triangle ABC, find the area of heptagon ABHIDJK."}
+    setup = "Coordinates for heptagon ABHIDJK. Apply the shoelace formula.\n"
+    line = "The area is 1/2 |sum1 - sum2| = 1/2 |110 - 30|"
+    proof = policy.certificate(item, setup + line)
+    assert proof["derived"] == "40"
+    assert policy.packet(item, setup + line, setup + line + " =", "ready", proof)[0]
+    assert policy.certificate(item, setup.replace("heptagon ABHIDJK", "triangle ABC") + line) is None
+    assert not policy.packet(item, setup + line, setup + line + " = 40.", "ready", proof)[0]
+
+
+def test_reused_results_retain_original_costs_and_link_to_the_same_actual_requests(tmp_path):
+    cases = study.schedule({"aime2025": [ITEM]}, [17])[:3]
+    donor, cross, assisted = cases
+    old = Journal(tmp_path / "parent", {"fingerprint": "first", "cases": cases}, "transformers")
+    old.start(donor)
+    source = old.finish("completed", transferred_text="Compute 3+4.", observed_wall_seconds=2)
+    old.start(cross)
+    study.attach_source(old, source)
+    actual = old.finish("completed", transferred_text="Compute 3+4.", observed_wall_seconds=1)
+    old.start(assisted)
+    study.attach_source(old, actual)
+    alias = old.finish("completed", identical_pipeline_reference=actual["record_digest"], observed_wall_seconds=0)
+    refs = {digest(c): r["record_digest"] for c, r in zip(cases, (source, actual, alias), strict=True)}
+    plan = {"fingerprint": "second", "cases": cases,
+            "measurement_reference": {"run": "parent", "protocol": "first", "records": refs}}
+    new = Journal(tmp_path / "child", plan, "transformers")
+    for case in cases:
+        study.reuse_measurement(new, case)
+        study.reuse_measurement(new, case, check_only=True)
+    assert new.get(assisted)["cost"] == alias["cost"]
+    assert new.get(assisted)["identical_pipeline_reference"] == new.get(cross)["record_digest"]
+    assert new.get(cross)["source_reference"]["record_digest"] == new.get(donor)["record_digest"]
+    assert new.get(cross)["measurement_origin"]["record_digest"] == actual["record_digest"]
+    from handoff.core import atomic_json
+    atomic_json(old.path / "records" / (digest(cross) + ".json"), {**actual, "observed_wall_seconds": 100})
+    with pytest.raises(study.ctl.IntegrityError):
+        study.reuse_measurement(new, cross, check_only=True)
+
+
 def test_same_source_for_four_conditions_and_no_duplicate_allocation(tmp_path):
     cases = study.schedule({"aime2025": [ITEM]}, [17])
     assert len(cases) == 14 == len({digest(c) for c in cases})
