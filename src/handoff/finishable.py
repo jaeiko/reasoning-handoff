@@ -8,7 +8,7 @@ from . import verified_handoff as v
 from .core import validate_text
 
 
-VERSION = "finishable_pre_answer_v2"
+VERSION = "finishable_pre_answer_v3"
 VARIABLES = r"[A-Za-z](?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)[A-Za-z])*"
 DOMAIN = r"(?P<domain>positive|non[- ]?negative|negative)?\s*(?P<type>integers?|real numbers?)"
 AFTER = re.compile(rf"\b(?P<vars>{VARIABLES})\s+(?:is|are)\s+(?:all\s+)?(?:an?\s+)?(?:(?:relatively prime|coprime|distinct)\s+)?{DOMAIN}\b", re.I)
@@ -39,6 +39,48 @@ def explicit_domains(question):
                 domains[var] = ((match["domain"] or "").lower().replace("-", "").replace(" ", ""),
                                 match["type"].lower().startswith("int"))
     return domains
+
+
+def certificate(item, prefix):
+    base = v.certificate(item, prefix)
+    if base or item["kind"] != "choice":
+        return base
+    # The receiver sees the original question. A literal input there need not be repeated by the donor.
+    question = v.normalize_math(v.OPTION.split(item["question"], maxsplit=1)[0])
+    target = v.REQUEST.split(question)[-1]
+    if not re.match(r"\s*(?:the\s+)?value\s+of\b", target, re.I):
+        return None
+    tail = v.STATEMENT_BREAK.split(prefix.strip().rstrip(".!?;,").rstrip())[-1]
+    statement = v.normalize_math(tail)
+    caption = v.VALUE_TARGET_CAPTION.search(statement)
+    if not caption or v.TENTATIVE_STATEMENT.search(statement):
+        return None
+    expression = statement[caption.end():].rsplit("=", 1)[-1].strip(" .")
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except (SyntaxError, RecursionError):
+        return None
+    variables = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)
+                 and not re.fullmatch(v.FUNCTION, node.id)}
+    if not variables:
+        return None
+    inputs, values, evidence = {}, {}, {}
+    for var in sorted(variables):
+        pattern = (r"\b(?:suppose|given|where|let|with)(?:\s+that)?\s+" + re.escape(var)
+                   + r"\s*=\s*(.+?)(?=[,;!?]|\.(?!\d)|$)")
+        bindings = list(re.finditer(pattern, question, re.I))
+        if len(bindings) != 1:
+            return None
+        literal = bindings[0][1].strip()
+        value = v.calculate(literal, operation=False)
+        if value is None:
+            return None
+        inputs[var], values[var], evidence[var] = literal, value, bindings[0][0]
+    prediction = v.eligible(expression, item, values)
+    if prediction is None:
+        return None
+    return {"kind": "target_with_question_inputs", "expression": expression, "source": tail,
+            "inputs": inputs, "input_origin": "question", "question_evidence": evidence, "derived": prediction}
 
 
 def reject_candidate(item, prefix, proof):

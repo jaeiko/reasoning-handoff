@@ -6,7 +6,7 @@ from handoff.controlled import Journal
 from handoff.core import MODELS, digest
 
 
-ITEM = {"id": "example", "kind": "integer", "dataset": "aime2025",
+ITEM = {"id": "aime2025/test/0", "kind": "integer", "dataset": "aime2025",
         "question": "Let $a$, $b$, and $c$ be integers where $a$, $b$, and $c$ are positive integers. Find $a+b+c$."}
 
 
@@ -86,3 +86,15 @@ def test_mmlupro_checks_its_quantitative_selection():
     study.verify_cohort("mmlupro", items, meta)
     with pytest.raises(IntegrityError):
         study.verify_cohort("mmlupro", items, {**meta, "ids": ids[::-1]})
+
+
+def test_certifies_source_expression_when_operand_is_already_in_the_question():
+    item = {**ITEM, "kind": "choice", "question": "Suppose $x=\\sqrt{17}/17$. What is the value of the integral?\n(A) 0.682\n(B) 0.757"}
+    assert policy.certificate(item, "An intermediate integral is 1 - x.") is None
+    assert policy.certificate(item, "Perhaps the original expression is 1 - x.") is None
+    text = "The original expression is (2/π) * I = 1 - x."
+    proof = policy.certificate(item, text)
+    assert proof["kind"] == "target_with_question_inputs" and proof["derived"] == "B"
+    assert proof["question_evidence"] == {"x":"Suppose x=sqrt(17)/17"}
+    assert policy.packet(item, text, text, "ready", proof)[0] == text
+    assert policy.certificate({**item, "question": item["question"].replace("x=", "y=")}, text) is None

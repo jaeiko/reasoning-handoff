@@ -34,7 +34,7 @@ def audit(directory):
         public = policy.public_item(item)
         if row["status"] == "completed" and kind == "donor":
             raw, selected = row["donor_thought"]["text"], row["selected_prefix"]
-            proof = v.certificate(public, selected) if selected else None
+            proof = policy.certificate(public, selected) if selected else None
             if selected and (not raw.lstrip().startswith(selected) or policy.reject_candidate(public, selected, proof)):
                 raise ctl.IntegrityError("Invalid source boundary or explicit domain")
             actual = policy.packet(public, selected, raw, row["handoff_verification"]["reason"], proof)

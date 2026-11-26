@@ -27,6 +27,10 @@ def condition(item, seed, kind, receiver, provider=None):
 
 
 def schedule(groups, seeds):
+    # Preserve the former prospective study's numeric AIME order, independent of the JSONL export order.
+    groups = dict(groups)
+    if "aime2025" in groups:
+        groups["aime2025"] = sorted(groups["aime2025"], key=lambda row: int(row["id"].rsplit("/", 1)[-1]))
     cases = []
     for seed in seeds:
         for start in range(0, max(map(len, groups.values())), 2):
@@ -137,7 +141,8 @@ def source_trial(journal, model, item, seed, config):
         }
         journal.checkpoint()
 
-    verifier = v.LiveVerifier(model.tokenizer, model.spec, public, record, reject_candidate=policy.reject_candidate)
+    verifier = v.LiveVerifier(model.tokenizer, model.spec, public, record, reject_candidate=policy.reject_candidate,
+                              find_candidate=policy.certificate)
     record(verifier)
     source = ctl.thought(journal, model, public, seed, config, "context", "", "donor_thought",
                          question=policy.donor_question(public), watch_thought=verifier)
