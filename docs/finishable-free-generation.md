@@ -75,13 +75,26 @@ Use a separate checkout pinned to the new commit and a new results directory.
 The existing run stays pinned to its original checkout and protocol. Do not
 replace its source or try to resume its old protocol with the new commit.
 
+The server uses a shared Python environment. Set `FREEGEN_CHECKOUT` to the new
+pinned checkout and `FREEGEN_PYTHON` to that environment's Python executable.
+Pin the import path **per command**, so an existing editable installation cannot
+silently select another checkout. Check the commit and imported source first:
+
+```bash
+git -C "$FREEGEN_CHECKOUT" rev-parse HEAD
+PYTHONPATH="$FREEGEN_CHECKOUT/src" "$FREEGEN_PYTHON" -c \
+  'import handoff.finishable_study as study; print(study.__file__)'
+```
+
+The printed module must be under `FREEGEN_CHECKOUT/src/handoff`.
+
 `--previous` still refers to the original verified source-run tree used to
 prepare the current finishable study: `<model>/<dataset>-context/`. It is not
 the current finishable results directory. Use the same value as the existing
 study's preparation command.
 
 ```bash
-python -m handoff.finishable_study prepare \
+PYTHONPATH="$FREEGEN_CHECKOUT/src" "$FREEGEN_PYTHON" -m handoff.finishable_study prepare \
   "$NEW_RUN" --previous "$ORIGINAL_VERIFIED_SOURCE_RUNS" \
   --receiver-free-generation \
   --reuse-from "$EXISTING_FINISHABLE_RUN"
@@ -107,9 +120,9 @@ After the current GPU experiment releases the shared lock, run a small number
 of new conditions, then audit:
 
 ```bash
-python -m handoff.finishable_study run "$NEW_RUN" --limit 12
-python -m handoff.finishable_study audit "$NEW_RUN"
-python -m handoff.finishable_study status "$NEW_RUN"
+PYTHONPATH="$FREEGEN_CHECKOUT/src" "$FREEGEN_PYTHON" -m handoff.finishable_study run "$NEW_RUN" --limit 12
+PYTHONPATH="$FREEGEN_CHECKOUT/src" "$FREEGEN_PYTHON" -m handoff.finishable_study audit "$NEW_RUN"
+PYTHONPATH="$FREEGEN_CHECKOUT/src" "$FREEGEN_PYTHON" -m handoff.finishable_study status "$NEW_RUN"
 ```
 
 The limit counts newly attempted conditions, including failures, and skips
@@ -122,8 +135,8 @@ guarantee coverage when the parent snapshot is partial.
 Then resume the same frozen protocol without a limit:
 
 ```bash
-python -m handoff.finishable_study run "$NEW_RUN"
-python -m handoff.finishable_study audit "$NEW_RUN"
+PYTHONPATH="$FREEGEN_CHECKOUT/src" "$FREEGEN_PYTHON" -m handoff.finishable_study run "$NEW_RUN"
+PYTHONPATH="$FREEGEN_CHECKOUT/src" "$FREEGEN_PYTHON" -m handoff.finishable_study audit "$NEW_RUN"
 ```
 
 Do not infer a research improvement from a canary, an incomplete set of pairs,
