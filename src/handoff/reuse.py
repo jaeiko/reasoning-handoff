@@ -59,6 +59,13 @@ def audit_solo_reuse(directory, manifest, records):
             raise ValueError("보존한 원본 manifest가 변경됐습니다")
         if source.exists() and file_sha(source / "manifest.json") != report["source_manifest_sha256"]:
             raise ValueError("기존 실행의 원본 manifest가 변경됐습니다")
+        source_policy = read_json(bundled / "manifest.json")["config"].get("source_failure_policy", "abort")
+        target_policy = manifest["config"].get("source_failure_policy", "abort")
+        policies = {"source": source_policy, "rebuilt": target_policy}
+        regrades = report.get("regraded_records", {})
+        if (report.get("source_failure_policy", policies) != policies
+                or not set(regrades).issubset(report["records"])):
+            raise ValueError("정책 변경 또는 재채점 문항의 출처가 다릅니다")
         for case_id, origin in report["records"].items():
             row = records.get(case_id)
             if row is None:
@@ -75,8 +82,17 @@ def audit_solo_reuse(directory, manifest, records):
             if source.exists() and file_sha(external) != origin["source_file_sha256"]:
                 raise ValueError("기존 실행의 원본 단독 기록이 변경됐습니다: " + case_id)
             ignored = {"fingerprint", "cuts", "generation_origin"}
-            if case_id in report.get("regraded_records", {}):
-                # Listed policy regrades; audit_run re-derives both from the raw text.
+            if case_id in regrades:
+                # The only parse change caused by allow_empty is a closed, blank trace.
+                statuses = ["empty" if policy == "record" else "invalid_trace"
+                            for policy in (source_policy, target_policy)]
+                change = {"item_id": row["item_id"], "receiver": row["receiver"],
+                          "trace_status": [original["trace"]["status"], row["trace"]["status"]],
+                          "correct": [original["evaluation"].get("correct"), row["evaluation"].get("correct")]}
+                if (row["condition"] != "solo_on" or statuses[0] == statuses[1]
+                        or statuses != change["trace_status"] or change != regrades[case_id]
+                        or original["trace"]["text"] != row["trace"]["text"] or row["trace"]["text"].strip()):
+                    raise ValueError("빈 풀이의 정책 변경으로 설명할 수 없는 재채점: " + case_id)
                 ignored |= {"trace", "evaluation"}
             if {k: v for k, v in row.items() if k not in ignored} != {
                 k: v for k, v in original.items() if k not in ignored
@@ -131,6 +147,8 @@ def rebuild_solos(source, output, config_path, source_code, *, data_path=None,
         raise ValueError("원본 생성 코드와 지정한 원본 checkout이 다릅니다")
     contract = generation_contract(source_code)
     current_contract = generation_contract(Path(__file__).resolve().parents[2])
+    if accept_generation_change is not None:
+        accept_generation_change = accept_generation_change.strip()
     if contract != current_contract and not accept_generation_change:
         raise ValueError("풀이 생성 코드가 변경돼 단독 결과를 재사용할 수 없습니다")
     # Runs started straight from a data file have no bundled inputs; the digest

@@ -6,7 +6,7 @@ import re
 from decimal import Decimal, InvalidOperation
 
 
-DETECTOR_VERSION = 5
+DETECTOR_VERSION = 6
 NUMBER_BODY = r"(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[Ee][+-]?\d+)?"
 SIGN_SPACING = r"(?:[^\S\r\n]|\\[,;:! ])"
 NUMBER_PATTERNS = {
@@ -14,7 +14,7 @@ NUMBER_PATTERNS = {
     4: re.compile(r"(?<![\w.])(?:[+−-]" + SIGN_SPACING + r"*)?" + NUMBER_BODY + r"(?!\w)"),
 }
 # v5 changes only choice labels (below); numeric matching is the same as v4.
-NUMBER_PATTERNS[5] = NUMBER_PATTERNS[4]
+NUMBER_PATTERNS[5] = NUMBER_PATTERNS[6] = NUMBER_PATTERNS[4]
 LABEL = r"(?P<value>[A-Z]|[0-9]{1,3})(?![\w])"
 DECORATION = r"\s*[:=]?\s*(?:\*\*)?\s*\(?"
 PATTERNS = (
@@ -46,7 +46,15 @@ def exposure_audit(prefix, gold, kind, *, version=DETECTOR_VERSION):
                 # upper case. Otherwise the article in "that would be a ..." or
                 # "choose a ..." is read as selecting option A, which inflated
                 # exposure for gold-A items only (LogiQA 50% cuts: 21/79 A flags).
-                if version >= 5 and value.isalpha() and not value.isupper():
+                if version == 5 and value.isalpha() and not value.isupper():
+                    continue
+                # In prose, an unmarked "a" before a noun is usually an article.
+                # Explicit labels, tags and other lowercase options remain evidence.
+                if (version >= 6 and value == "a" and name in {"choose", "would_be", "answer_selection"}
+                        and not re.search(r"(?:option\s+|choice\s+|\(\s*|\*\*\s*)$",
+                                          prefix[match.start():match.start("value")], re.I)
+                        and re.match(r"\s+(?!(?:because|since|or|and|as)\b)[a-z]",
+                                     prefix[match.end("value"):], re.I)):
                     continue
                 evidence.append({
                     "pattern": name,
