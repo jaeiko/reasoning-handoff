@@ -59,6 +59,13 @@ def audit_solo_reuse(directory, manifest, records):
             raise ValueError("보존한 원본 manifest가 변경됐습니다")
         if source.exists() and file_sha(source / "manifest.json") != report["source_manifest_sha256"]:
             raise ValueError("기존 실행의 원본 manifest가 변경됐습니다")
+        source_policy = read_json(bundled / "manifest.json")["config"].get("source_failure_policy", "abort")
+        target_policy = manifest["config"].get("source_failure_policy", "abort")
+        policies = {"source": source_policy, "rebuilt": target_policy}
+        regrades = report.get("regraded_records", {})
+        if (report.get("source_failure_policy", policies) != policies
+                or not set(regrades).issubset(report["records"])):
+            raise ValueError("정책 변경 또는 재채점 문항의 출처가 다릅니다")
         for case_id, origin in report["records"].items():
             row = records.get(case_id)
             if row is None:
@@ -75,6 +82,18 @@ def audit_solo_reuse(directory, manifest, records):
             if source.exists() and file_sha(external) != origin["source_file_sha256"]:
                 raise ValueError("기존 실행의 원본 단독 기록이 변경됐습니다: " + case_id)
             ignored = {"fingerprint", "cuts", "generation_origin"}
+            if case_id in regrades:
+                # The only parse change caused by allow_empty is a closed, blank trace.
+                statuses = ["empty" if policy == "record" else "invalid_trace"
+                            for policy in (source_policy, target_policy)]
+                change = {"item_id": row["item_id"], "receiver": row["receiver"],
+                          "trace_status": [original["trace"]["status"], row["trace"]["status"]],
+                          "correct": [original["evaluation"].get("correct"), row["evaluation"].get("correct")]}
+                if (row["condition"] != "solo_on" or statuses[0] == statuses[1]
+                        or statuses != change["trace_status"] or change != regrades[case_id]
+                        or original["trace"]["text"] != row["trace"]["text"] or row["trace"]["text"].strip()):
+                    raise ValueError("빈 풀이의 정책 변경으로 설명할 수 없는 재채점: " + case_id)
+                ignored |= {"trace", "evaluation"}
             if {k: v for k, v in row.items() if k not in ignored} != {
                 k: v for k, v in original.items() if k not in ignored
             }:
@@ -87,13 +106,24 @@ def audit_solo_reuse(directory, manifest, records):
     return errors
 
 
-def rebuild_solos(source, output, config_path, source_code):
-    """Import all saved solos, never handoff answers; unfinished solos remain planned."""
+# Keys that only change how saved solos are cut or how failed sources are
+# reported. Neither alters a single generated token, so solos stay reusable.
+REUSE_NEUTRAL_KEYS = {"boundary", "source_failure_policy"}
+
+
+def rebuild_solos(source, output, config_path, source_code, *, data_path=None,
+                  accept_generation_change=None):
+    """Import all saved solos, never handoff answers; unfinished solos remain planned.
+
+    accept_generation_change: a reviewer's reason for reusing solos across a
+    generation-contract change. Both contract digests and the reason are written
+    to solo_reuse.json, so the exception is visible in every downstream audit.
+    """
     from .audit import audit_run
     from .backend import MockTokenizer
     from .data import load_items
     from .prefix_budget import BOUNDED_BOUNDARIES
-    from .runner import Store, locked, runtime_info, validate_config
+    from .runner import Store, evaluation, locked, runtime_info, validate_config
 
     source, output, source_code = map(lambda p: Path(p).resolve(), (source, output, source_code))
     if source == output or source in output.parents or output in source.parents or output.exists():
@@ -104,8 +134,8 @@ def rebuild_solos(source, output, config_path, source_code):
     old = read_json(source / "manifest.json")
     if old.get("solo_reuse"):
         raise ValueError("원래 생성한 단독 기록만 재사용할 수 있습니다. 연쇄 재사용은 지원하지 않습니다")
-    if {k: v for k, v in old["config"].items() if k != "boundary"} != {
-        k: v for k, v in config.items() if k != "boundary"
+    if {k: v for k, v in old["config"].items() if k not in REUSE_NEUTRAL_KEYS} != {
+        k: v for k, v in config.items() if k not in REUSE_NEUTRAL_KEYS
     }:
         raise ValueError("절단 방식 외 실험 설정이 달라 단독 결과를 재사용할 수 없습니다")
     if old["runtime"] != runtime_info():
@@ -116,9 +146,18 @@ def rebuild_solos(source, output, config_path, source_code):
     if digest(old_code) != old["code_digest"]:
         raise ValueError("원본 생성 코드와 지정한 원본 checkout이 다릅니다")
     contract = generation_contract(source_code)
-    if contract != generation_contract(Path(__file__).resolve().parents[2]):
+    current_contract = generation_contract(Path(__file__).resolve().parents[2])
+    if accept_generation_change is not None:
+        accept_generation_change = accept_generation_change.strip()
+    if contract != current_contract and not accept_generation_change:
         raise ValueError("풀이 생성 코드가 변경돼 단독 결과를 재사용할 수 없습니다")
+    # Runs started straight from a data file have no bundled inputs; the digest
+    # check below still pins the items to the ones the solos were generated on.
     data = source / "inputs/items.jsonl"
+    if not data.exists():
+        if data_path is None:
+            raise ValueError("원본 실행에 inputs/items.jsonl이 없습니다. --data로 원본 문항 파일을 지정하세요")
+        data = Path(data_path).resolve()
     items = load_items(data)
     if digest(items) != old["data_digest"]:
         raise ValueError("원본 문항과 저장된 생성 결과의 문항이 다릅니다")
@@ -146,10 +185,20 @@ def rebuild_solos(source, output, config_path, source_code):
                 "source_manifest_sha256": file_sha(source / "manifest.json"),
                 "source_fingerprint": old["fingerprint"],
                 "source_code_digest": old["code_digest"], "generation_contract": contract,
-                "records": {}, "imported_solo_records": 0, "new_generation_count": 0,
+                "current_generation_contract": current_contract,
+                "accepted_generation_change": accept_generation_change
+                if contract != current_contract else None,
+                "source_failure_policy": {
+                    "source": old["config"].get("source_failure_policy", "abort"),
+                    "rebuilt": config.get("source_failure_policy", "abort"),
+                },
+                "records": {}, "regraded_records": {},
+                "imported_solo_records": 0, "new_generation_count": 0,
                 "reused_handoff_records": 0,
                 "note": "단독 원문·생성 비용·실패를 보존하고 전달문만 새로 만듭니다. 이식 답변은 재사용하지 않습니다.",
             }
+            old_record_policy = old["config"].get("source_failure_policy") == "record"
+            new_record_policy = config.get("source_failure_policy") == "record"
             tokenizers = {}
             for path in sorted((source / "records").glob("*.json")):
                 row = read_json(path)
@@ -174,12 +223,31 @@ def rebuild_solos(source, output, config_path, source_code):
                     raise ValueError("원본 생성 토큰 ID와 원문이 다릅니다: " + path.name)
                 rebuilt = copy.deepcopy(row)
                 if row["condition"] == "solo_on":
+                    # Verify fidelity under the policy the solo was saved with first.
                     trace = parse_trace(
                         row["generation"]["ids"], tokenizer, spec, row["prompt"],
-                        allow_empty=config.get("source_failure_policy") == "record",
+                        allow_empty=old_record_policy,
                     )
                     if trace != row["trace"]:
                         raise ValueError("원본 토큰에서 다시 읽은 풀이가 저장된 풀이와 다릅니다")
+                    if new_record_policy != old_record_policy:
+                        # Same tokens, new failure policy: re-read and regrade exactly as
+                        # record_solo would have. Only rows whose result changes are listed.
+                        trace = parse_trace(
+                            row["generation"]["ids"], tokenizer, spec, row["prompt"],
+                            allow_empty=new_record_policy,
+                        )
+                        item = next(i for i in items if i["id"] == row["item_id"])
+                        scored = {**row["generation"], "text": trace["answer_text"],
+                                  "answer_raw_text": trace.get("answer_raw_text", "")}
+                        regraded = evaluation(scored, item, False, store.strict)
+                        if trace != row["trace"] or regraded != row["evaluation"]:
+                            report["regraded_records"][path.stem] = {
+                                "item_id": row["item_id"], "receiver": row["receiver"],
+                                "trace_status": [row["trace"]["status"], trace["status"]],
+                                "correct": [row["evaluation"].get("correct"), regraded.get("correct")],
+                            }
+                            rebuilt["trace"], rebuilt["evaluation"] = trace, regraded
                     rebuilt["cuts"] = {}
                     if trace["status"] == "complete":
                         for ratio in sorted(set(config["ratios"] + config["self_ratios"])):

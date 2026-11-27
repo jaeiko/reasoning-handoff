@@ -196,3 +196,39 @@ def test_empty_and_length_failures_are_preserved_without_selected_retries(tmp_pa
     assert len(failed) == 2 and all(r["generation_origin"] for r in failed)
     assert sum(r["status"] == "invalid_source" for r in rows) == 10
     assert audit_run(target)["ok"]
+
+
+def test_regrade_requires_closed_empty_trace_and_preserves_raw_answer(tmp_path, monkeypatch):
+    generate = MockBackend.generate
+
+    def empty_reasoning(self, prompt, *args, **kwargs):
+        result = generate(self, prompt, *args, **kwargs)
+        if prompt.rstrip().endswith("<think>"):
+            raw = self.spec.closing + "<answer>A</answer>"
+            ids = self.tokenizer.encode(raw)
+            result.update(raw_text=raw, text=raw, ids=ids, output_tokens=len(ids), finish_reason="answer_closed")
+        return result
+
+    monkeypatch.setattr(MockBackend, "generate", empty_reasoning)
+    config = read_json(ROOT / "configs/pilot_qwen3_4b_8b_context.json")
+    config.update(source_failure_policy="abort", boundary="sentence")
+    cfg, source, target = tmp_path / "old.json", tmp_path / "old", tmp_path / "new"
+    atomic_json(cfg, config)
+    run(cfg, DATA, source, "mock", "solo", allow_legacy_boundary=True)
+    rebuild_solos(source, target, ROOT / "configs/pilot_qwen3_4b_8b_context.json", ROOT, data_path=DATA)
+    report = read_json(target / "solo_reuse.json")
+    assert report["regraded_records"]
+    assert audit_run(target, require_complete=False)["ok"]
+    for key, change in report["regraded_records"].items():
+        assert change["trace_status"] == ["invalid_trace", "empty"]
+        assert read_json(target / "records" / (key + ".json"))["generation"] == read_json(
+            source / "records" / (key + ".json")
+        )["generation"]
+
+    # An internally consistent manifest digest cannot legitimize a false regrade claim.
+    change["trace_status"] = ["complete", "empty"]
+    atomic_json(target / "solo_reuse.json", report)
+    manifest = read_json(target / "manifest.json")
+    manifest["solo_reuse"]["report_digest"] = digest(report)
+    atomic_json(target / "manifest.json", manifest)
+    assert "solo_reuse" in {e["code"] for e in audit_run(target, require_complete=False)["errors"]}
