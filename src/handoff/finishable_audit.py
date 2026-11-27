@@ -145,7 +145,7 @@ def audit(directory):
                 if packet != row["transferred_text"]:
                     raise ctl.IntegrityError("Packet differs from verified source")
         if kind in FREE_GENERATION_KINDS:
-            if row["stages"] or row["status"] in {"completed", "quality_failure"}:
+            if row["stages"] or row["status"] in {"completed", "quality_failure"} or "transferred_text" in row:
                 expected_source = condition(item, c["seed"], "donor", c["provider"], c["provider"])
                 if (row.get("source_reference", {}).get("condition") != expected_source
                         or row.get("used_no_hint_fallback") is not (not bool(row.get("transferred_text")))

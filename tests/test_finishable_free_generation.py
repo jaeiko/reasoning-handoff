@@ -146,6 +146,12 @@ def test_no_context_room_retains_source_cost_without_starting_receiver(tmp_path,
     assert row["cost"]["input_tokens"] == 11 and row["cost"]["output_tokens"] == 13
     summary = audit.audit(tmp_path)["all"]["aime2025/qwen3_8b/cross_fg"]
     assert summary["failed"] == summary["context_unavailable"] == 1
+    row.pop("source_reference")
+    row.pop("source_cost")
+    row["cost"] = study.ctl.costs(row)
+    replace_record(journal, row)
+    with pytest.raises(study.ctl.IntegrityError, match="donor"):
+        audit.audit(tmp_path)
 
 
 def test_changing_gold_changes_only_grading_not_prompt_or_grammar(tmp_path, monkeypatch):
