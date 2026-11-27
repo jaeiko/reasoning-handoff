@@ -6,13 +6,15 @@ import re
 from decimal import Decimal, InvalidOperation
 
 
-DETECTOR_VERSION = 4
+DETECTOR_VERSION = 5
 NUMBER_BODY = r"(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[Ee][+-]?\d+)?"
 SIGN_SPACING = r"(?:[^\S\r\n]|\\[,;:! ])"
 NUMBER_PATTERNS = {
     3: re.compile(r"(?<![\w.])[+−-]?" + NUMBER_BODY + r"(?!\w)"),
     4: re.compile(r"(?<![\w.])(?:[+−-]" + SIGN_SPACING + r"*)?" + NUMBER_BODY + r"(?!\w)"),
 }
+# v5 changes only choice labels (below); numeric matching is the same as v4.
+NUMBER_PATTERNS[5] = NUMBER_PATTERNS[4]
 LABEL = r"(?P<value>[A-Z]|[0-9]{1,3})(?![\w])"
 DECORATION = r"\s*[:=]?\s*(?:\*\*)?\s*\(?"
 PATTERNS = (
@@ -40,6 +42,12 @@ def exposure_audit(prefix, gold, kind, *, version=DETECTOR_VERSION):
         for name, expression in PATTERNS:
             for match in re.finditer(expression, prefix, flags=re.I):
                 value = match.group("value")
+                # v5: keywords stay case-insensitive but option labels must be
+                # upper case. Otherwise the article in "that would be a ..." or
+                # "choose a ..." is read as selecting option A, which inflated
+                # exposure for gold-A items only (LogiQA 50% cuts: 21/79 A flags).
+                if version >= 5 and value.isalpha() and not value.isupper():
+                    continue
                 evidence.append({
                     "pattern": name,
                     "value": value,

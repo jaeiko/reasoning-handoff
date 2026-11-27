@@ -91,6 +91,15 @@ def prepare(name, output, limit, seed, partition):
                     "kind": "choice",
                 }
             )
+        # The official files reuse a few source ids for different questions
+        # (dev: 10973, 10882). Only those rows get the source line number appended;
+        # every other id is unchanged.
+        seen = {}
+        for row in rows:
+            seen[row["id"]] = seen.get(row["id"], 0) + 1
+        for i, row in enumerate(rows):
+            if seen[row["id"]] > 1:
+                row["id"] = f"{row['id']}@{i}"
         source = {"url": url, "revision": LOGIQA_REVISION, "split": split}
     else:
         from datasets import load_dataset

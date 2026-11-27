@@ -66,13 +66,18 @@ def main(argv=None):
     rebuild.add_argument("--source-code", required=True)
     rebuild.add_argument("--config", required=True)
     rebuild.add_argument("--output", required=True)
+    rebuild.add_argument("--data", help="원본 실행에 inputs/items.jsonl이 없을 때 원본 문항 파일 (해시로 검증)")
+    rebuild.add_argument("--accept-generation-change", metavar="REASON",
+                         help="생성 코드가 바뀌었어도 재사용하는 검토 사유. solo_reuse.json에 기록된다")
     args = parser.parse_args(argv)
     if args.command == "doctor":
         result = doctor()
     elif args.command == "rebuild-solos":
         from .reuse import rebuild_solos
 
-        result = rebuild_solos(args.source, args.output, args.config, args.source_code)
+        result = rebuild_solos(args.source, args.output, args.config, args.source_code,
+                               data_path=args.data,
+                               accept_generation_change=args.accept_generation_change)
     elif args.command == "preflight":
         result = preflight(args.config, args.provider, args.receiver, args.dependency_profile,
                            verify_residency=args.verify_residency,
