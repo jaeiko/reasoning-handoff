@@ -22,6 +22,8 @@
 - [Backend.AI 두 문항 확인 뒤 10문항 offline 파일럿으로 확대](docs/pilot-expansion.md)
 - [구현 범위·검증 상태](docs/validation.md)
 
+학교와 같은 AIME 30문항·MMLU-Pro 70문항을 허깅페이스에서 받아 양방향으로 이어 푸는 실험은 [고정 시점 온라인·오프라인 실행 안내](docs/fixed-cut-continuation.md)를 따른다.
+
 ## GPU 없이 실행 경로 확인
 
 Python 3.11 이상, 권장 3.12. 저장소 루트에서 실행합니다.
