@@ -282,7 +282,7 @@ def test_reuse_pins_original_packets_costs_and_snapshot_of_completed_records(tmp
     assert text
     j.start(donor)
     src = j.finish("completed", transferred_text=text, stage_disposition=disposition, selected_prefix=prefix,
-                   certificate=proof, donor_thought={"text": prefix}, handoff_verification={"reason": "ready"},
+                   certificate=proof, donor_thought={"text": prefix}, handoff_verification={"reason": "ready", "wall_seconds": 0.0},
                    posthoc_exposure=False)
     j.start(cross)
     study.attach_source(j, src)
