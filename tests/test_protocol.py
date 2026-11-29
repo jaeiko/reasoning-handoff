@@ -210,3 +210,23 @@ def test_missing_row_blocks_accuracy_and_repeated_seeds_not_independent(tmp_path
 def test_olympiad_never_reports_unverified_scores():
     assert score(None, ["2"], "olympiad") is None
     assert score("2", ["2"], "olympiad") is None
+
+@pytest.mark.parametrize("stage", ["solo", "online"])
+def test_broken_cut_is_not_a_measured_attempt(tmp_path, monkeypatch, stage):
+    def invalid(*args):
+        raise ValueError("invalid original tokens")
+
+    monkeypatch.setattr("handoff.runner.cut_trace", invalid)
+    pair = {"provider": "qwen35_2b", "receiver": "qwen35_4b"} if stage == "online" else {}
+    with pytest.raises(ValueError, match="invalid original tokens"):
+        run(ROOT / "configs/pilot_qwen35.json", ROOT / "tests/fixtures/synthetic.jsonl",
+            tmp_path, "mock", stage, **pair)
+
+
+def test_numeric_surface_distinguishes_operands_and_signed_values():
+    from handoff.core import exposure_flag
+
+    assert exposure_flag("2000 - 117", "117", "integer")
+    assert exposure_flag("2000-117", "117", "integer")
+    assert not exposure_flag("The answer is - 117", "117", "integer")
+    assert exposure_flag("The answer is − 117", "-117", "integer")

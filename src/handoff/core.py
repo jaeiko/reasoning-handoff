@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from .numeric_exposure import matching_literals
+
 
 def digest(value) -> str:
     return hashlib.sha256(
@@ -200,10 +202,16 @@ def parse_trace(ids, tokenizer, spec, prompt, allow_partial=False):
     }
 
 
+class NoUsablePrefixError(ValueError):
+    """No readable prefix can be sent for this particular trace."""
+
+
 def cut_trace(ids, tokenizer, ratio, boundary="sentence"):
     """가장 가까운 문장/문단 경계를 사용하며 실제 토큰 위치를 기록한다."""
-    if not 0 < ratio <= 1 or not ids:
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not 0 < ratio <= 1:
         raise ValueError("절단할 trace와 0 < ratio <= 1이 필요합니다")
+    if not ids:
+        raise NoUsablePrefixError("절단할 trace가 비었습니다")
     requested = max(1, math.floor(len(ids) * ratio))
     count = requested
     text = tokenizer.decode(ids, skip_special_tokens=False)
@@ -231,8 +239,13 @@ def cut_trace(ids, tokenizer, ratio, boundary="sentence"):
         count -= 1
         prefix = tokenizer.decode(ids[:count], skip_special_tokens=False)
     if not prefix.strip():
-        raise ValueError("절단 결과가 비었습니다")
-    validate_text(prefix)
+        raise NoUsablePrefixError("절단 결과가 비었습니다")
+    if not text.startswith(prefix):
+        raise ValueError("전달 문자열이 원본 풀이의 앞부분과 다릅니다")
+    try:
+        validate_text(prefix)
+    except ValueError as error:
+        raise NoUsablePrefixError(str(error)) from error
     return {
         "text": prefix,
         "token_ids": ids[:count],
@@ -288,7 +301,7 @@ def output_audit(text):
 def exposure_flag(prefix, gold, kind):
     # 검색 신호일 뿐, 논리적 정답 노출이나 오류 존재의 자동 판정이 아니다.
     if kind in ("integer", "number"):
-        return bool(re.search(r"(?<![\w.])" + re.escape(str(gold)) + r"(?![\w.])", prefix))
+        return next(matching_literals(prefix, gold), None) is not None
     if kind == "choice":
         label = re.escape(str(gold).strip().strip("()"))
         return bool(re.search(r"(?:answer\s*(?:is|:)\s*\(?|\()" + label + r"\b", prefix, re.I))

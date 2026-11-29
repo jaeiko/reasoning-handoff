@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .backend import create_backend
 from .core import (
+    NoUsablePrefixError,
     MODELS,
     atomic_json,
     cut_trace,
@@ -327,7 +328,7 @@ def offline_solos(store, selected=None):
                                         ratio,
                                         store.config["boundary"],
                                     )
-                                except ValueError as error:
+                                except NoUsablePrefixError as error:
                                     cuts[str(ratio)] = {"error": str(error)}
                         store.save(
                             identity,
@@ -508,7 +509,7 @@ def online_pair(store, provider, receiver):
                         )
                         try:
                             prefix = cut_trace(trace["ids"], source.tokenizer, 1.0, "token")
-                        except ValueError as error:
+                        except NoUsablePrefixError as error:
                             store.save(
                                 identity,
                                 {
