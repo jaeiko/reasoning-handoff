@@ -520,7 +520,8 @@ def export_review(directory):
 
             def write_review(entry):
                 item = items.get(row["item_id"])
-                exposure = exposure_audit(entry["prefix"], item["answer"], item["kind"]) if (
+                exposure = exposure_audit(entry["prefix"], item["answer"], item["kind"],
+                                          version=manifest.get("exposure_detector_version", 2)) if (
                     entry["prefix"] and item
                 ) else None
                 entry.update({

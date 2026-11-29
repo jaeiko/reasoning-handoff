@@ -275,11 +275,18 @@ def test_reuse_pins_original_packets_costs_and_snapshot_of_completed_records(tmp
         atomic_json(parent / "environment" / (model + ".json"), {})
     j = study.ctl.Journal(parent, old, "transformers")
     donor, cross = old["cases"][:2]
+    public = policy.public_item(ITEM)
+    prefix = "a = 15. b = 41. c = 6."
+    proof = policy.certificate(public, prefix)
+    text, disposition = policy.packet(public, prefix, prefix, "ready", proof)
+    assert text
     j.start(donor)
-    src = j.finish("completed", transferred_text="Compute 3+4.")
+    src = j.finish("completed", transferred_text=text, stage_disposition=disposition, selected_prefix=prefix,
+                   certificate=proof, donor_thought={"text": prefix}, handoff_verification={"reason": "ready"},
+                   posthoc_exposure=False)
     j.start(cross)
     study.attach_source(j, src)
-    measured = j.finish("completed", transferred_text="Compute 3+4.")
+    measured = j.finish("completed", transferred_text=text, posthoc_exposure=False)
     child = tmp_path / "child"
     plan = study.prepare(previous, child, parent, receiver_free_generation=True)
     assert len(plan["measurement_reference"]["records"]) == 2

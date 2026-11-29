@@ -9,6 +9,7 @@ import shutil
 
 from .core import MODELS, atomic_json, cut_trace, digest, parse_trace, read_json
 from .exposure import exposure_audit
+from .prefix_budget import NoUsablePrefixError
 
 
 SOLOS = ("solo_on", "solo_off")
@@ -23,8 +24,12 @@ def generation_contract(code):
     modules = {}
     omit = {"core": {"cut_trace", "_sentence_budget_count"},
             "runner": {"run", "offline_handoffs", "validate_config"}}
-    for name in ("core", "runner", "backend", "contracts", "data", "exposure", "plan"):
-        tree = ast.parse((Path(code) / "src/handoff" / (name + ".py")).read_text())
+    package = Path(code) / "src/handoff"
+    names = ["core", "runner", "backend", "contracts", "data", "exposure", "plan"]
+    if (package / "numeric_exposure.py").is_file():
+        names.append("numeric_exposure")
+    for name in names:
+        tree = ast.parse((package / (name + ".py")).read_text())
         tree.body = [n for n in tree.body
                      if not (isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                              and n.name in omit.get(name, set()))
@@ -189,7 +194,7 @@ def rebuild_solos(source, output, config_path, source_code):
                                     item = next(i for i in items if i["id"] == row["item_id"])
                                     cut["exposure"] = exposure_audit(cut["text"], item["answer"], item["kind"])
                                 rebuilt["cuts"][str(ratio)] = cut
-                            except ValueError as error:
+                            except NoUsablePrefixError as error:
                                 rebuilt["cuts"][str(ratio)] = {"error": str(error)}
                 origin = {
                     "kind": "reused_solo", "source_fingerprint": old["fingerprint"],

@@ -6,6 +6,7 @@ import pytest
 from handoff.audit import audit_run
 from handoff.backend import MockBackend
 from handoff.core import atomic_json, digest, read_json
+from handoff.prefix_budget import PrefixIntegrityError
 from handoff.report import summarize
 from handoff.reuse import generation_contract, rebuild_solos
 from handoff.runner import run
@@ -196,3 +197,13 @@ def test_empty_and_length_failures_are_preserved_without_selected_retries(tmp_pa
     assert len(failed) == 2 and all(r["generation_origin"] for r in failed)
     assert sum(r["status"] == "invalid_source" for r in rows) == 10
     assert audit_run(target)["ok"]
+
+def test_rebuild_rejects_an_unverified_cut(old_run, tmp_path, monkeypatch):
+    def invalid(*args, **kwargs):
+        raise PrefixIntegrityError("original token prefix differs")
+
+    monkeypatch.setattr("handoff.reuse.cut_trace", invalid)
+    new = tmp_path / "unverified"
+    with pytest.raises(PrefixIntegrityError, match="original token"):
+        rebuild(old_run, new)
+    assert not (new / "solo_reuse.json").exists()

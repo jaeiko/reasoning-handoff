@@ -11,6 +11,10 @@ LEGACY_MESSAGE = (
 )
 
 
+class NoUsablePrefixError(ValueError):
+    """The trace itself has no nonempty, usable prefix within the requested budget."""
+
+
 class PrefixIntegrityError(ValueError):
     """A cut violates provenance or its cap; this is not a short-trace case."""
 
