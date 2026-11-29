@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from .prefix_budget import BOUNDED_BOUNDARIES, validate_prefix_cut
+from .prefix_budget import BOUNDED_BOUNDARIES, NoUsablePrefixError, validate_prefix_cut
 
 
 # Nominal 8B models can contain more than 8,000,000,000 stored parameters.
@@ -278,7 +278,7 @@ def _sentence_budget_count(ids, tokenizer, requested, text):
         count -= 1
         prefix = tokenizer.decode(ids[:count], skip_special_tokens=False)
     if not prefix.strip():
-        raise ValueError("출력 예산 안에 비어 있지 않은 유효한 부분 trace가 없습니다")
+        raise NoUsablePrefixError("출력 예산 안에 비어 있지 않은 유효한 부분 trace가 없습니다")
 
     # Whitespace after punctuation often belongs to the NEXT word's BPE token.
     ends = [m.end() for m in re.finditer(r"\n\s*\n|[.!?](?=\s|$)", text)
@@ -308,14 +308,16 @@ def cut_trace(ids, tokenizer, ratio, boundary="sentence_budget"):
     """Keep legacy cuts reproducible; sentence_budget enforces the token cap."""
     if (
         isinstance(ratio, bool) or not isinstance(ratio, (int, float))
-        or not math.isfinite(ratio) or not 0 < ratio <= 1 or not ids
+        or not math.isfinite(ratio) or not 0 < ratio <= 1
     ):
         raise ValueError("절단할 trace와 0 < ratio <= 1이 필요합니다")
+    if not ids:
+        raise NoUsablePrefixError("절단할 trace가 비었습니다")
     requested = max(1, math.floor(len(ids) * ratio))
     if boundary in BOUNDED_BOUNDARIES:
         requested = math.floor(len(ids) * ratio)
         if requested < 1:
-            raise ValueError("부분 trace의 출력 예산이 한 토큰보다 작습니다")
+            raise NoUsablePrefixError("부분 trace의 출력 예산이 한 토큰보다 작습니다")
     count = requested
     text = tokenizer.decode(ids, skip_special_tokens=False)
     fallback = None
@@ -345,8 +347,11 @@ def cut_trace(ids, tokenizer, ratio, boundary="sentence_budget"):
         count -= 1
         prefix = tokenizer.decode(ids[:count], skip_special_tokens=False)
     if not prefix.strip():
-        raise ValueError("절단 결과가 비었습니다")
-    validate_text(prefix)
+        raise NoUsablePrefixError("절단 결과가 비었습니다")
+    try:
+        validate_text(prefix)
+    except ValueError as error:
+        raise NoUsablePrefixError(str(error)) from error
     cut = {
         "text": prefix,
         "token_ids": ids[:count],

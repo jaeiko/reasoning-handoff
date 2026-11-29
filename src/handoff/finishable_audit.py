@@ -4,7 +4,7 @@ from statistics import mean
 
 from . import controlled as ctl, finishable as policy, verified_handoff as v, visible_finish
 from .core import digest
-from .finishable_study import condition, reuse_measurement, verify
+from .finishable_study import condition, reuse_measurement, source_matches_policy, verify
 
 
 def summarize(rows):
@@ -34,14 +34,8 @@ def audit(directory):
             reuse_measurement(journal, c, check_only=True)
         item, kind = items[c["item_id"]], c["kind"]
         public = policy.public_item(item)
-        if row["status"] == "completed" and kind == "donor":
-            raw, selected = row["donor_thought"]["text"], row["selected_prefix"]
-            proof = policy.certificate(public, selected) if selected else None
-            if selected and (not raw.lstrip().startswith(selected) or policy.reject_candidate(public, selected, proof)):
-                raise ctl.IntegrityError("Invalid source boundary or explicit domain")
-            actual = policy.packet(public, selected, raw, row["handoff_verification"]["reason"], proof)
-            if proof != row["certificate"] or actual != (row["transferred_text"], row["stage_disposition"]):
-                raise ctl.IntegrityError("Archived source cannot reproduce the handoff")
+        if row["status"] == "completed" and kind == "donor" and not source_matches_policy(public, row):
+            raise ctl.IntegrityError("Archived source cannot reproduce the handoff")
         if kind == "donor":
             continue
         records_by_group[(c["dataset"], c["receiver"], kind)].append(row)

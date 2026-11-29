@@ -279,7 +279,7 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                     if prompt_version >= 2:
                         for cut in row.get("cuts", {}).values():
                             if "error" not in cut and cut.get("exposure") != exposure_audit(
-                                cut["text"], item["answer"], item["kind"]
+                                cut["text"], item["answer"], item["kind"], version=manifest.get("exposure_detector_version", 2)
                             ):
                                 issue("exposure", "제공 cut의 노출 탐지 근거가 원문과 다릅니다", path)
             else:
@@ -358,7 +358,8 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                         path,
                     )
                 if prompt_version >= 2:
-                    expected_exposure = exposure_audit(prefix["text"], item["answer"], item["kind"])
+                    expected_exposure = exposure_audit(prefix["text"], item["answer"], item["kind"],
+                                                       version=manifest.get("exposure_detector_version", 2))
                     if row.get("exposure") != expected_exposure or row.get(
                         "gold_surface_match"
                     ) is not expected_exposure["gold_surface_match"]:

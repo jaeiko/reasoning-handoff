@@ -9,6 +9,7 @@ import pytest
 from handoff.audit import audit_run
 from handoff.backend import MockBackend, MockTokenizer
 from handoff.core import cut_trace
+from handoff.prefix_budget import NoUsablePrefixError, PrefixIntegrityError
 from handoff.preflight import preflight
 from handoff.readiness import check_solo
 from handoff.report import summarize
@@ -42,7 +43,7 @@ def test_every_shipped_config_uses_the_bounded_default():
 
 @pytest.mark.parametrize("boundary", ["token", "sentence_budget"])
 def test_zero_token_cap_never_sends_a_whole_short_trace(boundary):
-    with pytest.raises(ValueError, match="한 토큰보다"):
+    with pytest.raises(NoUsablePrefixError, match="한 토큰보다"):
         cut_trace([65], MockTokenizer(), 0.75, boundary)
     assert cut_trace([65], MockTokenizer(), 1, boundary)["text"] == "A"
 
@@ -155,3 +156,12 @@ def test_malformed_source_fields_remain_a_reported_audit_failure(tmp_path, field
     audit = audit_run(output, require_complete=False)
     assert not audit["integrity_ok"]
     assert audit["prefix_budget"]["unverifiable"] > 0
+
+@pytest.mark.parametrize("stage", ["solo", "online"])
+def test_cut_integrity_errors_stop_the_standard_runners(tmp_path, monkeypatch, stage):
+    def invalid(*args, **kwargs):
+        raise PrefixIntegrityError("original token prefix differs")
+
+    monkeypatch.setattr("handoff.runner.cut_trace", invalid)
+    with pytest.raises(PrefixIntegrityError, match="original token"):
+        run(CONFIG, DATA, tmp_path, "mock", stage, both_directions=stage == "online")

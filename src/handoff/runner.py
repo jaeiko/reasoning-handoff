@@ -32,9 +32,9 @@ from .core import (
 )
 from .contracts import answer_domain, answer_value_valid
 from .data import load_items
-from .exposure import exposure_audit
+from .exposure import DETECTOR_VERSION, exposure_audit
 from .plan import planned_cases
-from .prefix_budget import LEGACY_MESSAGE, prefix_budget_policy, validate_prefix_cut
+from .prefix_budget import LEGACY_MESSAGE, NoUsablePrefixError, prefix_budget_policy, validate_prefix_cut
 
 
 def validate_config(config):
@@ -200,6 +200,7 @@ class Store:
         self.identity = {
             "config": config,
             "data_digest": digest(items),
+            "exposure_detector_version": DETECTOR_VERSION,
             "data_metadata": data_metadata,
             "dataset_counts": {
                 name: sum(r["dataset"] == name for r in items)
@@ -403,7 +404,7 @@ def record_solo(store, model, key, item, seed, thinking):
                     cuts[str(ratio)]["exposure"] = exposure_audit(
                         cuts[str(ratio)]["text"], item["answer"], item["kind"]
                     )
-            except ValueError as error:
+            except NoUsablePrefixError as error:
                 cuts[str(ratio)] = {"error": str(error)}
     store.save(
         identity,
@@ -697,7 +698,7 @@ def online_pair(store, provider, receiver, source, target):
                     )
                     try:
                         prefix = cut_trace(trace["ids"], source.tokenizer, 1.0, "token")
-                    except ValueError as error:
+                    except NoUsablePrefixError as error:
                         failed_at = time.perf_counter()
                         store.save(
                             identity,

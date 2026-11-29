@@ -70,6 +70,39 @@ def verify_cohort(name, items, meta):
         raise ctl.IntegrityError("MMLU-Pro quantitative cohort differs from frozen selection")
 
 
+def source_matches_policy(public, row):
+    raw, selected = row["donor_thought"]["text"], row["selected_prefix"]
+    proof = policy.certificate(public, selected) if selected else None
+    if selected and (not proof or not raw.lstrip().startswith(selected) or policy.reject_candidate(public, selected, proof)):
+        return False
+    packet = policy.packet(public, selected, raw, row["handoff_verification"]["reason"], proof)
+    return proof == row["certificate"] and packet == (row["transferred_text"], row["stage_disposition"])
+
+
+def reusable_packet(journal, selected, item, case, row):
+    """Reuse an old request only when today's policy would send the same text."""
+    kind = case["kind"]
+    if kind in ("full", "direct", "line_no_hint"):
+        return True
+    public = policy.public_item(item)
+    text = row.get("transferred_text", "")
+    if row.get("posthoc_exposure") != bool(text and v.unresolved_gold_mention(item, text)):
+        return False
+    if kind == "donor":
+        return row["status"] == "completed" and source_matches_policy(public, row)
+    link = row.get("source_reference")
+    if not link or selected.get(digest(link["condition"])) != link["record_digest"]:
+        return False
+    if kind == "cross_assisted":
+        provider = case["provider"]
+        donor = journal.get(condition(item, case["seed"], "donor", provider, provider))
+        if donor is None or selected.get(digest(donor["condition"])) != donor["record_digest"]:
+            return False
+        return policy.assisted_packet(public, donor["transferred_text"], donor["certificate"]) == (
+            text, row.get("arithmetic_assistance"))
+    return True
+
+
 def freeze_reference(parent, directory, plan, items):
     if parent.parent != directory.parent or parent == directory:
         raise ctl.IntegrityError("A reference run must be a sibling of the new run")
@@ -88,7 +121,8 @@ def freeze_reference(parent, directory, plan, items):
             observed.add(case["item_id"])
         item = items[case["item_id"]]
         if case["kind"] in ("full", "direct", "line_no_hint") or not (policy.named_area_target(item) or policy.threshold_target(item)):
-            selected[digest(case)] = row["record_digest"]
+            if reusable_packet(journal, selected, item, case, row):
+                selected[digest(case)] = row["record_digest"]
     plan["previously_observed_in_source_run_or_replay"] = sorted(observed)
     plan["measurement_reference"] = {"run": parent.name, "protocol": old["fingerprint"], "records": selected}
     for name in ("environment.json", *("environment/" + k + ".json" for k in MODELS_USED)):

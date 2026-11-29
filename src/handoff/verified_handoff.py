@@ -9,6 +9,7 @@ from bisect import bisect_right
 from decimal import Decimal, DecimalException, localcontext
 
 from .core import digest, validate_text
+from .numeric_exposure import MAGNITUDE, matching_literals
 
 
 PROTOCOL = "verified_pre_answer_v1"
@@ -20,10 +21,6 @@ FIRST_PAIRS = 5
 DATASETS = {"aime2025": 30, "mmlupro": 24, "supergpqa": 24}
 OPTION = re.compile(r"(?m)^\(([A-Z])\)[ \t]+(.+)$")
 OPTION_REFERENCE = re.compile(r"\banswer\s+(?:choices?|options?)\b|\b(?:choice|option)\s+\(?(?-i:[A-Z])\b", re.I)
-DECIMAL_SURFACE = re.compile(
-    r"(?<![\w.])[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
-    r"(?:[eE][+-]?\d{1,4})?(?!\w|\.\d)",
-)
 LITERAL_FRACTION = re.compile(
     r"\\(?:d?frac|tfrac)\s*\{([+-]?\d+)\}\s*\{(\d+)\}"
     r"|(?<![\w.])[+-]?\d+\s*/\s*\d+(?!\w|\.\d)",
@@ -677,14 +674,13 @@ def gold_mentions(item, text):
         value = Decimal(item["answer"])
     else:
         option = options(item)[item["answer"]].strip()
-        yield from re.finditer(r"(?<!\w)" + re.escape(option) + r"(?!\w|\.\d)", text, re.I)
+        if not MAGNITUDE.fullmatch(option.lstrip("+−-")):
+            yield from re.finditer(r"(?<!\w)" + re.escape(option) + r"(?!\w|\.\d)", text, re.I)
         value = option_value(option)
         if value is None:
             return
         fractional_answer = LITERAL_FRACTION.search(option) is not None
-    for mention in DECIMAL_SURFACE.finditer(text):
-        if Decimal(mention.group().replace(",", "").replace("−", "-")) == value:
-            yield mention
+    yield from matching_literals(text, value)
     if fractional_answer:
         for mention in LITERAL_FRACTION.finditer(text):
             if calculate(normalize_math(mention.group())) == value:
