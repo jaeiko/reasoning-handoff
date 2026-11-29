@@ -29,8 +29,8 @@ from .core import (MODELS, atomic_json, cut_trace, digest, evaluate_output,
                    find_sequence, make_prompt, parse_trace, question_prompt, read_json, validate_text)
 from .data import load_items
 from .evidence import EVIDENCE_CLOSE, EVIDENCE_OPEN, donor_question, evidence_packet
-from .exposure import exposure_audit
-from .prefix_budget import PrefixIntegrityError
+from .exposure import DETECTOR_VERSION, exposure_audit
+from .prefix_budget import NoUsablePrefixError, PrefixIntegrityError
 from .runner import case_seed, code_hash, locked, runtime_info
 from . import aime_actionable, aime_core_handoff, verified_handoff, stage_domains
 
@@ -412,7 +412,8 @@ def reference_controls(directory, config, cases, files, purpose, *, reuse_tag_on
             raise IntegrityError("보존된 기준선 기록이 없거나 검수에 실패했습니다: " + str(condition))
         records[digest(condition)] = row["record_digest"]
         tag_only_rows += is_tag_only
-    return {"protocol": plan["fingerprint"], "code_revision": source_revision, "code_digest": expected_code,
+    return {"exposure_detector_version": plan.get("exposure_detector_version", 2),
+            "protocol": plan["fingerprint"], "code_revision": source_revision, "code_digest": expected_code,
             "environment": environment, "records": records, "tag_only_rows": tag_only_rows}
 
 
@@ -512,7 +513,7 @@ def prepare(inputs, config_path, output, *, counts=None, session=None, purpose="
     if any(sha(output / name) != checksum for name, checksum in files.items()):
         raise IntegrityError("실행 계획을 준비하는 동안 고정 입력이 바뀌었습니다")
     atomic_json(output / "config.json", config)
-    plan = {"schema_version": 4, "created_at_utc": now(), "purpose": purpose,
+    plan = {"schema_version": 4, "exposure_detector_version": DETECTOR_VERSION, "created_at_utc": now(), "purpose": purpose,
             "code_revision": revision(), "code_digest": code_hash(), "session": session,
             "counts": counts, "metadata": metadata,
             "files": files,
@@ -710,14 +711,15 @@ def request(journal, model, prompt, budget, seed, config, stage, *, domain=None,
                             answer_domain=domain, thinking=thinking_budget is not None, fit_context=False,
                             prefill_chunk_size=config["prefill_chunk_size"], **options)
     elapsed = time.perf_counter() - started
+    if (type(output["input_tokens"]) is not int or type(output["output_tokens"]) is not int
+            or output["input_tokens"] != n_input or output["output_tokens"] != len(output["ids"])
+            or output["output_tokens"] > budget
+            or tokenizer.decode(output["ids"], skip_special_tokens=False) != output["raw_text"]):
+        raise IntegrityError("실제 생성 토큰·입력 길이·예산 또는 원문이 일치하지 않습니다")
     journal.active["stages"].append({**journal.active["pending_stage"], "generation": output,
                                      "request_seconds": elapsed if journal.backend != "mock" else None})
     journal.active["pending_stage"] = None
     journal.checkpoint()
-    if (output["input_tokens"] != n_input or output["output_tokens"] != len(output["ids"])
-            or output["output_tokens"] > budget
-            or tokenizer.decode(output["ids"], skip_special_tokens=False) != output["raw_text"]):
-        raise IntegrityError("실제 생성 토큰·입력 길이·예산 또는 원문이 일치하지 않습니다")
     return output
 
 
@@ -896,7 +898,7 @@ def apply_source(journal, item, config, condition, tokenizers):
         cut = cut_trace(trace["ids"], tokenizer, condition["ratio"], "sentence_budget")
     except PrefixIntegrityError as error:
         raise IntegrityError(str(error)) from error
-    except ValueError as error:
+    except NoUsablePrefixError as error:
         raise Unavailable("유효한 토큰 경계가 없음: " + str(error)) from error
     if (cut["tokens"] > math.floor(len(trace["ids"]) * condition["ratio"])
             or cut["token_ids"] != trace["ids"][:cut["tokens"]]
@@ -978,7 +980,7 @@ def execute(journal, condition, item, config, models):
                     cut = cut_trace(source["ids"], model.tokenizer, 1.0, "token")
                 except PrefixIntegrityError as error:
                     raise IntegrityError(str(error)) from error
-                except ValueError as error:
+                except NoUsablePrefixError as error:
                     raise Unavailable("온라인 전달의 유효한 문자 경계가 없습니다: " + str(error)) from error
                 journal.active["prefix"] = cut
                 prefix = cut["text"]
@@ -1065,7 +1067,9 @@ def audit(directory):
         pilot = config.get("evidence_pilot")
         stage_pilot = config.get("stage_pilot")
         if (pilot or condition.get("answer_transition")) and (prefix := row.get("transferred_text")):
-            if row.get("exposure") != exposure_audit(prefix, item["answer"], item["kind"]):
+            origin = plan["control_reference"] if path.stem in reference_keys else plan
+            if row.get("exposure") != exposure_audit(prefix, item["answer"], item["kind"],
+                                                     version=origin.get("exposure_detector_version", 2)):
                 errors.append([path.stem, "exposure_evidence"])
         for stage in row["stages"]:
             output = stage["generation"]

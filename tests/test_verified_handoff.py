@@ -680,3 +680,12 @@ def test_verified_queue_requires_a_real_packet_and_preserves_receiver_contract(
         assert all(m is None for m in reviewed["verified_handoff"]["exclude_exposed"].values())
         if self_ready is not None:
             assert all(m is None for m in reviewed["self_stop"]["both_delivered_exclude_exposed"].values())
+
+
+def test_subtraction_operands_and_negative_answers_are_distinct_in_source_review():
+    for expr in ("2000-13", "2000 - 13", "2000 −13"):
+        assert verified.gold_surface(ITEM, expr)
+        assert not verified.unresolved_gold_mention(ITEM, expr)
+    assert not verified.gold_surface(ITEM, "The answer is - 13.")
+    choice = {"kind": "choice", "question": "Which?\n(A) 13\n(B) 21", "answer": "A"}
+    assert not verified.gold_surface(choice, "The answer is -13.")

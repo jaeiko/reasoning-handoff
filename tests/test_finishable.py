@@ -67,6 +67,23 @@ def test_visible_limits_and_blinded_selection():
     assert policy.public_item({**ITEM, "answer": "123"}) == policy.public_item({**ITEM, "answer": "234"})
 
 
+def test_reference_reuses_only_the_same_packet_and_exposure_label():
+    item = {**ITEM, "answer": "16", "question": "Find the remainder when $N$ is divided by $1000$."}
+    prefix = "Adding all three groups gives N = 252 + 504 + 1260."
+    public = policy.public_item(item)
+    proof = policy.certificate(public, prefix)
+    text, disposition = policy.packet(public, prefix, prefix, "ready", proof)
+    row = {"status": "completed", "donor_thought": {"text": prefix}, "selected_prefix": prefix,
+           "handoff_verification": {"reason": "ready"}, "certificate": proof, "transferred_text": text,
+           "stage_disposition": disposition, "posthoc_exposure": False}
+    assert text and study.reusable_packet(None, {}, item, {"kind": "donor"}, row)
+    for change in ({"posthoc_exposure": True}, {"transferred_text": "Compute 1000 - 16."},
+                   {"donor_thought": {"text": prefix + " The answer is 16."}}):
+        assert not study.reusable_packet(None, {}, item, {"kind": "donor"}, row | change)
+    link = {"condition": {"kind": "donor"}, "record_digest": "old"}
+    assert not study.reusable_packet(None, {}, item, {"kind": "cross"}, row | {"source_reference": link})
+
+
 def test_area_of_a_different_named_shape_can_equal_the_target():
     item = {**ITEM, "question": "Given triangle ABC and quadrilateral DEFG, find the area of heptagon ABHIDJK."}
     predicted = {**item, "answer": "40"}
