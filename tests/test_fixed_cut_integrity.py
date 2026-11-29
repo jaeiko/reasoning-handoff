@@ -8,12 +8,26 @@ from handoff import controlled as ctl
 from handoff.backend import MockTokenizer
 from handoff.fixed_cuts import study as module
 from handoff.fixed_cuts.cohort import CONFIG
+from handoff.fixed_cuts.exposure import exposure_audit
 from handoff.prefix_budget import PrefixIntegrityError
 
 
 ITEM = {"id": "aime2025/fixture/0", "dataset": "aime2025", "kind": "integer",
         "question": "Find the sum.", "answer": "117"}
 PROVIDER = "qwen3_4b"
+
+
+@pytest.mark.parametrize("text,gold", [
+    ("So 2000 - 117 = 1883 remains.", "117"),
+    ("The total is 1883 - 117.", "117"),
+    ("Subtracting, 500 - 062 gives the rest.", "62"),
+    ("x-117", "117"),
+    ("x - 117", "117"),
+])
+def test_fixed_cut_report_recognizes_subtraction_operands(text, gold):
+    observed = exposure_audit(text, gold, "integer")
+    assert observed["gold_surface_match"] and not observed["gold_selection_candidate"]
+    assert module.exposure_audit is exposure_audit
 
 
 @pytest.fixture
