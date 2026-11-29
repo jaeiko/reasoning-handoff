@@ -12,7 +12,6 @@ OPERATORS = {
     ast.Mod: operator.mod,
     ast.FloorDiv: operator.floordiv,
 }
-LITERAL = re.compile(r"(?<![\w.])\d+(?:,\d{3})*(?!\w|\.\d|,\d)")
 
 
 def arithmetic(node):
@@ -29,13 +28,12 @@ def arithmetic(node):
 
 
 def csv_write(path, rows):
-    if not rows:
-        return
     tmp = path.with_suffix(".tmp")
     with tmp.open("w", newline="", encoding="utf-8-sig") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0]))
-        w.writeheader()
-        w.writerows(rows)
+        if rows:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
     tmp.replace(path)
 
 

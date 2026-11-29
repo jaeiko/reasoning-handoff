@@ -110,8 +110,9 @@ class FixtureModel:
         return ans
 
 
-def test_same_prefix_both_directions_and_resume(tmp_path, monkeypatch):
-    groups = {
+@pytest.fixture
+def groups():
+    return {
         "aime2025": [
             dict(
                 dataset="aime2025",
@@ -131,6 +132,9 @@ def test_same_prefix_both_directions_and_resume(tmp_path, monkeypatch):
             )
         ],
     }
+
+
+def test_same_prefix_both_directions_and_resume(tmp_path, monkeypatch, groups):
     models = {key: FixtureModel(key) for key in MODEL_KEYS}
     study = Study(tmp_path, {ds: CONFIG for ds in groups}, "fixture", models)
     run.measure(study, groups, True)
@@ -215,3 +219,60 @@ def test_prepared_packet_is_not_a_delivery_if_receiver_cannot_start(tmp_path):
     )
     assert row["delivered"] is False and row["status"] == "unavailable"
     assert row["tokens"] == 23 and not row["correct"]
+
+
+@pytest.mark.parametrize("only_cut, expected_missing", [(None, 12), (8192, 2)])
+def test_unavailable_online_cuts_are_visible_with_offline_success(tmp_path, monkeypatch, groups, only_cut, expected_missing):
+    models = {key: FixtureModel(key) for key in MODEL_KEYS}
+    study = Study(tmp_path, {ds: CONFIG for ds in groups}, "fixture", models)
+    thought = ctl.thought
+
+    def no_online_source(*args, **kwargs):
+        if args[7] == "donor_thought" and (only_cut is None or args[5] == only_cut):
+            raise ctl.Unavailable("natural trace is empty")
+        return thought(*args, **kwargs)
+
+    monkeypatch.setattr(ctl, "thought", no_online_source)
+    with pytest.raises(RuntimeError, match="유효한 이식 비교가 없는 조건"):
+        run.measure(study, groups, True)
+    status = json.loads((tmp_path / "canary-report/status.json").read_text())
+    assert (status["state"], status["finished"], status["all_attempts_recorded"]) == (
+        "incomplete", False, True)
+    assert status["rows"] == 28
+    online = [g for g in status["coverage"] if g["method"] == "online"]
+    offline = [g for g in status["coverage"] if g["method"] == "offline"]
+    assert sum(g["attempted"] for g in online) == 12
+    missing = [g for g in online if not g["delivered"]]
+    assert sum(g["attempted"] for g in missing) == expected_missing
+    if only_cut is not None:
+        assert {g["cut"] for g in missing} == {only_cut}
+        assert sum(g["valid"] for g in online) == 12 - expected_missing
+    assert sum(g["valid"] for g in offline) == 16
+
+
+def test_inconsistent_token_count_fails_and_clean_records_survive_retry(tmp_path, monkeypatch, groups):
+    models = {key: FixtureModel(key) for key in MODEL_KEYS}
+    study = Study(tmp_path, {ds: CONFIG for ds in groups}, "fixture", models)
+    donor = models[MODEL_KEYS[0]]
+    generate = donor.generate
+
+    def bad_accounting(*args, **kwargs):
+        result = generate(*args, **kwargs)
+        if kwargs.get("stop_think"):
+            result["output_tokens"] += 1
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(donor, "generate", bad_accounting)
+        with pytest.raises(ctl.IntegrityError, match="실제 생성 토큰"):
+            run.measure(study, groups, True)
+    path = tmp_path / "canary-report/status.json"
+    status = json.loads(path.read_text())
+    assert status["state"] == "failed" and not status["finished"] and not status["all_attempts_recorded"]
+    assert status["error"]["type"] == "IntegrityError"
+    assert status["error"]["activity"]["method"] == "online"
+    saved = {p: p.read_bytes() for p in (tmp_path / "sources").glob("*.json.gz")}
+    assert len(saved) == 2 and not list(tmp_path.glob("results/*.json.gz"))
+    run.measure(study, groups, True)
+    assert json.loads(path.read_text())["state"] == "completed"
+    assert all(p.read_bytes() == original for p, original in saved.items())

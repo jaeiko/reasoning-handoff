@@ -42,5 +42,9 @@ python scripts/run_fixed_cut_continuation.py run runs/lab-fixed-seed17
 
 - `report/paired-results.csv`에서 한 행은 한 문항·시드·방향·전달 지점이다. `delivered`는 수신 모델이 전달문을 넣은 요청을 실제 수행했는지, `correct`는 해당 실행의 정오를 뜻한다. `solo_full_correct`는 수신 모델 단독 완주, `provider_solo_full_correct`는 제공 모델 단독 완주다. 선택 조건까지 실행한 표는 `report-off-on/`에 있다.
 - `seconds`와 `tokens`는 실제 전달 지점까지 제공 모델이 쓴 양에 수신 모델 비용을 더한다. 오프라인에서는 원본을 끝까지 생성하며 각 토큰의 실제 도달 시각을 기록하고, 정해진 비율 이내의 문장 경계를 고른다. `physical_full_seconds`와 `physical_full_tokens`는 제공 모델 완주를 포함한 비용이다. 총 토큰은 두 모델의 입력과 출력을 모두 포함한다. 오프라인 제공 모델과 그 단독 완주는 토큰마다 GPU 동기화를 하는 동일한 실행을 공유한다. 다른 장비에서 잰 절대 시간에는 장비 차이도 반영된다.
-- `results/*.json.gz`의 `receiver_raw.stages[].prompt`가 수신 모델이 실제 받은 전체 입력이다. `prefix_text`가 전달한 원문이고, `source_ref`와 같은 `record_digest`를 가진 `sources/*.json.gz`에서 제공 모델의 전체 입력과 생성 결과를 볼 수 있다. `controls/*.json.gz`에는 단독 조건의 원본이 저장된다.
+- `results/*.json.gz`의 `receiver_raw.stages[].prompt`가 수신 모델이 실제 받은 전체 입력이다. `prefix_text`에는 준비한 풀이가 남고, `delivered=true`일 때 실제로 그 풀이를 보냈다. `source_ref`와 같은 `record_digest`를 가진 `sources/*.json.gz`에서 제공 모델의 전체 입력과 생성 결과를 볼 수 있다. `controls/*.json.gz`에는 단독 조건의 원본이 저장된다.
 - 전달 가능한 풀이가 생기지 않았거나 수신 모델이 입력을 받지 못하면 미전달로 기록한다. 요약은 전체 시도와 실제로 보낸 경우를 구분한다. 고정 토큰·비율에서는 정답이 이미 등장할 수 있으므로 채점 후 표시한 노출 후보와 전달문을 함께 확인한다. 이 정보는 중단 시점이나 모델 입력을 만드는 데 쓰지 않는다.
+
+- `status.json`에는 각 데이터셋·방향·전달 지점·수신 조건별로 시도한 횟수, 실제로 전달한 횟수, 채점 가능한 응답 수가 남는다. 모든 시도를 마쳤어도 한 비교 조건 전체에서 유효 응답이 0건이면 `state=incomplete`, `finished=false`로 끝나며 명령은 실패를 반환한다. 유효한 형식으로 낸 오답은 유효 응답에 포함한다.
+- 토큰 수, 프롬프트 형식, 원문과 잘라낸 문자열의 일치 여부를 검사하다 실패하면 `state=failed`와 해당 문항·모델·오류를 기록한다. 같은 코드·설정에서 재개할 때 검증을 통과해 저장된 요청을 재사용한다. 코드가 달라졌다면 원래 결과 폴더를 보존하고 새 실행 폴더를 사용한다.
+- 숫자 노출 검사 7판은 `2000 - 117`의 `117`을 식에 등장한 수로 기록하고, `the answer is 117`을 정답 제시 후보로 표시한다. `the answer is -117`은 음수로 읽는다. 이 검사는 수신 모델의 입력, 출력, 정오 채점에 관여하지 않는다.

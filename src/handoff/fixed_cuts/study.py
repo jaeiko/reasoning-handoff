@@ -13,6 +13,7 @@ from statistics import mean
 from .. import controlled as ctl
 from ..backend import ContextBudgetError
 from ..core import atomic_json, cut_trace, digest
+from ..prefix_budget import NoUsablePrefixError
 from .timing import TokenClock, observe
 from .reporting import csv_write, arithmetic_disagreements
 from .exposure import exposure_audit
@@ -182,11 +183,16 @@ class Study:
             try:
                 t = ctl.thought(j, model, item, 17, cfg, level, "", "donor_thought")
                 ids = t["ids"]
-                why = t["termination"]
+                why = t["termination"] if ids else "empty_donor_trace"
                 if ids:
+                    require(
+                        t["output"]["ids"][:len(ids)] == ids
+                        and t["text"] == model.tokenizer.decode(ids, skip_special_tokens=False),
+                        "Online donor trace differs from original output",
+                    )
                     cut = cut_trace(ids, model.tokenizer, 1.0, "token")
                     cuts[str(level)] = dict(text=cut["text"], n=cut["tokens"])
-            except (ContextBudgetError, ctl.Unavailable, ValueError) as error:
+            except (ContextBudgetError, ctl.Unavailable, NoUsablePrefixError) as error:
                 if j.active["pending_stage"] is not None:
                     raise RuntimeError(
                         "Donor request did not return its metrics. Resume this case after correcting the failure."
@@ -212,16 +218,22 @@ class Study:
             ids = tr.get("ids", [])
             if tr.get("natural_close") and ids and tr.get("text", "").strip():
                 raw = res["stages"][0]["generation"]["ids"]
-                require(raw[: len(ids)] == ids, "Qwen trace is not the exact original token prefix")
+                require(
+                    raw[: len(ids)] == ids
+                    and tr["text"] == model.tokenizer.decode(ids, skip_special_tokens=False),
+                    "Qwen trace is not the exact original token prefix",
+                )
                 for pct in RATIOS:
                     try:
                         cut = cut_trace(ids, model.tokenizer, pct / 100, "sentence_budget")
-                    except ValueError as error:
+                    except NoUsablePrefixError as error:
                         cuts[str(pct)] = {"error": str(error)}
                         continue
                     n = cut["tokens"]
                     require(
-                        cut["token_ids"] == raw[:n] and 0 < n <= len(ids) * pct / 100,
+                        0 < n <= len(ids) * pct / 100
+                        and cut["token_ids"] == raw[:n]
+                        and cut["text"] == model.tokenizer.decode(raw[:n], skip_special_tokens=False),
                         "inexact offline cut",
                     )
                     cuts[str(pct)] = dict(
@@ -302,8 +314,8 @@ class Study:
                     ),
                     "receiver template did not preserve the supplied prefix and thinking mode",
                 )
+                exposure = exposure_audit(text, item["answer"], item["kind"])
             pred = res["evaluation"].get("answer")
-            exposure = exposure_audit(text, item["answer"], item["kind"])
             inp, out = stage_counts(res["stages"])
             rx = cost(inp, out, res["seconds"])
             status = res["status"]
@@ -466,7 +478,7 @@ class Study:
                     row["solo_budget_" + field] = None
         return rows
 
-    def write_progress(self, base, rows, finished):
+    def write_progress(self, base, rows, finished=False, error=None):
         groups = defaultdict(list)
         for r in rows:
             groups[
@@ -531,7 +543,27 @@ class Study:
                         summary[-1][role + "_" + metric + "_" + scope] = value
         csv_write(base / "paired-results.csv", rows)
         csv_write(base / "summary.csv", summary)
-        atomic_json(
-            base / "status.json",
-            dict(finished=finished, rows=len(rows), groups=len(groups), at=ctl.now()),
+        scopes = [
+            {**{key: group[key] for key in ("dataset", "provider", "receiver", "method", "cut", "arm",
+                                             "delivered", "valid")}, "attempted": group["n"]}
+            for group in summary
+        ]
+        if error is not None:
+            state = "failed"
+        elif not finished:
+            state = "running"
+        elif not scopes or any(scope["valid"] == 0 for scope in scopes):
+            state = "incomplete"
+        else:
+            state = "completed"
+        status = dict(
+            state=state, finished=state == "completed", all_attempts_recorded=finished,
+            rows=len(rows), groups=len(groups), coverage=scopes, at=ctl.now(),
         )
+        if error is not None:
+            status["error"] = {"type": type(error).__name__, "message": str(error)}
+            activity = self.root / "activity.json"
+            if activity.exists():
+                status["error"]["activity"] = json.loads(activity.read_text(encoding="utf8"))
+        atomic_json(base / "status.json", status)
+        return status

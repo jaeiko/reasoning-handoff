@@ -12,6 +12,7 @@ from ..core import MODELS, atomic_json, digest, make_prompt, read_json
 from ..data import load_items, prepare as fetch_dataset
 from ..runner import code_hash, locked, runtime_info
 from .cohort import COHORT, CONFIG, MODELS_AT_SOURCE, ORIGINAL_REVISION, SELECTION_SEED
+from .exposure import DETECTOR_VERSION
 from .study import CAPS, DATA, MODEL_KEYS, OFF, RATIOS, Study, require
 
 ROOT = Path(__file__).resolve().parent
@@ -70,6 +71,7 @@ def prepare(root):
         item_ids={ds: [r["id"] for r in items[ds]] for ds in DATA},
         selection_seed=SELECTION_SEED,
         generation_seed=17,
+        exposure_detector_version=DETECTOR_VERSION,
         configs=configs,
         models=MODELS_AT_SOURCE,
         allowed_arms=ARMS,
@@ -99,29 +101,41 @@ def measure(study, items, canary, compare_off=False):
     )
     out.mkdir(exist_ok=True)
     recorded = []
-    for ds in DATA:
-        selected = items[ds][:1] if canary else items[ds]
-        for item in selected:
-            # Use the two freshly measured solos as both donor sources and receiver baselines.
-            for model in MODEL_KEYS:
-                study.source(item, model, "offline", "full")
-            for provider in MODEL_KEYS:
-                for method, cuts in (("online", CAPS[ds]), ("offline", RATIOS)):
-                    rows = study.standard_rows("fixed", method, item, provider, cuts, arms)
-                    for cut in cuts:
-                        group = [r for r in rows if r["level"] == cut]
-                        require(
-                            {r["arm"] for r in group} == set(arms)
-                            and len({r["source_ref"] for r in group}) == 1,
-                            "즉답과 이어 쓰기에 서로 다른 제공 풀이가 연결됐습니다.",
-                        )
-                    recorded.extend(study.add_controls(rows, item))
-            study.write_progress(out, recorded, finished=False)
-    n_items = sum(min(1, len(group)) if canary else len(group) for group in items.values())
-    require(
-        len(recorded) == n_items * 2 * 7 * len(arms), "문항·방향·전달 시점 수가 일치하지 않습니다."
-    )
-    study.write_progress(out, recorded, finished=True)
+    study.write_progress(out, recorded)
+    try:
+        for ds in DATA:
+            selected = items[ds][:1] if canary else items[ds]
+            for item in selected:
+                # Use the two freshly measured solos as both donor sources and receiver baselines.
+                for model in MODEL_KEYS:
+                    study.source(item, model, "offline", "full")
+                for provider in MODEL_KEYS:
+                    for method, cuts in (("online", CAPS[ds]), ("offline", RATIOS)):
+                        rows = study.standard_rows("fixed", method, item, provider, cuts, arms)
+                        for cut in cuts:
+                            group = [r for r in rows if r["level"] == cut]
+                            require(
+                                {r["arm"] for r in group} == set(arms)
+                                and len({r["source_ref"] for r in group}) == 1,
+                                "즉답과 이어 쓰기에 서로 다른 제공 풀이가 연결됐습니다.",
+                            )
+                        recorded.extend(study.add_controls(rows, item))
+                study.write_progress(out, recorded, finished=False)
+        n_items = sum(min(1, len(group)) if canary else len(group) for group in items.values())
+        require(
+            len(recorded) == n_items * 2 * 7 * len(arms), "문항·방향·전달 시점 수가 일치하지 않습니다."
+        )
+    except Exception as error:
+        study.write_progress(out, recorded, error=error)
+        raise
+    status = study.write_progress(out, recorded, finished=True)
+    if not status["finished"]:
+        missing = [
+            f"{g['dataset']} {g['provider']}→{g['receiver']} {g['method']} {g['cut']} {g['arm']} "
+            f"(전달 {g['delivered']}/{g['attempted']}, 유효 응답 {g['valid']})"
+            for g in status["coverage"] if not g["valid"]
+        ]
+        raise RuntimeError("시도 집계 종료. 유효한 이식 비교가 없는 조건: " + ", ".join(missing))
     print(
         "완료",
         out,
