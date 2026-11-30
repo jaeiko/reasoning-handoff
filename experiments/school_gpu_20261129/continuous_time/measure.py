@@ -302,7 +302,11 @@ def main(mode):
         key=lambda j: (j["budget"], j["item"], j["cap"]),
     )
     if mode in ("check", "pilot"):
-        jobs = [pilot]
+        disputed = next(j for j in plan(a, ["aime2025/test/16"], pairs)
+                        if j["provider"] == "qwen3_8b" and j["cap"] == 8192
+                        and j["arm"] == "off_B" and j["kinds"] == ["preanswer"])
+        require(disputed["budget"] == 2361 and disputed["available"], "disputed timing reference changed")
+        jobs = [disputed, pilot]
     if mode == "check":
         ref = reference(a, store, items[pilot["item"]], pilot)
         require(
@@ -356,7 +360,7 @@ def main(mode):
             summarize(a, jobs, "all30-summary")
         else:
             require(
-                a.past.raw_file(result_path(a, pilot))["state"] == "measured",
+                all(a.past.raw_file(result_path(a, j))["state"] == "measured" for j in jobs),
                 "pilot did not reproduce donor",
             )
     finally:
