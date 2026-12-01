@@ -72,8 +72,19 @@ def fresh(a, models, item, config, job, reference):
         sync(donor)
         marks["donor_stop"] = time.perf_counter_ns()
         source_stages = journal.active["stages"]
-        # Same generated IDs, not just re-tokenized text; for a natural close this includes </think>.
-        if gen["output"]["ids"] != reference["ids"] or sha(gen["text"]) != reference["text_sha"]:
+        # The original online sender removes an incomplete final UTF-8 character.
+        # Charge all emitted IDs, but send only the same valid prefix as the first run.
+        same_ids = gen["output"]["ids"] == reference["ids"]
+        delivered = gen["text"]
+        if (same_ids and sha(delivered) != reference["text_sha"]
+                and "original" in job.get("kinds", ())
+                and reference["prefix_tokens"] < len(gen["ids"])):
+            prefix = a.ctl.cut_trace(gen["ids"], donor.tokenizer, 1.0, "token")
+            require(prefix["tokens"] == reference["prefix_tokens"]
+                    and prefix["token_ids"] == gen["ids"][:prefix["tokens"]],
+                    "original online prefix boundary changed")
+            delivered = prefix["text"]
+        if not same_ids or sha(delivered) != reference["text_sha"]:
             return dict(
                 state="different_donor_output",
                 seconds=None,
@@ -82,7 +93,6 @@ def fresh(a, models, item, config, job, reference):
                 donor_stages=source_stages,
                 receiver_raw=None,
             )
-        delivered = gen["text"]
         budget, prefix, prompt = a.packet(receiver, item, job["arm"], delivered)
         require(prompt == reference["prompt"], "receiver would get a different prompt")
         marks["receiver_start"] = time.perf_counter_ns()
@@ -243,13 +253,78 @@ def reference(a, store, item, job):
         return dict(
             ids=ids[: job["budget"]], text_sha=job["cut_sha"], prompt=raw["stages"][0]["prompt"]
         )
-    return dict(
-        ids=ids, text_sha=sha(old["prefix_text"]), prompt=old["receiver_raw"]["stages"][0]["prompt"]
-    )
+    return dict(ids=ids, text_sha=sha(old["prefix_text"]), prefix_tokens=old["prefix_tokens"],
+                prompt=old["receiver_raw"]["stages"][0]["prompt"])
 
 
 def result_path(a, job):
     return HERE / "results" / (a.digest([VERSION, job]) + ".json.gz")
+
+
+def save_result(a, models, configs, job, row):
+    a.past.save_trial(result_path(a, job), dict(
+        version=VERSION, job=job, pid=os.getpid(), host=platform.node(),
+        boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        clock="perf_counter_ns", code_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        configuration_sha256=a.digest(configs["aime2025"]),
+        gpu={k: m.metadata for k, m in models.items()}, **row))
+
+
+def retry_original_prefixes(a, store, items, configs):
+    """Revisit only identical donor tokens that the earlier packet check rejected."""
+    plan_record = json.loads((HERE / "all-plan.json").read_bytes())
+    require(plan_record["version"] == VERSION, "different timing plan")
+    jobs = plan_record["jobs"]
+    pending = []
+    for job in jobs:
+        if "original" not in job["kinds"]:
+            continue
+        path = result_path(a, job)
+        old = a.past.raw_file(path)
+        require(old["job"] == job and old["version"] == VERSION, "wrong prior clock record")
+        if old["state"] != "different_donor_output":
+            continue
+        ref = reference(a, store, items[job["item"]], job)
+        stages = old.get("donor_stages") or []
+        if (len(stages) == 1 and stages[0]["generation"]["ids"] == ref["ids"]
+                and ref["prefix_tokens"] < len(ref["ids"])):
+            pending.append((job, old, ref))
+    repaired = []
+    failed = []
+    status_file = HERE / "prefix-retry-status.json"
+    if not pending and status_file.exists():
+        return
+    if pending:
+        previous = HERE / "prefix-retry-attempts"
+        previous.mkdir(exist_ok=True)
+        models = a.study.load_models(a.base.ARCHIVE, configs)
+        try:
+            for job, old, ref in pending:
+                row = fresh(a, models, items[job["item"]], configs["aime2025"], job, ref)
+                path = result_path(a, job)
+                require(a.past.raw_file(path)["record_digest"] == old["record_digest"],
+                        "clock result changed during retry")
+                record_id = old["record_digest"]
+                backup = previous / (record_id + ".json.gz")
+                if not backup.exists():
+                    os.link(path, backup)
+                require(a.past.raw_file(backup)["record_digest"] == record_id, "wrong saved attempt")
+                row["retry_of"] = record_id
+                if row["state"] == "measured":
+                    save_result(a, models, configs, job, row)
+                    repaired.append(record_id)
+                else:
+                    a.past.save_trial(previous / (record_id + "-retry.json.gz"), dict(job=job, **row))
+                    failed.append(record_id)
+        finally:
+            for model in models.values():
+                model.close()
+    first = {f"aime2025/test/{item}" for item in FIRST_IDS}
+    summarize(a, [j for j in jobs if j["item"] in first], "first15-summary")
+    summarize(a, jobs, "all30-summary")
+    a.past.write(status_file,
+                 dict(at=a.study.now(), retried=len(pending), repaired=repaired, failed=failed))
+    print("Verified prefix retries", len(pending), "measured", len(repaired), "failed", len(failed), flush=True)
 
 
 def summarize(a, jobs, name):
@@ -287,6 +362,8 @@ def main(mode):
     data, configs, _, signature = a.base.setup()
     items = {r["id"]: r for r in data["aime2025"]}
     store = a.study.Files(a.N, signature)
+    if mode == "repair":
+        return retry_original_prefixes(a, store, items, configs)
     pairs = get_pairs(a)
     cohort = [f"aime2025/test/{n}" for n in FIRST_IDS]
     ordered = cohort + [i for i in items if i not in cohort]
@@ -335,21 +412,7 @@ def main(mode):
                 row = fresh(a, models, it, configs[it["dataset"]], job, ref)
             else:
                 row = {"state": "no_verified_transfer", "seconds": None}
-            a.past.save_trial(
-                path,
-                dict(
-                    version=VERSION,
-                    job=job,
-                    pid=os.getpid(),
-                    host=platform.node(),
-                    boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-                    clock="perf_counter_ns",
-                    code_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-                    configuration_sha256=a.digest(configs["aime2025"]),
-                    gpu={k: m.metadata for k, m in models.items()},
-                    **row,
-                ),
-            )
+            save_result(a, models, configs, job, row)
             print(
                 job["item"], job["receiver"], job["kinds"], row["state"], row["seconds"], flush=True
             )
@@ -370,7 +433,7 @@ def main(mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("check", "pilot", "all"))
+    parser.add_argument("mode", choices=("check", "pilot", "all", "repair"))
     args = parser.parse_args()
     with (HERE / "measurement.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

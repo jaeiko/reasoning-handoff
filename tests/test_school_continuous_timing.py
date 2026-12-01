@@ -1,6 +1,8 @@
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -72,6 +74,27 @@ class ContinuousTimeTests(TestCase):
         self.assertIsNone(record["seconds"])
         self.audit.study.solve.assert_not_called()
 
+    def test_emitted_incomplete_character_is_charged_and_its_bytes_are_not_sent(self):
+        self.audit.ctl.thought.return_value = dict(output={"ids": [1, 2]}, ids=[1, 2], text="x �")
+        self.models["small"].tokenizer = object()
+        self.audit.ctl.cut_trace.return_value = dict(tokens=1, token_ids=[1], text="x")
+        self.audit.study.Request.return_value.active["stages"] = [{"output": 2}]
+        self.audit.study.solve.return_value["stages"][0]["output"] = 4
+        self.audit.study.stage_counts.side_effect = lambda stages: (50, sum(s["output"] for s in stages))
+        self.ref.update(text_sha=measure.sha("x"), prefix_tokens=1)
+        self.job["kinds"] = ["original", "preanswer"]
+        row = measure.fresh(self.audit, self.models, self.item, {}, self.job, self.ref)
+        self.assertEqual((row["state"], row["generated"], row["transmitted_text"]), ("measured", 6, "x"))
+        self.audit.packet.assert_called_once_with(self.models["large"], self.item, "off_B", "x")
+
+    def test_different_tokens_cannot_be_recovered_by_trimming_a_string(self):
+        self.ref.update(ids=[1, 8], text_sha=measure.sha("x"), prefix_tokens=1)
+        self.job["kinds"] = ["original"]
+        row = measure.fresh(self.audit, self.models, self.item, {}, self.job, self.ref)
+        self.assertEqual(row["state"], "different_donor_output")
+        self.audit.ctl.cut_trace.assert_not_called()
+        self.audit.study.solve.assert_not_called()
+
     def test_mismatched_prompt_is_never_sent(self):
         self.ref["prompt"] = "different"
         with self.assertRaisesRegex(ValueError, "different prompt"):
@@ -101,3 +124,27 @@ class ContinuousTimeTests(TestCase):
             ]
         )
         self.assertEqual(measure.metric([row, dict(row, seconds=11)], 2)["mean_seconds"], 9)
+
+    def test_retry_preserves_measured_results_and_irreproducible_donors(self):
+        with TemporaryDirectory() as folder, patch.object(measure, "HERE", Path(folder)):
+            jobs = [dict(item=str(i), kinds=["original", "preanswer"]) for i in range(3)]
+            (measure.HERE / "all-plan.json").write_text(json.dumps(dict(version=measure.VERSION, jobs=jobs)))
+            def path_for(a, job):
+                return measure.HERE / (job["item"] + ".json.gz")
+
+            for i, job in enumerate(jobs):
+                path_for(None, job).write_text(json.dumps(dict(
+                    record_digest=str(i), job=job, version=measure.VERSION,
+                    state="measured" if i == 0 else "different_donor_output",
+                    donor_stages=[{"generation": {"ids": [1, i]}}])))
+            self.audit.past.raw_file.side_effect = lambda path: json.loads(path.read_text())
+            self.audit.study.load_models.return_value = {}
+            with (patch.object(measure, "result_path", side_effect=path_for),
+                  patch.object(measure, "reference", return_value=dict(ids=[1, 2], prefix_tokens=1)),
+                  patch.object(measure, "fresh", return_value={"state": "measured"}),
+                  patch.object(measure, "save_result") as save,
+                  patch.object(measure, "summarize")):
+                measure.retry_original_prefixes(self.audit, None, {str(i): {} for i in range(3)}, {"aime2025": {}})
+            self.assertEqual(save.call_count, 1)
+            self.assertEqual(save.call_args.args[-2:], (jobs[2], dict(state="measured", retry_of="2")))
+            self.assertTrue((measure.HERE / "prefix-retry-attempts" / "2.json.gz").is_file())

@@ -115,7 +115,14 @@ def fixed_metrics(pair, receipt_bytes, raw, source, clock, cut_request):
                 "full donor or wrong timestamp charged to prefix")
     original_rx = raw["receiver_raw"]
     require(raw["prefix_text"] in original_rx["stages"][0]["prompt"], "original packet absent from receiver request")
-    row["original"] = add_receiver(n, boundary["input"], t, original_rx)
+    # A fixed-token online sender actually runs to its cap or natural closure.
+    # The closing token and an incomplete final character can be emitted without
+    # appearing in the receiver prompt. Earlier offline and step cuts still charge n.
+    row["original_transmitted_donor_tokens"] = n
+    if method == "online":
+        row["original"] = add_receiver(whole["output"], boundary["input"], whole["seconds"], original_rx)
+    else:
+        row["original"] = add_receiver(n, boundary["input"], t, original_rx)
     require(row["original"]["correct"] == raw["correct"], "original score mismatch")
     if not pair["corrected_delivered"]:
         return row
