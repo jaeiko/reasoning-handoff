@@ -71,7 +71,8 @@ def install_report(a, reports):
                 prefix = "original" if role == "original" else "cut"
                 for metric in ("correct", "generated", "read", "seconds"):
                     row["first_run_"+metric] = old[prefix+"_"+metric]
-                for metric in ("correct", "generated", "input_tokens", "seconds"):
+                for metric in ("correct", "generated", "input_tokens", "seconds", "donor_generated",
+                               "receiver_generated", "donor_seconds", "handoff_seconds", "receiver_seconds"):
                     row["timed_run_"+metric] = m.get(metric)
                 for control in ("solo_full", "solo_off"):
                     for metric in ("correct", "generated", "read", "seconds"):

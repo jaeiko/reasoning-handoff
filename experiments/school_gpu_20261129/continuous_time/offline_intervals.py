@@ -64,9 +64,9 @@ def intervals(marks):
                 receiver_seconds=parts[2] / 1e9, seconds=sum(parts) / 1e9)
 
 
-def fresh(a, run_receiver, instance, item, provider, arm, source, n, expected_text):
+def fresh(a, run_receiver, instance, item, provider, arm, source, n, expected_text, *, receiver_key=None):
     donor = instance.models[provider]
-    receiver = instance.models[a.study.other(provider)]
+    receiver = instance.models[receiver_key if receiver_key is not None else a.study.other(provider)]
     cfg = instance.configs[item["dataset"]]
     stage = source["stages"][0]
     ids = stage["generation"]["ids"][:n]
@@ -167,15 +167,19 @@ def install(a, reports):
                     packets["screened"] = (c, t)
 
         def measure(n, text):
-            path = a.leaf("offline_wall_raw", (VERSION, key, n, sha(text)), ".json.gz")
+            # Percentages can collapse to the very same pre-answer prefix. A single
+            # measured request can then serve multiple rows, including its true time.
+            request_key = (VERSION, phase, item["id"], 17, provider, receiver, arm, ref, n, sha(text))
+            path = a.leaf("offline_wall_raw", request_key, ".json.gz")
             if path.exists():
                 record = a.past.raw_file(path)
-                check(record["key"] == list(key) and record["text_sha"] == sha(text) and
+                check(record["request_key"] == list(request_key) and record["text_sha"] == sha(text) and
                       record["version"] == VERSION and record["n"] == n, "wrong offline clock cache")
             else:
                 with a.preserve(instance.models[receiver]):
                     result = fresh(a, old_solve, instance, item, provider, arm, source, n, text)
-                a.past.save_trial(path, dict(version=VERSION, key=list(key), n=n, text_sha=sha(text),
+                a.past.save_trial(path, dict(version=VERSION, key=list(key), request_key=list(request_key),
+                                             n=n, text_sha=sha(text),
                                              first_pass_donor_us=source["token_us"][n-1], **result))
                 record = a.past.raw_file(path)
             actual[(n, text)] = (record, str(path.relative_to(a.ROOT)))
@@ -220,7 +224,9 @@ def install(a, reports):
                 measure(n, text)
             record, link = actual[n, text]
             entry = {k:record.get(k) for k in ("state", "seconds", "correct", "generated",
-                                               "input_tokens", "first_pass_donor_us")}
+                                               "donor_generated", "receiver_generated", "donor_seconds",
+                                               "handoff_seconds", "receiver_seconds", "input_tokens",
+                                               "first_pass_donor_us")}
             entry.update(n=n, raw=link, digest=record["record_digest"], text_sha=sha(text))
             if record["state"] == "measured":
                 oldraw = original["receiver_raw"]
