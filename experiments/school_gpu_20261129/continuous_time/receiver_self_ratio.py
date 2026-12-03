@@ -4,7 +4,7 @@ from collections import defaultdict
 from statistics import mean
 
 import offline_intervals as clock
-from offline_interval_report import write_csv
+from offline_interval_report import reproduced_clock, write_csv
 
 VERSION = "receiver-self-ratio-v1"
 
@@ -131,7 +131,7 @@ def export(a, folder, strict):
     summaries = []
     for k, group in sorted(groups.items()):
         sent = [r for r in group if r["delivered"] == "True" and r["own_delivered"]]
-        timed = [r for r in sent if r["clock_state"] == "measured" and r["own_wall_seconds"] is not None]
+        timed = [r for r in sent if reproduced_clock(r) and r["own_wall_seconds"] is not None]
         for label, sample, cross in (("same_delivered_items",sent,"first_run_"),
                                      ("same_continuously_timed_items",timed,"timed_run_")):
             perf = {"dataset":k[0], "provider":k[1], "receiver":k[2], "receiver_mode":k[3],

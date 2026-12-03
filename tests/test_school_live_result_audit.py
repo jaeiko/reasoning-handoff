@@ -136,6 +136,8 @@ def test_use_observed_clock_only_for_identical_requests(monkeypatch):
     rx = dict(stage,model="8B",prompt="q+trace",request_seconds=.3)
     archived = dict(stages=[stage,rx],observed_wall_seconds=5.45)
     assert clock_for_match(archived,[stage],[rx]) == 5.45
+    with pytest.raises(ValueError, match="end-to-end clock"):
+        clock_for_match(dict(archived, observed_wall_seconds=5.2),[stage],[rx])
     assert clock_for_match(archived,[dict(stage,generation={"ids":[1,5]})],[rx]) is None
     assert clock_for_match(archived,[stage],[dict(rx,prompt="q+different")]) is None
     key = ("mmlupro_online_off","online","mmlupro/0",17,"4B","8B",256,"off_B","ref")

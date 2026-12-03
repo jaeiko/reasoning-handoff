@@ -163,8 +163,9 @@ def test_unrelated_online_route_is_untouched_and_labels_differ(tmp_path,monkeypa
     with pytest.raises(ValueError):mod.intervals(dict(start=0,donor_stop=7,receiver_start=4,end=9))
 
 
-def test_report_keeps_untimed_items_out_of_both_clock_populations(tmp_path):
+def test_report_keeps_unmatched_items_out_of_every_clock_comparison(tmp_path, monkeypatch):
     from offline_interval_report import install_report
+    import receiver_self_ratio
     phase="offline_timed"
     rdir=tmp_path/"reports"/phase
     sdir=tmp_path/"stages"/phase
@@ -179,7 +180,9 @@ def test_report_keeps_untimed_items_out_of_both_clock_populations(tmp_path):
     rows=[]
     def leaf(folder,key):
         return tmp_path/(digest(list(key))+".json")
-    for idx,(state,correct) in enumerate((("measured",True),("different_donor_output",False))):
+    outcomes = [("measured", True, True), ("different_donor_output", False, None),
+                ("measured", False, False), ("measured", False, None)]
+    for idx,(state,correct,same) in enumerate(outcomes):
         pk=f"i{idx}"
         rawid=f"r{idx}"
         key=(phase,"offline",pk,17,"p","r",25,"off_B","s"+pk)
@@ -190,6 +193,8 @@ def test_report_keeps_untimed_items_out_of_both_clock_populations(tmp_path):
             base.update({p+"_correct":correct, p+"_generated":10, p+"_read":30, p+"_seconds":3})
         rows.append(base)
         m=dict(state=state,correct=correct,generated=12,seconds=4,input_tokens=20)
+        if same is not None:
+            m["same_receiver_output"] = same
         leaf("",key).write_text(json.dumps(dict(key=list(key),original_record=rawid,
              review="verified_original_trace",action="keep",roles={"original":m,"screened":m})))
     write(sdir/"paired-results.csv",manifest)
@@ -201,6 +206,17 @@ def test_report_keeps_untimed_items_out_of_both_clock_populations(tmp_path):
     assert reports.export(phase,True)==17
     with (rdir/"offline-boundary-summary.csv").open(encoding="utf-8-sig") as f: groups=list(csv.DictReader(f))
     timed=[r for r in groups if r["population"]=="paired_continuous_clock" and r["cohort"]=="screened_reviewed"]
-    assert len(timed)==3 and all((r["compared"],r["clock_measured"],r["correct"])==("1","1","1") for r in timed)
+    assert len(timed)==3 and all((r["compared"],r["clock_measured"],r["clock_output_matched"],r["correct"])
+                                 ==("1","3","1","1") for r in timed)
     whole=[r for r in groups if r["population"]=="all_delivered" and r["cohort"]=="screened_reviewed"]
-    assert len(whole)==3 and all((r["compared"],r["correct"])==("2","1") for r in whole)
+    assert len(whole)==3 and all((r["compared"],r["correct"])==("4","1") for r in whole)
+    def with_controls(audit, raw):
+        for row in raw:
+            yield dict(row, own_review=row["review"], own_delivered=True, own_wall_seconds=8,
+                       own_correct=True, own_generated=5)
+    monkeypatch.setattr(receiver_self_ratio, "comparison_rows", with_controls)
+    receiver_self_ratio.export(a,rdir,True)
+    with (rdir/"receiver-own-ratio-summary.csv").open(encoding="utf-8-sig") as f:
+        own = [r for r in csv.DictReader(f) if r["cohort"] == "screened_reviewed"]
+    assert {r["sample"]:r["paired"] for r in own} == {
+        "same_delivered_items":"4", "same_continuously_timed_items":"1"}

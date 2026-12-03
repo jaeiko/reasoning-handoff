@@ -1,4 +1,16 @@
 """Reuse a verified historical B request. The original receipt keeps its original timestamp."""
+from math import isfinite
+
+
+def valid_seconds(seconds):
+    return type(seconds) in (int, float) and isfinite(seconds) and seconds > 0
+
+
+def sequential_clock(stages, elapsed):
+    durations = [stage.get("request_seconds") for stage in stages]
+    return valid_seconds(elapsed) and all(valid_seconds(t) for t in durations) and sum(durations) <= elapsed
+
+
 def historical(a, instance, item, provider, method, level):
     receiver = a.study.other(provider)
     if method == "online":
@@ -16,6 +28,8 @@ def historical(a, instance, item, provider, method, level):
     stages=record.get("stages") or []
     if record["status"]!="completed" or len(stages)!=(2 if method=="online" else 1):
         return None
+    if method=="online" and not sequential_clock(stages, record.get("observed_wall_seconds")):
+        return None
     if record.get("quality_flags"):
         return None
     return record
@@ -26,7 +40,7 @@ def verified_stage(a, stage, who, item, model, cfg, prompt, name):
     return (stage["model"]==who and stage["name"]==name and stage["prompt"]==prompt and
             stage["sampling"]==cfg["sampling"] and stage["seed"]==a.study.case_seed(17,item["id"],who) and
             stage["input_tokens"]==generation["input_tokens"]==len(model.tokenizer.encode(prompt,add_special_tokens=False))
-            and len(generation["ids"])==generation["output_tokens"] and stage["request_seconds"]>=0)
+            and len(generation["ids"])==generation["output_tokens"] and valid_seconds(stage.get("request_seconds")))
 
 
 def receiver_result(a, instance, item, provider, text, record):
@@ -77,7 +91,9 @@ def clean_online_source(a, instance, item, provider, cap, record):
         return None
     gen=stage["generation"]
     ids,natural=original_thought(a,model,record)
-    if not ids or (not natural and gen["finish_reason"]!="length"):
+    if not ids or gen["output_tokens"] > cap:
+        return None
+    if not natural and (gen["finish_reason"] != "length" or gen["output_tokens"] != cap):
         return None
     cut=a.study.cut_trace(ids,model.tokenizer,1.0,"token")
     if receiver_result(a,instance,item,provider,cut["text"],record) is None:

@@ -1,6 +1,6 @@
 """Select an observed end-to-end clock only for an identical archived online request."""
 from functools import lru_cache
-from math import isfinite
+from archived_fixed_requests import sequential_clock
 
 
 def same_stage(old, current):
@@ -14,8 +14,8 @@ def clock_for_match(archived, donor, receiver):
         return None
     if not same_stage(old[0],donor[0]) or not same_stage(old[1],receiver[0]):
         return None
-    elapsed = archived["observed_wall_seconds"]
-    if not isfinite(elapsed) or elapsed < max(s["request_seconds"] for s in old):
+    elapsed = archived.get("observed_wall_seconds")
+    if not sequential_clock(old, elapsed):
         raise ValueError("invalid archived end-to-end clock")
     return elapsed
 

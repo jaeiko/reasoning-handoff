@@ -6,6 +6,12 @@ from collections import defaultdict
 from statistics import mean
 
 
+def reproduced_clock(row):
+    # Archive reads use booleans; the same per-item record is also exported as CSV.
+    same = row.get("same_receiver_output")
+    return row["clock_state"] == "measured" and (same is True or same == "True")
+
+
 def cohorts(action, review):
     tag = "reviewed" if review == "verified_original_trace" else "screen_only"
     groups = [("all_original", "original"), ("screened_" + tag, "screened")]
@@ -83,7 +89,8 @@ def install_report(a, reports):
         summary = []
         for group, items in sorted(groups.items()):
             delivered = [v for v in items if v["delivered"]]
-            timed = [v for v in delivered if v["clock_state"] == "measured"]
+            measured = sum(v["clock_state"] == "measured" for v in delivered)
+            timed = [v for v in delivered if reproduced_clock(v)]
             for label, chosen, run in (("all_delivered", delivered, "first_run_"),
                                        ("paired_continuous_clock", timed, "timed_run_")):
                 for condition, p in (("handoff", run), ("receiver_solo_off", "solo_off_"), ("receiver_solo_on", "solo_full_")):
@@ -92,7 +99,8 @@ def install_report(a, reports):
                     stat = lambda k: mean(float(v[k]) for v in chosen) if chosen and all(
                         v[k] is not None and v[k] != "" for v in chosen) else None
                     summary.append(dict(r, population=label, condition=condition,
-                                        attempted=len(items), delivered=len(delivered), clock_measured=len(timed),
+                                        attempted=len(items), delivered=len(delivered), clock_measured=measured,
+                                        clock_output_matched=len(timed),
                                         compared=len(chosen), correct=correct, accuracy=correct/len(chosen) if chosen else None,
                                         mean_generated=stat(p+"generated"), mean_input=stat(p+("input_tokens" if p=="timed_run_" else "read")),
                                         mean_seconds=stat(p+"seconds"),
