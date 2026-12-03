@@ -65,6 +65,21 @@ def verify_times(row, solo=False):
                 "wrong measured interval: " + name)
 
 
+def offline_outcomes(key, roles):
+    """Keep legitimate non-deliveries visible and flag unsuccessful clock replays."""
+    outcomes = {}
+    for name, row in roles.items():
+        state = row["state"]
+        if state == "measured" and row.get("same_receiver_output") is False:
+            state = "different_receiver_output"
+        require(state in ("measured", "not_delivered", "different_receiver_output",
+                          "different_donor_output", "receiver_not_dispatched"), "unknown offline clock state")
+        outcomes[name] = state
+    return dict(key=key, outcomes=outcomes,
+                status="needs_review" if any(v not in ("measured", "not_delivered")
+                                             for v in outcomes.values()) else "checked")
+
+
 def queue_fields(state, proc=Path("/proc")):
     alive = (proc / str(state["pid"])).is_dir()
     return dict(queue=state["state"], stage=state.get("stage"), supervisor_alive=alive,
@@ -131,6 +146,19 @@ def human_report(summary, comparisons):
     if summary["errors"]:
         lines += ["","## 원본 재확인이 필요한 기록",""]
         lines += [f"- {p} — {v['error']}" for p,v in summary["errors"].items()]
+    if "offline_outcomes" in summary:
+        labels = {"measured":"측정 완료", "not_delivered":"미전달", "different_donor_output":"제공 풀이 재현 불일치",
+                  "different_receiver_output":"수신 출력 재현 불일치", "receiver_not_dispatched":"수신 요청 미실행"}
+        lines += ["", "## 오프라인 이식과 같은 비율의 단독 대조군", "",
+                  "| 조건 | 전달문 | 측정 결과 | 건수 |", "|---|---|---|---:|"]
+        for kind, group in summary["offline_outcomes"].items():
+            for role, states in group.items():
+                for state, count in states.items():
+                    lines.append(f"| {'이식' if kind == 'offline' else '단독 대조군'} | "
+                                 f"{'원래 풀이' if role == 'original' else '정답 노출 전'} | {labels[state]} | {count} |")
+        for issue in summary["offline_review"]:
+            lines.append(f"- {' · '.join(map(str,issue['key'][:-1] if issue['kind']=='offline' else issue['key']))} "
+                         f"— {issue['role']} · {labels[issue['state']]}")
     return ("\n".join(lines)+"\n").encode("utf8")
 
 
@@ -299,21 +327,97 @@ class Audit:
         source = self.store.read("sources",a.study.source_key("offline",item,key[4],"full"))
         require(source["record_digest"] == key[-1], "wrong offline donor")
         ids = source["stages"][0]["generation"]["ids"]
-        for role in receipt["roles"].values():
+        pair = read(a.leaf("pairs", key))
+        roles = receipt["roles"]
+        require(set(roles) == {"original", "screened"}, "offline comparison is missing a condition")
+        first_receiver = None
+        for name, role in roles.items():
+            delivered = pair["original_delivered" if name == "original" else "corrected_delivered"]
+            require(delivered == (role["state"] != "not_delivered"), "unmatched offline delivery")
             if role["state"] != "measured":
                 require(role.get("seconds") is None or role["state"] == "receiver_not_dispatched", "invalid offline time")
                 continue
             raw = a.past.raw_file(a.ROOT / role["raw"])
             n = role["n"]
             verify_times(raw)
-            require(role["digest"] == raw["record_digest"] and len(ids[:n]) == n
+            if name == "screened" and pair.get("receiver_file"):
+                previous = a.past.raw_file(a.ROOT / pair["receiver_file"])["raw"]
+            else:
+                if first_receiver is None:
+                    folder = a.Q if key[0] == "fixed_receiver_on" else a.N
+                    first_receiver = a.past.raw_file(folder / "results" / (a.digest(key)+".json.gz"))["receiver_raw"]
+                previous = first_receiver
+            same = [s["generation"]["ids"] for s in previous["stages"]] == [
+                s["generation"]["ids"] for s in raw["receiver_raw"]["stages"]]
+            require(role["same_receiver_output"] == same, "incorrect receiver replay comparison")
+            require(role["digest"] == raw["record_digest"] and 0 < n <= len(ids)
+                    and role["first_pass_donor_us"] == raw["first_pass_donor_us"] == source["token_us"][n-1]
                     and raw["source_ids_digest"] == a.digest(ids[:n]), "wrong offline token boundary")
             require(a.sha(self.model(key[4]).tokenizer.decode(ids[:n],skip_special_tokens=False)) == role["text_sha"],
                     "wrong offline text")
             require(role["donor_generated"] == n and role["generated"] == n + token_counts(raw["receiver_raw"]["stages"])[1]
                     and role["seconds"] == raw["seconds"] and role["correct"] == scored(raw["receiver_raw"], item),
                     "wrong offline elapsed time, score or generated tokens")
-        return dict(status="checked", phase=key[0])
+        return dict(offline_outcomes(key, roles), phase=key[0])
+
+    def own_ratio(self, path):
+        a = self.a
+        row = a.past.raw_file(path)
+        version, ident, seed, model, percent, arm = key = row["key"]
+        require(version == "receiver-self-ratio-v1" and seed == 17 and arm == "off_B" and percent in (25,50,75,100)
+                and path == a.leaf("receiver_self_ratios", key, ".json.gz"), "wrong same-ratio control")
+        item = self.items[ident]
+        source = self.store.read("sources", a.study.source_key("offline", item, model, "full"))
+        require(row["source"] == source["record_digest"], "unmatched control source")
+        point = source["cuts"].get(str(percent), {})
+        expected = {}
+        tok = self.model(model).tokenizer
+        if point.get("text"):
+            n, text = point["n"], point["text"]
+            ids = source["stages"][0]["generation"]["ids"][:n]
+            require(0 < n <= source["trace_tokens"]*percent//100 and len(ids) == n and
+                    tok.decode(ids,skip_special_tokens=False) == text, "wrong original self-control prefix")
+            expected["original"] = (n, text)
+            decision = row["decision"]
+            if decision["action"] == "keep":
+                expected["screened"] = (n, text)
+            else:
+                require(decision["action"] == "cut", "wrong control screening action")
+                n, text = a.exact_cut(ids, text, decision["cut_char"], lambda v:tok.decode(v,skip_special_tokens=False))
+                if text.strip():
+                    expected["screened"] = (n, text)
+        require(set(expected) == set(row["roles"]), "missing or unexpected control request")
+        states = {name:{"state":"not_delivered"} for name in ("original", "screened")}
+        for name, (n, text) in expected.items():
+            entry = row["roles"][name]
+            if "same_as" in entry:
+                require(name == "screened" and entry["same_as"] == "original" and expected[name] == expected["original"],
+                        "different control prompts share a result")
+                states[name] = states["original"]
+                continue
+            saved = a.past.raw_file(a.ROOT / entry["raw"])
+            require(saved["record_digest"] == entry["raw_digest"]
+                    and saved["key"] == [version, ident, seed, model, arm, row["source"], n, a.sha(text)],
+                    "unmatched control request")
+            result = saved["result"]
+            clock = result["measurement"]
+            require(clock["state"] == entry["measurement"]["state"], "wrong control replay state")
+            raw = clock.get("receiver_raw") or result["receiver"]
+            if raw["stages"]:
+                first = raw["stages"][0]
+                self.seed(first, item, model)
+                require(first["prompt"] == a.packet(self.model(model), item, arm, text)[2], "wrong control prompt")
+            _, output = token_counts(raw["stages"])
+            require(0 < n <= len(source["token_us"]) and entry["prefix_tokens"] == n
+                    and entry["original_boundary_seconds"] == source["token_us"][n-1]/1e6
+                    and entry["answer_tokens"] == output and entry["generated"] == n+output
+                    and entry["correct"] == scored(raw, item), "wrong control boundary, output cost or score")
+            if clock["state"] == "measured":
+                verify_times(clock)
+                require(clock["generated"] == entry["generated"] and clock["seconds"] == entry["measurement"]["seconds"],
+                        "wrong control clock total")
+            states[name] = {"state":clock["state"]}
+        return offline_outcomes(key, states)
 
 
 def watch(root, follow):
@@ -328,7 +432,8 @@ def watch(root, follow):
             for name, folder, pattern, check in (
                     ("aime",audit.wall/"results","*.json.gz",audit.wall_result),
                     ("pairs",audit.a.ROOT/"pairs","*.json",audit.pair),
-                    ("offline",audit.a.ROOT/"offline_intervals","*.json",audit.offline)):
+                    ("offline",audit.a.ROOT/"offline_intervals","*.json",audit.offline),
+                    ("own_ratio",audit.a.ROOT/"receiver_self_ratios","*.json.gz",audit.own_ratio)):
                 rows = records[name] = []
                 for p in sorted(folder.glob(pattern)):
                     stat = p.stat()
@@ -354,6 +459,15 @@ def watch(root, follow):
                            planned=len(audit.jobs), counts={name:dict(Counter(r["status"] for r in rows))
                            for name,rows in records.items()}, unloaded=len(errors), errors=errors,
                            waiting_for_step_source=awaiting, exclusions=[r for r in records["aime"] if r["status"] != "measured"])
+            summary["offline_outcomes"] = {}
+            summary["offline_review"] = []
+            for kind in ("offline", "own_ratio"):
+                summary["offline_outcomes"][kind] = {name:dict(Counter(r["outcomes"][name] for r in records[kind]))
+                                                     for name in ("original", "screened")}
+                for result in records[kind]:
+                    if result["status"] == "needs_review":
+                        summary["offline_review"].extend(dict(kind=kind, key=result["key"], role=name, state=state)
+                            for name, state in result["outcomes"].items() if state not in ("measured", "not_delivered"))
             try:
                 summary["aime_common"] = {cap:matched(records["aime"],audit.controls,cap) for cap in (8192,16384,36864)}
                 shared = set.intersection(*(set(v["items"]) for v in summary["aime_common"].values()),
@@ -365,7 +479,7 @@ def watch(root, follow):
                 summary["errors"]["matched_cohort"] = {"error":str(exc)}
                 summary["unloaded"] = len(summary["errors"])
                 comparisons = {}
-            summary["needs_attention"] |= bool(summary["errors"])
+            summary["needs_attention"] |= bool(summary["errors"] or summary["offline_review"] or summary["exclusions"])
             put(dest / "summary.json", encoded(summary))
             put(dest / "실시간 검수표.md", human_report(summary, comparisons))
             if not follow or sta["state"] in ("finished","completed","failed"):

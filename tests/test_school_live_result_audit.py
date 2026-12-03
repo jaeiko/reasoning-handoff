@@ -5,7 +5,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "experiments/school_gpu_20261129/continuous_time"))
 from choice_context import refine
-from live_result_audit import human_report, matched, queue_fields, scored, token_counts, verify_times
+from live_result_audit import Audit, human_report, matched, offline_outcomes, queue_fields, scored, token_counts, verify_times
 from report_elapsed import annotate, clock_for_match, summary_time
 
 
@@ -61,6 +61,51 @@ def test_raw_answer_cost_and_time():
     verify_times(row)
     with pytest.raises(ValueError, match="wrong measured"):
         verify_times(dict(row,seconds=60))
+
+
+def test_replay_changes_need_review_while_an_empty_screened_prefix_is_a_non_delivery():
+    key = ["offline_timed", "offline", "aime2025/test/14", 17, "qwen3_8b", "qwen3_4b", 50, "off_B", "digest"]
+    roles = {"original":{"state":"measured", "same_receiver_output":True}, "screened":{"state":"not_delivered"}}
+    assert offline_outcomes(key, roles) == dict(key=key, status="checked", outcomes={"original":"measured", "screened":"not_delivered"})
+    for row, expected in [({"state":"measured", "same_receiver_output":False}, "different_receiver_output"),
+                          ({"state":"different_donor_output"}, "different_donor_output"),
+                          ({"state":"receiver_not_dispatched"}, "receiver_not_dispatched")]:
+        outcome = offline_outcomes(key, dict(roles, original=row))
+        assert outcome["status"] == "needs_review" and outcome["outcomes"]["original"] == expected
+    with pytest.raises(ValueError, match="unknown offline"):
+        offline_outcomes(key, dict(roles, original={"state":"unrecognized"}))
+
+
+def test_self_ratio_control_checks_original_time_and_output_count(tmp_path):
+    from types import SimpleNamespace
+    key = ["receiver-self-ratio-v1", "aime2025/test/14", 17, "m4", 25, "off_B"]
+    ids = [1,2,3,4]
+    source = dict(record_digest="src",trace_tokens=4,token_us=[10,20,30,40],cuts={"25":{"n":1,"text":"1"}},
+                  stages=[{"generation":{"ids":ids}}])
+    stage = dict(model="m4", seed=4, prompt="question + 1",input_tokens=15,
+                 generation={"ids":[9],"output_tokens":1,"input_tokens":15,"text":"<answer>8</answer>"})
+    receiver = dict(status="completed", stages=[stage], evaluation=dict(answer="8",correct=True))
+    clock = dict(state="measured", seconds=1.,donor_seconds=.5,handoff_seconds=.25,receiver_seconds=.25,
+                 marks=dict(start=0,donor_stop=500000000,receiver_start=750000000,end=1000000000), generated=2,receiver_raw=receiver)
+    packet = dict(key=[key[0],key[1],17,"m4","off_B","src",1,"1"],record_digest="packet",result=dict(measurement=clock))
+    entry = dict(raw="packet",raw_digest="packet",prefix_tokens=1,original_boundary_seconds=.00001,answer_tokens=1,
+                 correct=True,generated=2,measurement={"state":"measured","seconds":1.})
+    row = dict(key=key,source="src",decision={"action":"keep"},roles={"original":entry,"screened":{"same_as":"original"}})
+    path=tmp_path/"control"
+    audit=Audit.__new__(Audit)
+    audit.a=SimpleNamespace(ROOT=tmp_path,past=SimpleNamespace(raw_file=lambda p: {path:row,tmp_path/"packet":packet}[p]),
+        study=SimpleNamespace(source_key=lambda *args: "key",case_seed=lambda *args:4),leaf=lambda *args:path,
+        sha=lambda text:text,packet=lambda *args:(0,"1","question + 1"))
+    audit.items={key[1]:{"id":key[1],"dataset":"aime2025","answer":"8"}}
+    audit.store=SimpleNamespace(read=lambda *args:source)
+    audit.model=lambda m: SimpleNamespace(tokenizer=SimpleNamespace(decode=lambda values,**kw:"".join(map(str,values))))
+    assert audit.own_ratio(path)["outcomes"] == {"original":"measured","screened":"measured"}
+    entry["original_boundary_seconds"] = .00004
+    with pytest.raises(ValueError, match="wrong control boundary"):
+        audit.own_ratio(path)
+    entry.update(original_boundary_seconds=.00001,generated=17)
+    with pytest.raises(ValueError, match="wrong control boundary"):
+        audit.own_ratio(path)
 
 
 def test_cohort_excludes_unmatched_items_and_rejects_duplicates():
