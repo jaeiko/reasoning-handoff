@@ -220,3 +220,14 @@ def test_report_keeps_unmatched_items_out_of_every_clock_comparison(tmp_path, mo
         own = [r for r in csv.DictReader(f) if r["cohort"] == "screened_reviewed"]
     assert {r["sample"]:r["paired"] for r in own} == {
         "same_delivered_items":"4", "same_continuously_timed_items":"1"}
+
+    from refresh_offline_reports import refresh
+    live = tmp_path/"verified-live"
+    live.mkdir()
+    original_input = (rdir/"items.csv").read_bytes()
+    original_summary = (rdir/"offline-boundary-summary.csv").read_bytes()
+    assert refresh(a,live) == {"compared_conditions":4, "final":False}
+    assert (live/"offline-boundary-summary.csv").read_bytes() == original_summary
+    assert (rdir/"items.csv").read_bytes() == original_input
+    with pytest.raises(ValueError, match="incomplete"):
+        refresh(a,live,complete=True)
