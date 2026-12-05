@@ -93,4 +93,8 @@ SELF는 재시작과 강제 추론 종료가 함께 포함된 대조군입니다
 
 ## 기준 문서
 
+[Finishable 수신 free generation 비교](docs/finishable-free-generation.md)는 현재 실험 브랜치에서
+같은 송신 내용을 사용하는 `cross_fg`·`self_fg` 조건의 준비, 실패 집계, 기록 재사용과 소규모 검증 절차를 설명합니다.
+`finishable_study prepare --receiver-free-generation`으로 선택하며, 기존 실행과 별도 폴더를 사용합니다.
+
 [노션 실험 설계](https://app.notion.com/p/196f4466469e8284adf70106a0f596fa)의 2026-10-22 개정본에 수신 OFF/최소 설정의 구분과 현재 구현 범위를 반영했습니다. [일반 추론 데이터셋 준비](https://app.notion.com/p/401f4466469e80e5ba85f657e26776fc)에는 담당자 검토용 후보·분할·채점·이용 조건을 정리했습니다. 사용자 제공 회의록과 후속 메일을 근거로 하며, 교수님의 설명되지 않은 의도까지 확인한 것으로 간주하지 않습니다.

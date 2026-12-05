@@ -21,6 +21,11 @@ MODELS_USED = ("qwen3_4b", "qwen3_8b")
 SETTINGS = ("models", "devices", "dtype", "seeds", "sampling", "answer_tokens", "prefill_chunk_size")
 REFERENCE_RELEASE = ("a0c16ca57089b1da85a7a498a7cce35f485a4ea3",
                      "79106dc103fb27047f40d53ee55eb0db234a82d07f847ad0d16afd5c97d3079d")
+FREE_GENERATION_REFERENCE_RELEASE = (
+    "e6bf3f1121443fb7b99a85f54379352f8d51f665",
+    "b63e22c653dcfc0d57c08b15a81c193192d43869f99a5940f978128dde69e2e5",
+)
+FREE_GENERATION_KINDS = frozenset({"cross_fg", "self_fg"})
 
 
 def condition(item, seed, kind, receiver, provider=None):
@@ -28,7 +33,7 @@ def condition(item, seed, kind, receiver, provider=None):
             "receiver": receiver, "provider": provider}
 
 
-def schedule(groups, seeds):
+def schedule(groups, seeds, *, receiver_free_generation=False):
     # Preserve the former prospective study's numeric AIME order, independent of the JSONL export order.
     groups = dict(groups)
     if "aime2025" in groups:
@@ -47,6 +52,9 @@ def schedule(groups, seeds):
                         for kind, target in (("donor", provider), ("cross", receiver),
                                              ("cross_assisted", receiver), ("self_early", provider)):
                             cases.append(condition(item, seed, kind, target, provider))
+                            if receiver_free_generation and kind in {"cross", "self_early"}:
+                                fg_kind = "cross_fg" if kind == "cross" else "self_fg"
+                                cases.append(condition(item, seed, fg_kind, target, provider))
                         for kind in ("direct", "line_no_hint"):
                             cases.append(condition(item, seed, kind, receiver))
                         full.append(condition(item, seed, "full", receiver))
@@ -107,9 +115,14 @@ def freeze_reference(parent, directory, plan, items):
     if parent.parent != directory.parent or parent == directory:
         raise ctl.IntegrityError("A reference run must be a sibling of the new run")
     old = read_json(parent / "protocol.json")
-    if ((old["commit"], old["code_digest"]) != REFERENCE_RELEASE or old["policy"] != "finishable_pre_answer_v4"
+    free_generation = plan.get("receiver_free_generation", False)
+    release = FREE_GENERATION_REFERENCE_RELEASE if free_generation else REFERENCE_RELEASE
+    policy_version = policy.VERSION if free_generation else "finishable_pre_answer_v4"
+    original_cases = [c for c in plan["cases"] if c["kind"] not in FREE_GENERATION_KINDS]
+    if ((old["commit"], old["code_digest"]) != release or old["policy"] != policy_version
             or old["fingerprint"] != digest({k: v for k, v in old.items() if k != "fingerprint"})
-            or any(old[key] != plan[key] for key in ("config", "files", "counts", "cases", "source_protocols"))
+            or any(old[key] != plan[key] for key in ("config", "files", "counts", "source_protocols"))
+            or old["cases"] != original_cases
             or any(ctl.sha(parent / n) != h for n, h in plan["files"].items())):
         raise ctl.IntegrityError("Reference code, cases, model settings or inputs differ")
     journal = ctl.Journal(parent, old, "transformers")
@@ -120,7 +133,8 @@ def freeze_reference(parent, directory, plan, items):
         if case["kind"] == "cross":
             observed.add(case["item_id"])
         item = items[case["item_id"]]
-        if case["kind"] in ("full", "direct", "line_no_hint") or not (policy.named_area_target(item) or policy.threshold_target(item)):
+        if (free_generation or case["kind"] in ("full", "direct", "line_no_hint")
+                or not (policy.named_area_target(item) or policy.threshold_target(item))):
             if reusable_packet(journal, selected, item, case, row):
                 selected[digest(case)] = row["record_digest"]
     plan["previously_observed_in_source_run_or_replay"] = sorted(observed)
@@ -160,7 +174,9 @@ def reuse_measurement(journal, case, *, check_only=False):
         raise ctl.IntegrityError("Imported measurement differs from its original")
 
 
-def prepare(previous, directory, reuse=None):
+def prepare(previous, directory, reuse=None, *, receiver_free_generation=False):
+    if type(receiver_free_generation) is not bool:
+        raise ValueError("receiver_free_generation must be a boolean")
     directory.mkdir(parents=True, exist_ok=True)
     with locked(directory):
         if (directory / "protocol.json").exists():
@@ -205,7 +221,9 @@ def prepare(previous, directory, reuse=None):
         plan = {"policy": policy.VERSION, "code_digest": code_hash(), "commit": ctl.revision(),
                 "config": common, "files": files, "source_protocols": ancestors, "counts": v.DATASETS,
                 "previously_observed_in_source_run_or_replay": sorted(previously_measured),
-                "cases": schedule(groups, common["seeds"])}
+                "cases": schedule(groups, common["seeds"], receiver_free_generation=receiver_free_generation)}
+        if receiver_free_generation:
+            plan["receiver_free_generation"] = True
         if reuse is not None:
             freeze_reference(reuse, directory, plan, {i["id"]: i for group in groups.values() for i in group})
         plan["fingerprint"] = digest(plan)
@@ -220,7 +238,9 @@ def verify(directory):
             or any(ctl.sha(directory / name) != sha for name, sha in p["files"].items())):
         raise ctl.IntegrityError("Code, manifest or frozen inputs changed")
     groups = {name: load_items(directory / "inputs" / (name + ".jsonl")) for name in v.DATASETS}
-    if p["cases"] != schedule(groups, p["config"]["seeds"]):
+    free_generation = p.get("receiver_free_generation", False)
+    if (type(free_generation) is not bool
+            or p["cases"] != schedule(groups, p["config"]["seeds"], receiver_free_generation=free_generation)):
         raise ctl.IntegrityError("Case schedule differs")
     return p, {item["id"]: item for rows in groups.values() for item in rows}
 
@@ -314,7 +334,12 @@ def one(journal, c, item, models, config):
                         journal.active["observed_wall_seconds"] = 0.0
                         return journal.finish(same["status"], evaluation=same["evaluation"])
             journal.active["posthoc_exposure"] = bool(packet and v.unresolved_gold_mention(item, packet))
-            score = visible_trial(journal, c, model, item, config, packet)
+            if kind in FREE_GENERATION_KINDS:
+                # The same verified packet remains in an OPEN thought. Use the same
+                # remaining-context policy as the solo full control, reserving its answer.
+                score = ctl.solve(journal, model, item, seed, config, "context", packet)
+            else:
+                score = visible_trial(journal, c, model, item, config, packet)
         journal.active["observed_wall_seconds"] = time.perf_counter() - start
         if not score["output_contract_valid"]:
             journal.active["quality_flags"].append("invalid_output_contract")
@@ -322,11 +347,15 @@ def one(journal, c, item, models, config):
             score = {**score, "correct": False}
         return journal.finish("quality_failure" if journal.active["quality_flags"] else "completed", evaluation=score)
     except (ctl.Unavailable, ContextBudgetError) as error:
+        if kind in FREE_GENERATION_KINDS and isinstance(error, ContextBudgetError):
+            journal.active["observations"].append("receiver:context_budget_unavailable")
         journal.active["observed_wall_seconds"] = time.perf_counter() - start
         return journal.finish("unavailable", error=str(error), metrics_complete=journal.active["pending_stage"] is None)
 
 
-def run(directory):
+def run(directory, *, limit=None):
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("limit must be a positive number of new conditions")
     plan, items = verify(directory)
     config = plan["config"]
     journal = ctl.Journal(directory, plan, "transformers")
@@ -347,10 +376,14 @@ def run(directory):
             warm = make_prompt(model.tokenizer, model.spec, "Return <answer>A</answer>.", False)
             model.generate(warm, config["answer_tokens"], 0, config["sampling"], answer_domain={"kind": "choice", "labels": ["A"]})
             models[key] = model
+        executed = 0
         for i, c in enumerate(plan["cases"]):
             if journal.get(c) is None:
+                if limit is not None and executed >= limit:
+                    return  # A bounded canary is resumable, not a completed cohort.
                 atomic_json(directory / "progress.json", {"index": i, "planned": len(plan["cases"]), "case": c, "at": ctl.now()})
                 one(journal, c, items[c["item_id"]], models, config)
+                executed += 1
         atomic_json(directory / "complete.json", {"records": len(plan["cases"]), "at": ctl.now()})
 
 
@@ -366,15 +399,23 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--reuse-from", type=Path)
+    parser.add_argument("--receiver-free-generation", action="store_true",
+                        help="prepare: add cross_fg and self_fg with the solo full context policy")
+    parser.add_argument("--limit", type=int, help="run: stop after this many new conditions, then resume normally")
     args = parser.parse_args()
     directory = args.directory.resolve()
+    if args.receiver_free_generation and args.action != "prepare":
+        parser.error("--receiver-free-generation is a prepare option; run uses the frozen protocol")
+    if args.limit is not None and (args.action != "run" or args.limit < 1):
+        parser.error("--limit requires run and a positive number of new conditions")
     if args.action == "prepare":
         if not args.previous:
             parser.error("prepare requires --previous")
-        plan = prepare(args.previous.resolve(), directory, args.reuse_from.resolve() if args.reuse_from else None)
+        plan = prepare(args.previous.resolve(), directory, args.reuse_from.resolve() if args.reuse_from else None,
+                       receiver_free_generation=args.receiver_free_generation)
         print(plan["fingerprint"], len(plan["cases"]), flush=True)
     elif args.action == "run":
-        run(directory)
+        run(directory, limit=args.limit)
     elif args.action == "audit":
         from .finishable_audit import audit
         result = audit(directory)
