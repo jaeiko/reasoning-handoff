@@ -148,11 +148,31 @@ class MockBackend:
         pass
 
 
+def weight_quantization_config(method):
+    """INT8 weight-only storage: matmuls, activations and the KV cache stay in the
+    compute dtype. Input embeddings and lm_head are left unquantized."""
+    if method is None:
+        return None
+    if method != "int8_weight_only":
+        raise ValueError("지원하지 않는 가중치 저장 방식: " + str(method))
+    from torchao.quantization import Int8WeightOnlyConfig
+    from transformers import TorchAoConfig
+
+    return TorchAoConfig(quant_type=Int8WeightOnlyConfig(), modules_to_not_convert=["lm_head"])
+
+
 class TransformersBackend:
-    def __init__(self, spec, device="cuda:0", dtype="bfloat16"):
+    def __init__(self, spec, device="cuda:0", dtype="bfloat16", options=None):
         import torch
         import transformers
         from transformers import AutoTokenizer
+
+        options = dict(options or {})
+        if set(options) - {"weight_quantization", "kv_cache_gpu_token_limit"}:
+            raise ValueError("알 수 없는 실행 옵션")
+        self.weight_quantization = options.get("weight_quantization")
+        # Requests longer than this keep their (unquantized) KV cache in CPU memory.
+        self.kv_cache_gpu_token_limit = options.get("kv_cache_gpu_token_limit")
 
         if not device.startswith("cuda:") or not torch.cuda.is_available():
             raise RuntimeError(
@@ -180,6 +200,8 @@ class TransformersBackend:
             torch_dtype=getattr(torch, dtype),
             device_map={"": device},
             trust_remote_code=False,
+            **({"quantization_config": weight_quantization_config(self.weight_quantization)}
+               if self.weight_quantization else {}),
         ).eval()
         torch.cuda.synchronize(device)
         self.metadata = {
@@ -197,6 +219,11 @@ class TransformersBackend:
             "loaded_parameters": sum(p.numel() for p in self.model.parameters()),
             "generation_defaults": self.model.generation_config.to_dict(),
         }
+        if options:
+            self.metadata.update(weight_storage=self.weight_quantization or dtype,
+                                 kv_cache_values="unquantized_" + dtype,
+                                 kv_cache_gpu_token_limit=self.kv_cache_gpu_token_limit,
+                                 weight_memory_bytes=self.model.get_memory_footprint())
         if self.metadata["loaded_parameters"] > MAX_MODEL_PARAMETERS:
             raise RuntimeError("실제로 적재한 매개변수 수가 9B 안전 한도를 초과했습니다")
         probe = "Return <answer>A</answer>."
@@ -246,6 +273,11 @@ class TransformersBackend:
                 f"입력+출력 예산 {input_len + max_new_tokens} > 컨텍스트 한도 {limit}"
             )
         tokenization_seconds = time.perf_counter() - started
+        # Values stay unquantized; only their location changes. Decided from the
+        # worst-case length before generation, so it never depends on the output.
+        offload_kv = (getattr(self, "kv_cache_gpu_token_limit", None) is not None
+                      and input_len + max_new_tokens > self.kv_cache_gpu_token_limit)
+        cache_options = {"cache_implementation": "offloaded"} if offload_kv else {}
         closing_ids = self.tokenizer.encode(self.spec.closing, add_special_tokens=False)
         grammar = None
         if answer_domain is not None:
@@ -357,6 +389,7 @@ class TransformersBackend:
                     if self.tokenizer.pad_token_id is not None
                     else self.tokenizer.eos_token_id,
                     **prefill_options,
+                    **cache_options,
                 )
             torch.cuda.synchronize(self.device)
             seconds = time.perf_counter() - started
@@ -383,6 +416,8 @@ class TransformersBackend:
         }
         if grammar is not None:
             result["answer_constraint"] = constraint_metadata(answer_domain, thinking)
+        if getattr(self, "kv_cache_gpu_token_limit", None) is not None:
+            result["kv_cache"] = "cpu_offloaded" if offload_kv else "gpu"
         if thinking_budget is not None:
             result["bounded_thinking"] = {
                 "limit": thinking_budget, "forced_close": bounded["forced_close"],
@@ -407,8 +442,12 @@ class TransformersBackend:
         self.torch.cuda.empty_cache()
 
 
-def create_backend(name, spec, device, dtype):
-    return (MockBackend if name == "mock" else TransformersBackend)(spec, device, dtype)
+def create_backend(name, spec, device, dtype, options=None):
+    if name == "mock":
+        return MockBackend(spec, device, dtype)
+    if options is None:
+        return TransformersBackend(spec, device, dtype)
+    return TransformersBackend(spec, device, dtype, options)
 
 
 def cuda_memory_snapshot(devices):

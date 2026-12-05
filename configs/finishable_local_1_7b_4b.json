@@ -1,0 +1,14 @@
+{
+  "models": ["qwen3_1_7b", "qwen3_4b"],
+  "devices": {"qwen3_1_7b": "cuda:0", "qwen3_4b": "cuda:0"},
+  "dtype": "bfloat16",
+  "boundary": "sentence_budget",
+  "seeds": [17],
+  "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
+  "answer_tokens": 64,
+  "prefill_chunk_size": 1024,
+  "execution": "sequential_single_gpu",
+  "weight_quantization": null,
+  "kv_cache_gpu_token_limit": {"qwen3_1_7b": null, "qwen3_4b": 16384},
+  "preliminary_label": "local RTX 5070 12GB preliminary: Qwen3-1.7B/4B pair (server study uses 4B/8B), BF16 weights/compute/KV with no quantization, one resident model at a time; long 4B requests keep the KV cache in CPU memory; timing is reference only"
+}

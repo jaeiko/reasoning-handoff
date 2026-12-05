@@ -4,6 +4,7 @@ import contextlib
 import csv
 import dataclasses
 import fcntl
+import json
 import shutil
 import time
 from collections import Counter
@@ -33,7 +34,7 @@ def condition(item, seed, kind, receiver, provider=None):
             "receiver": receiver, "provider": provider}
 
 
-def schedule(groups, seeds, *, receiver_free_generation=False):
+def schedule(groups, seeds, *, receiver_free_generation=False, models_used=MODELS_USED):
     # Preserve the former prospective study's numeric AIME order, independent of the JSONL export order.
     groups = dict(groups)
     if "aime2025" in groups:
@@ -47,7 +48,7 @@ def schedule(groups, seeds, *, receiver_free_generation=False):
                     if i >= len(items):
                         continue
                     item = items[i]
-                    models = MODELS_USED if i % 2 == 0 else MODELS_USED[::-1]
+                    models = models_used if i % 2 == 0 else models_used[::-1]
                     for provider, receiver in (models, models[::-1]):
                         for kind, target in (("donor", provider), ("cross", receiver),
                                              ("cross_assisted", receiver), ("self_early", provider)):
@@ -231,16 +232,123 @@ def prepare(previous, directory, reuse=None, *, receiver_free_generation=False):
         return plan
 
 
+LOCAL_PAIRS = (("qwen3_1_7b", "qwen3_4b"), MODELS_USED)
+LOCAL_KEYS = ("boundary", "execution", "weight_quantization", "kv_cache_gpu_token_limit", "preliminary_label")
+# One value for both models, so the pair can never differ in precision.
+WEIGHT_QUANTIZATION = (None, "int8_weight_only")
+
+
+def models_of(plan):
+    """Server plans use the fixed 4B/8B pair; a local plan freezes its own pair."""
+    return tuple(plan["config"]["models"]) if plan.get("local_variant") else MODELS_USED
+
+
+def download_inputs(output, datasets):
+    """Rebuild the frozen cohort from the pinned public sources; every file is checksum-verified."""
+    from huggingface_hub import HfApi, hf_hub_download
+
+    from . import stage_domains, stage_queue
+    from .stage_study import cohort_items
+
+    if not datasets or set(datasets) - set(v.DATASETS):
+        raise ValueError("Unknown dataset")
+    output.mkdir(parents=True, exist_ok=False)
+    for name in datasets:
+        if name == "mmlupro":
+            items, meta = cohort_items("test")
+            verify_cohort(name, items, meta)
+            (output / "mmlupro.jsonl").write_text(
+                "".join(json.dumps(i, ensure_ascii=False) + "\n" for i in items), encoding="utf-8")
+            atomic_json(output / "mmlupro.jsonl.meta.json", meta)
+            continue
+        repo, rev, _, checksum = stage_domains.SOURCES[name]
+        files = sorted(f for f in HfApi().list_repo_files(repo, repo_type="dataset", revision=rev)
+                       if f.endswith(".jsonl"))
+        for filename in files:
+            path = Path(hf_hub_download(repo, filename, repo_type="dataset", revision=rev))
+            if ctl.sha(path) == checksum:
+                stage_queue.export(name, path, output)
+                break
+        else:
+            raise ctl.IntegrityError("No source file matches the pinned checksum: " + name)
+
+
+def validate_local(config):
+    """Single-GPU preliminary variant: one resident model; BF16 compute and BF16 KV values.
+    Weights may be stored INT8 (weight-only), identically for both models; the KV cache is never quantized."""
+    if set(config) != set(SETTINGS) | set(LOCAL_KEYS):
+        raise ValueError("Local configuration keys differ")
+    models = tuple(config["models"])
+    if models not in LOCAL_PAIRS or config["devices"] != dict.fromkeys(models, "cuda:0"):
+        raise ValueError("Local runs use a same-release Qwen3 pair on cuda:0")
+    if (config["dtype"] != "bfloat16" or config["execution"] != "sequential_single_gpu"
+            or config["boundary"] != "sentence_budget"):
+        raise ValueError("Local runs keep BF16 compute and load one model at a time")
+    if config["weight_quantization"] not in WEIGHT_QUANTIZATION:
+        raise ValueError("Unsupported weight storage (KV cache quantization is not allowed)")
+    limits = config["kv_cache_gpu_token_limit"]
+    if (not isinstance(limits, dict) or set(limits) != set(models)
+            or any(x is not None and (type(x) is not int or x < 1) for x in limits.values())):
+        raise ValueError("Per-model GPU KV token limits must be positive integers or null")
+    if not isinstance(config["preliminary_label"], str) or not config["preliminary_label"].strip():
+        raise ValueError("A preliminary label is required")
+    seeds = config["seeds"]
+    if not isinstance(seeds, list) or not seeds or len(set(seeds)) != len(seeds) or any(
+            type(x) is not int or x < 0 for x in seeds):
+        raise ValueError("Seeds must be distinct non-negative integers")
+
+
+def prepare_local(inputs, config_path, directory, *, receiver_free_generation=False):
+    """Prepare without the server's source runs: same frozen items and policy, a local model pair."""
+    config = read_json(config_path)
+    validate_local(config)
+    names = [n for n in v.DATASETS if (inputs / (n + ".jsonl")).exists()]
+    if not names:
+        raise ValueError("No frozen inputs found")
+    directory.mkdir(parents=True, exist_ok=False)
+    with locked(directory):
+        (directory / "inputs").mkdir()
+        files, groups = {}, {}
+        for name in names:
+            for suffix in (".jsonl", ".jsonl.meta.json"):
+                rel = "inputs/" + name + suffix
+                shutil.copyfile(inputs / (name + suffix), directory / rel)
+                files[rel] = ctl.sha(directory / rel)
+            groups[name] = load_items(directory / "inputs" / (name + ".jsonl"))
+            if len(groups[name]) != v.DATASETS[name]:
+                raise ctl.IntegrityError("Incomplete cohort: " + name)
+            verify_cohort(name, groups[name], read_json(directory / "inputs" / (name + ".jsonl.meta.json")))
+        plan = {"policy": policy.VERSION, "code_digest": code_hash(), "commit": ctl.revision(),
+                "config": config, "files": files, "source_protocols": {},
+                "counts": {n: v.DATASETS[n] for n in names},
+                "previously_observed_in_source_run_or_replay": [],
+                "local_variant": {"label": config["preliminary_label"],
+                                  "execution": "sequential_single_gpu_one_resident_model",
+                                  "weights": config["weight_quantization"] or "bfloat16",
+                                  "compute": "bfloat16",
+                                  "kv_cache_values": "bfloat16_unquantized",
+                                  "kv_cache_cpu_offload_above_tokens": config["kv_cache_gpu_token_limit"],
+                                  "not_comparable_to": "server_4b_8b_dual_gpu_finishable_runs"},
+                "cases": schedule(groups, config["seeds"], receiver_free_generation=receiver_free_generation,
+                                  models_used=tuple(config["models"]))}
+        if receiver_free_generation:
+            plan["receiver_free_generation"] = True
+        plan["fingerprint"] = digest(plan)
+        atomic_json(directory / "protocol.json", plan)
+        return plan
+
+
 def verify(directory):
     p = read_json(directory / "protocol.json")
     if (p["code_digest"] != code_hash() or p["commit"] != ctl.revision() or p["policy"] != policy.VERSION
             or p["fingerprint"] != digest({k: a for k, a in p.items() if k != "fingerprint"})
             or any(ctl.sha(directory / name) != sha for name, sha in p["files"].items())):
         raise ctl.IntegrityError("Code, manifest or frozen inputs changed")
-    groups = {name: load_items(directory / "inputs" / (name + ".jsonl")) for name in v.DATASETS}
+    groups = {name: load_items(directory / "inputs" / (name + ".jsonl")) for name in p["counts"]}
     free_generation = p.get("receiver_free_generation", False)
     if (type(free_generation) is not bool
-            or p["cases"] != schedule(groups, p["config"]["seeds"], receiver_free_generation=free_generation)):
+            or p["cases"] != schedule(groups, p["config"]["seeds"], receiver_free_generation=free_generation,
+                                      models_used=models_of(p))):
         raise ctl.IntegrityError("Case schedule differs")
     return p, {item["id"]: item for rows in groups.values() for item in rows}
 
@@ -366,25 +474,96 @@ def run(directory, *, limit=None):
             for case in plan["cases"]:
                 reuse_measurement(journal, case)
         journal.recover()
-        environment = {"runtime": runtime_info(), "models": {k: dataclasses.asdict(MODELS[k]) for k in MODELS_USED}}
+        models_used = models_of(plan)
+        environment = {"runtime": runtime_info(), "models": {k: dataclasses.asdict(MODELS[k]) for k in models_used}}
         write_or_match(directory / "environment.json", environment)
-        models = {}
-        for key in MODELS_USED:
-            model = create_backend("transformers", MODELS[key], config["devices"][key], config["dtype"])
-            stack.callback(model.close)
+        local = bool(plan.get("local_variant"))
+
+        def load(key):
+            options = ([{"weight_quantization": config["weight_quantization"],
+                         "kv_cache_gpu_token_limit": config["kv_cache_gpu_token_limit"][key]}]
+                       if local else [])
+            model = create_backend("transformers", MODELS[key], config["devices"][key], config["dtype"], *options)
             ctl.verify_model_environment(directory / "environment" / (key + ".json"), model.metadata)
             warm = make_prompt(model.tokenizer, model.spec, "Return <answer>A</answer>.", False)
             model.generate(warm, config["answer_tokens"], 0, config["sampling"], answer_domain={"kind": "choice", "labels": ["A"]})
-            models[key] = model
-        executed = 0
-        for i, c in enumerate(plan["cases"]):
-            if journal.get(c) is None:
-                if limit is not None and executed >= limit:
-                    return  # A bounded canary is resumable, not a completed cohort.
-                atomic_json(directory / "progress.json", {"index": i, "planned": len(plan["cases"]), "case": c, "at": ctl.now()})
-                one(journal, c, items[c["item_id"]], models, config)
-                executed += 1
-        atomic_json(directory / "complete.json", {"records": len(plan["cases"]), "at": ctl.now()})
+            return model
+
+        if local:
+            models = OneResident(load)
+            stack.callback(models.close)
+            finished = run_sequential(journal, plan, items, models, config, models_used, limit)
+        else:
+            models = {}
+            for key in models_used:
+                models[key] = load(key)
+                stack.callback(models[key].close)
+            executed, finished = 0, True
+            for i, c in enumerate(plan["cases"]):
+                if journal.get(c) is None:
+                    if limit is not None and executed >= limit:
+                        finished = False  # A bounded canary is resumable, not a completed cohort.
+                        break
+                    atomic_json(directory / "progress.json", {"index": i, "planned": len(plan["cases"]), "case": c, "at": ctl.now()})
+                    one(journal, c, items[c["item_id"]], models, config)
+                    executed += 1
+        if finished:
+            atomic_json(directory / "complete.json", {"records": len(plan["cases"]), "at": ctl.now()})
+
+
+class OneResident:
+    """Single GPU: at most one model is loaded. Swaps happen only between conditions,
+    so load time never enters a request or condition wall time."""
+
+    def __init__(self, load):
+        self.load, self.key, self.model = load, None, None
+
+    def __getitem__(self, key):
+        if key != self.key:
+            self.close()
+            self.model, self.key = self.load(key), key
+        return self.model
+
+    def close(self):
+        if self.model is not None:
+            model, self.model, self.key = self.model, None, None
+            model.close()
+
+
+def dependencies_saved(journal, c, item):
+    """A receiver condition reads its donor (and, for assisted, the identical cross) record."""
+    if c["kind"] == "donor" or c["provider"] is None:
+        return True
+    if journal.get(condition(item, c["seed"], "donor", c["provider"], c["provider"])) is None:
+        return False
+    return (c["kind"] != "cross_assisted"
+            or journal.get(condition(item, c["seed"], "cross", c["receiver"], c["provider"])) is not None)
+
+
+def run_sequential(journal, plan, items, models, config, models_used, limit):
+    """Run, in plan order, every condition the resident model can serve, then swap models."""
+    pending = [(i, c) for i, c in enumerate(plan["cases"]) if journal.get(c) is None]
+    current = pending[0][1]["receiver"] if pending else models_used[0]
+    executed = stalled = 0
+    while pending:
+        remaining, progressed = [], False
+        for i, c in pending:
+            if c["receiver"] != current or not dependencies_saved(journal, c, items[c["item_id"]]):
+                remaining.append((i, c))
+                continue
+            if limit is not None and executed >= limit:
+                return False  # A bounded canary is resumable, not a completed cohort.
+            atomic_json(journal.path / "progress.json",
+                        {"index": i, "planned": len(plan["cases"]), "case": c, "at": ctl.now(), "resident": current})
+            one(journal, c, items[c["item_id"]], models, config)
+            executed += 1
+            progressed = True
+        pending = remaining
+        stalled = 0 if progressed else stalled + 1
+        if pending and stalled >= len(models_used):
+            raise ctl.IntegrityError("Conditions remain whose donor records can never be produced")
+        current = models_used[(models_used.index(current) + 1) % len(models_used)]
+    return True
 
 
 def write_or_match(path, value):
@@ -395,20 +574,33 @@ def write_or_match(path, value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["prepare", "run", "status", "audit"])
+    parser.add_argument("action", choices=["inputs", "prepare", "prepare-local", "run", "status", "audit"])
     parser.add_argument("directory", type=Path)
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--reuse-from", type=Path)
     parser.add_argument("--receiver-free-generation", action="store_true",
                         help="prepare: add cross_fg and self_fg with the solo full context policy")
     parser.add_argument("--limit", type=int, help="run: stop after this many new conditions, then resume normally")
+    parser.add_argument("--inputs", type=Path, help="prepare-local: folder written by the inputs action")
+    parser.add_argument("--config", type=Path, help="prepare-local: single-GPU local configuration")
+    parser.add_argument("--datasets", nargs="+", choices=list(v.DATASETS),
+                        help="inputs: datasets of the frozen cohort to rebuild (default: all)")
     args = parser.parse_args()
     directory = args.directory.resolve()
-    if args.receiver_free_generation and args.action != "prepare":
+    if args.receiver_free_generation and args.action not in ("prepare", "prepare-local"):
         parser.error("--receiver-free-generation is a prepare option; run uses the frozen protocol")
     if args.limit is not None and (args.action != "run" or args.limit < 1):
         parser.error("--limit requires run and a positive number of new conditions")
-    if args.action == "prepare":
+    if args.action == "inputs":
+        download_inputs(directory, args.datasets or list(v.DATASETS))
+        print(directory, flush=True)
+    elif args.action == "prepare-local":
+        if not (args.inputs and args.config):
+            parser.error("prepare-local requires --inputs and --config")
+        plan = prepare_local(args.inputs.resolve(), args.config.resolve(), directory,
+                             receiver_free_generation=args.receiver_free_generation)
+        print(plan["fingerprint"], len(plan["cases"]), flush=True)
+    elif args.action == "prepare":
         if not args.previous:
             parser.error("prepare requires --previous")
         plan = prepare(args.previous.resolve(), directory, args.reuse_from.resolve() if args.reuse_from else None,
@@ -422,7 +614,6 @@ def main():
         atomic_json(directory / "audit.json", result)
         print(result["records"], "records checked of", result["planned"], flush=True)
     else:
-        import json
         counts = Counter()
         for path in (directory / "records").glob("*.json"):
             row = read_json(path)

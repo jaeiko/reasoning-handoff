@@ -24,7 +24,8 @@ SOURCE_SHA = {"validation": "139423c23722e480c807ac4a191409a710cfce4eba744c1d641
 SEEDS = {"validation": [17], "test": [17, 29, 43]}
 
 
-def prepare_cohort(split, output, source_file=None, session=None, single_gpu=False):
+def cohort_items(split, source_file=None):
+    """The frozen MMLU-Pro quantitative cohort and its input metadata."""
     import pyarrow.parquet as pq
     from huggingface_hub import hf_hub_download
 
@@ -52,6 +53,16 @@ def prepare_cohort(split, output, source_file=None, session=None, single_gpu=Fal
                     "variables": spec["variables"].split(), "hidden_value": spec["hidden_value"]}}
         donor_prompt(item)
         items.append(item)
+    meta = {"content_sha256": digest(items),
+            "source": {"repo": repo, "revision": rev, "filename": filename, "sha256": sha(src)},
+            "selection_sha256": sha(COHORT), "ids": ids, "cohort": split,
+            "sampling": "purposive quantitative questions; selected using stems before predictions",
+            "option_preprocessing": "remove_na_and_remap_answer_v1"}
+    return items, meta
+
+
+def prepare_cohort(split, output, source_file=None, session=None, single_gpu=False):
+    items, meta = cohort_items(split, source_file)
     config = read_json(ROOT / "configs/pilot_mmlupro_evidence.json")
     del config["evidence_pilot"]
     config.update(stage_pilot=True, seeds=SEEDS[split], online_budgets=[256], online_short_source_budget=256)
@@ -60,11 +71,7 @@ def prepare_cohort(split, output, source_file=None, session=None, single_gpu=Fal
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp)
         (path / "mmlupro.jsonl").write_text("".join(json.dumps(i, ensure_ascii=False) + "\n" for i in items))
-        atomic_json(path / "mmlupro.jsonl.meta.json", {"content_sha256": digest(items),
-                    "source": {"repo": repo, "revision": rev, "filename": filename, "sha256": sha(src)},
-                    "selection_sha256": sha(COHORT), "ids": ids, "cohort": split,
-                    "sampling": "purposive quantitative questions; selected using stems before predictions",
-                    "option_preprocessing": "remove_na_and_remap_answer_v1"})
+        atomic_json(path / "mmlupro.jsonl.meta.json", meta)
         atomic_json(path / "config.json", config)
         return prepare(path, path / "config.json", output, counts={"mmlupro": len(items)},
                        session=session, purpose="canary" if split == "validation" else "stage_study",
