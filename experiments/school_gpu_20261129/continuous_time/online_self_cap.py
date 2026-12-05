@@ -131,11 +131,13 @@ def check_prompt(prompt, text):
             "receiver prompt does not end with the professor's sentence and </think>")
 
 
-def gpu_busy():
+def gpu_busy(limit_mib=1500):
+    """GPUs whose memory is already in use (process lists are unreliable inside containers)."""
     out = subprocess.run(
-        ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
+        ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
         capture_output=True, text=True, check=True).stdout
-    return [line.strip() for line in out.splitlines() if line.strip()]
+    used = [line.split(",") for line in out.splitlines() if line.strip()]
+    return [f"gpu{i.strip()}={m.strip()}MiB" for i, m in used if int(m) > limit_mib]
 
 
 def answer(a, models, items, configs, job, own):

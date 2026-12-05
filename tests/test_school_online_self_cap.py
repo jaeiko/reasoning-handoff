@@ -105,3 +105,34 @@ class ReportTests(TestCase):
         # Receiver "large" got small's text in the handoff (incorrect), own text control correct.
         self.assertEqual((large["handoff_correct"], large["control_correct"]), (0, 1))
         self.assertEqual(large["handoff_mean_seconds"], 50.0)
+
+
+def test_phase_order_runs_same_cap_control_once_before_continuation(tmp_path):
+    import sys
+    sys.path.insert(0, str(path.parent))
+    import school_phase_order as order
+    base = tmp_path / "bidirectional-followup-integrity-v7"
+
+    def complete(p, n):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(dict(finished=True, rows=n)))
+
+    for stage, n in [("aime_online", 180), ("offline_timed", 800), ("mmlupro_online_off", 420)]:
+        complete(base / "stages" / stage / "status.json", n)
+    folder = tmp_path / order.SELF_CAP
+    folder.mkdir()
+    (folder / "online_self_cap.py").write_text("")
+    fixed = base / "priority-1129/stages/fixed_receiver_on/status.json"
+    calls = []
+
+    def runner(argv, cwd, **kw):
+        calls.append(argv[2:4] if "online_self_cap" in argv[2] else argv[-1])
+        if argv[-1] == "fixed_receiver_on":
+            complete(fixed, 1400)
+            return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=3)  # a failed control must not block the queue
+
+    order.enter(tmp_path, "ten_steps", runner)
+    order.enter(tmp_path, "ten_steps", runner)
+    assert calls[0][1] == "run" and calls[1] == "fixed_receiver_on" and len(calls) == 2
+    assert json.loads((folder / "hook-status.json").read_bytes())["exit"] == 3
