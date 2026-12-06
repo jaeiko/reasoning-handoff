@@ -1,4 +1,4 @@
-import fcntl
+from handoff.locks import flock
 from pathlib import Path
 
 import pytest
@@ -137,7 +137,7 @@ def test_incomplete_solo_phase_can_continue_without_repeating_saved_questions(ol
 
 def test_active_source_and_existing_output_cannot_be_reused(old_run, tmp_path):
     with (old_run / ".lock").open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        flock(lock, blocking=False)
         with pytest.raises(ValueError, match="아직 사용 중"):
             rebuild(old_run, tmp_path / "new")
     with pytest.raises(ValueError, match="새 결과 폴더"):

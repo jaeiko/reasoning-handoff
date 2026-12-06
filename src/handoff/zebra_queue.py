@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-import fcntl
+from .locks import flock
 import time
 from pathlib import Path
 
@@ -95,7 +95,7 @@ def start(directory, upstream, lock):
                    code_revision=plan["code_revision"])
             wait_for_b(upstream, receipt)
             with lock.open("a+") as gpu_lock:
-                fcntl.flock(gpu_lock, fcntl.LOCK_EX)
+                flock(gpu_lock)
                 verify_completed_b(upstream, receipt["code_revision"])
                 status("running_zebralogic", protocol=plan["fingerprint"], code_revision=plan["code_revision"])
                 supervise(directory)

@@ -1,4 +1,4 @@
-import fcntl
+from handoff.locks import flock
 import json
 from pathlib import Path
 
@@ -559,7 +559,7 @@ def test_bidirectional_queue_waits_for_every_actual_content_review(tmp_path, mon
     def finish_reviews_after_wait(_seconds):
         assert started == initial
         with lock.open("a") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            flock(handle, blocking=False)
         jobs = [root / name for root in roots for name in names]
         for path in jobs:
             outcome = decision if path == jobs[-1] else "accepted"

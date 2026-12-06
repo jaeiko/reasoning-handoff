@@ -1,7 +1,7 @@
 """Prepare, qualify, and run the finite cross-dataset school GPU queue."""
 
 import argparse
-import fcntl
+from .locks import flock
 import json
 import os
 import subprocess
@@ -323,7 +323,7 @@ def run_bidirectional(roots, lock):
             jobs[root / name] = plan["fingerprint"]
 
     with lock.open("a") as gpu:
-        fcntl.flock(gpu, fcntl.LOCK_EX)
+        flock(gpu)
         for root in roots:
             reserve(root, lock)
         _run_queues(roots)
@@ -339,7 +339,7 @@ def run_bidirectional(roots, lock):
             time.sleep(5)
 
     with lock.open("a") as gpu:
-        fcntl.flock(gpu, fcntl.LOCK_EX)
+        flock(gpu)
         for root in roots:
             reserve(root, lock, resume_verified=True)
         _run_queues(roots, resume_verified=True)
@@ -387,7 +387,7 @@ def main():
     else:
         reserve(args.root, args.lock, resume_verified=args.resume_verified)
         with args.lock.open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            flock(lock)
             run_queue(args.root, resume_verified=args.resume_verified)
 
 

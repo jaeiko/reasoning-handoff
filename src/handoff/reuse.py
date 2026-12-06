@@ -2,7 +2,7 @@
 
 import ast
 import copy
-import fcntl
+from .locks import flock
 import hashlib
 from pathlib import Path
 import shutil
@@ -129,7 +129,7 @@ def rebuild_solos(source, output, config_path, source_code):
         raise ValueError("원본 문항과 저장된 생성 결과의 문항이 다릅니다")
     with (source / ".lock").open("rb") as original_lock:
         try:
-            fcntl.flock(original_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            flock(original_lock, shared=True, blocking=False)
         except BlockingIOError as error:
             raise ValueError("원본 실행이 아직 사용 중입니다. 먼저 해당 실행을 중단하세요") from error
         with locked(output):

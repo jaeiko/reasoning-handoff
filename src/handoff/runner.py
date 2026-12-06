@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import fcntl
+from .locks import flock
 import importlib.metadata
 import json
 import math
@@ -314,7 +314,7 @@ def locked(directory):
     path.mkdir(parents=True, exist_ok=True)
     with (path / ".lock").open("w") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            flock(lock, blocking=False)
         except BlockingIOError as error:
             raise RuntimeError("같은 실행 폴더를 다른 프로세스가 사용 중입니다") from error
         yield

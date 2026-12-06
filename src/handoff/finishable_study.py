@@ -3,7 +3,7 @@ import argparse
 import contextlib
 import csv
 import dataclasses
-import fcntl
+from .locks import flock
 import json
 import shutil
 import time
@@ -469,7 +469,7 @@ def run(directory, *, limit=None):
     journal = ctl.Journal(directory, plan, "transformers")
     with locked(directory), contextlib.ExitStack() as stack:
         shared = stack.enter_context((directory.parent / ".controlled-pilot.lock").open("a"))
-        fcntl.flock(shared, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        flock(shared, blocking=False)
         if plan.get("measurement_reference"):
             for case in plan["cases"]:
                 reuse_measurement(journal, case)

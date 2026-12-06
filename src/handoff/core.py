@@ -6,6 +6,7 @@ import math
 import os
 import re
 import tempfile
+import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -44,7 +45,15 @@ def atomic_json(path, value):
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        temporary.replace(path)
+        for attempt in range(100):
+            try:
+                temporary.replace(path)
+                break
+            except PermissionError:
+                # Windows refuses to replace a file another process has open for reading.
+                if os.name != "nt" or attempt == 99:
+                    raise
+                time.sleep(0.05)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
