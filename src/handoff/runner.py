@@ -37,6 +37,14 @@ from .plan import planned_cases
 from .prefix_budget import LEGACY_MESSAGE, NoUsablePrefixError, prefix_budget_policy, validate_prefix_cut
 
 
+RESIDENT = "two_models_resident"
+SEQUENTIAL = "sequential_single_gpu"
+ONLINE_EXECUTIONS = (RESIDENT, SEQUENTIAL)
+SEQUENTIAL_TIMING = "sequential_single_gpu_one_resident_warm"
+SEQUENTIAL_TIMING_SCOPE = ("donor_request + handoff_processing + receiver_request measured in separate "
+                           "phases; model swaps, saved donor reads and journaling excluded")
+
+
 def validate_config(config):
     required = {
         "models",
@@ -53,7 +61,7 @@ def validate_config(config):
     }
     optional = {
         "prompt_version", "answer_policy", "model_pair_policy",
-        "source_failure_policy", "fit_context", "prefill_chunk_size",
+        "source_failure_policy", "fit_context", "prefill_chunk_size", "online_execution",
     }
     if not required <= set(config) or set(config) - required - optional:
         raise ValueError(
@@ -68,6 +76,8 @@ def validate_config(config):
         raise ValueError("source_failure_policy는 abort 또는 record")
     if type(config.get("fit_context", False)) is not bool:
         raise ValueError("fit_context는 boolean이어야 합니다")
+    if config.get("online_execution", RESIDENT) not in ONLINE_EXECUTIONS:
+        raise ValueError("online_execution은 " + " 또는 ".join(ONLINE_EXECUTIONS))
     chunk = config.get("prefill_chunk_size")
     if chunk is not None and (type(chunk) is not int or chunk < 1):
         raise ValueError("prefill_chunk_size는 양의 정수여야 합니다")
@@ -624,6 +634,9 @@ def _run_online_pairs(store, pairs):
     ]
     if not pending:
         return
+    if store.config.get("online_execution", RESIDENT) == SEQUENTIAL:
+        _run_online_sequential(store, pending)
+        return
     keys = list(dict.fromkeys(key for pair in pending for key in pair))
     with contextlib.ExitStack() as stack:
         models = {}
@@ -648,7 +661,7 @@ def _run_online_pairs(store, pairs):
             online_pair(store, provider, receiver, models[provider], models[receiver])
 
 
-def online_pair(store, provider, receiver, source, target):
+def _online_jobs(store, provider, receiver):
     for item in store.items:
         for seed in store.config["seeds"]:
             jobs = [("solo_on", None), ("solo_off", None)] + [
@@ -656,144 +669,276 @@ def online_pair(store, provider, receiver, source, target):
             ]
             random.Random(case_seed(seed, item["id"], provider + receiver)).shuffle(jobs)
             for condition, budget in jobs:
-                identity = ["online", condition, item["id"], provider, receiver, seed, budget]
+                yield item, seed, condition, budget, ["online", condition, item["id"], provider, receiver, seed, budget]
+
+
+def _online_common(item, seed, condition, budget, provider, receiver, regime):
+    return {
+        "item_id": item["id"],
+        "dataset": item["dataset"],
+        "condition": "online_" + condition,
+        "provider": provider,
+        "receiver": receiver,
+        "seed": seed,
+        "budget": budget,
+        "timing_regime": regime,
+        "initial_load_included": False,
+    }
+
+
+def _donor_half(store, item, seed, provider, budget, source):
+    """Live donor generation up to the online budget, then the whole-trace cut."""
+    prompt_source = make_prompt(source.tokenizer, MODELS[provider], store.question(item), True)
+    donor = source.generate(
+        prompt_source,
+        budget,
+        case_seed(seed, item["id"], provider),
+        store.config["sampling"]["on"],
+        stop_think=True,
+    )
+    donor_finished = time.perf_counter()
+    trace = parse_trace(donor["ids"], source.tokenizer, MODELS[provider], prompt_source, allow_partial=True)
+    try:
+        prefix, reason = cut_trace(trace["ids"], source.tokenizer, 1.0, "token"), None
+    except NoUsablePrefixError as error:
+        prefix, reason = None, str(error)
+    return {"prompt_source": prompt_source, "donor": donor, "trace_status": trace["status"],
+            "prefix": prefix, "reason": reason, "donor_finished": donor_finished}
+
+
+def _save_invalid_source(store, identity, common, item, half, end_to_end, timing):
+    store.save(
+        identity,
+        {
+            **common,
+            "status": "invalid_source",
+            "donor_generation": half["donor"],
+            "donor_trace_status": half["trace_status"],
+            "evaluation": {
+                "correct": None if item["kind"] == "olympiad" else False
+            },
+            "donor_prompt": half["prompt_source"],
+            "reason": half["reason"],
+            "online_end_to_end_seconds": end_to_end,
+            "online_timing": timing,
+        },
+    )
+
+
+def _receiver_prompt(store, item, receiver, target, condition, prefix):
+    if condition == "handoff":
+        return make_prompt(target.tokenizer, MODELS[receiver], store.question(item), False, prefix["text"]), False
+    thinking = condition == "solo_on"
+    return make_prompt(target.tokenizer, MODELS[receiver], store.question(item), thinking), thinking
+
+
+def _receiver_generate(store, item, seed, receiver, target, prompt, thinking):
+    return target.generate(
+        prompt,
+        store.config["provider_max_new_tokens"]
+        if thinking
+        else store.config["receiver_max_new_tokens"],
+        case_seed(seed, item["id"], receiver),
+        store.config["sampling"]["on" if thinking else "off"],
+        **store.answer_kwargs(item, thinking),
+    )
+
+
+def _save_online(store, identity, common, item, receiver, target, prompt, thinking, prefix,
+                 donor, donor_prompt, donor_trace_status, output, end_to_end, timing):
+    scored_output = dict(output)
+    if thinking:
+        parsed = parse_trace(
+            output["ids"], target.tokenizer, MODELS[receiver], prompt,
+            allow_empty=store.config.get("source_failure_policy") == "record",
+        )
+        scored_output["text"] = parsed["answer_text"]
+        scored_output["answer_raw_text"] = parsed.get("answer_raw_text", "")
+    store.save(
+        identity,
+        {
+            **common,
+            "status": "completed",
+            "receiver_thinking": thinking,
+            "prompt": prompt,
+            "prefix": prefix,
+            "donor_generation": donor,
+            "donor_prompt": donor_prompt,
+            "donor_trace_status": donor_trace_status,
+            "generation": output,
+            "evaluation": evaluation(scored_output, item, not thinking, store.strict),
+            "online_end_to_end_seconds": end_to_end,
+            "online_timing": timing,
+            "gold_surface_match": exposure_flag(
+                prefix["text"], item["answer"], item["kind"]
+            )
+            if prefix
+            else None,
+            **({"exposure": exposure_audit(
+                prefix["text"], item["answer"], item["kind"]
+            )} if prefix and store.strict else {}),
+            "human_trace_error": None,
+            "human_answer_exposure": None,
+        },
+    )
+
+
+def online_pair(store, provider, receiver, source, target):
+    mock = store.backend == "mock"
+    for item, seed, condition, budget, identity in _online_jobs(store, provider, receiver):
+        if store.get(identity):
+            continue
+        # Durable logging stays outside the measured request interval.
+        store.event("request_started", key=identity)
+        started = time.perf_counter()
+        common = _online_common(item, seed, condition, budget, provider, receiver, "two_models_resident_warm")
+        half = None
+        if condition == "handoff":
+            half = _donor_half(store, item, seed, provider, budget, source)
+            if half["prefix"] is None:
+                failed_at = time.perf_counter()
+                _save_invalid_source(store, identity, common, item, half, None if mock else failed_at - started,
+                                     None if mock else {
+                                         "donor_request_seconds": half["donor_finished"] - started,
+                                         "handoff_processing_seconds": failed_at - half["donor_finished"],
+                                         "receiver_request_seconds": None,
+                                         "solo_prompt_seconds": None,
+                                     })
+                continue
+        prompt, thinking = _receiver_prompt(store, item, receiver, target, condition, half and half["prefix"])
+        receiver_started = time.perf_counter()
+        output = _receiver_generate(store, item, seed, receiver, target, prompt, thinking)
+        finished = time.perf_counter()
+        _save_online(
+            store, identity, common, item, receiver, target, prompt, thinking,
+            half["prefix"] if half else None, half and half["donor"], half and half["prompt_source"],
+            half["trace_status"] if half else None, output,
+            None if mock else finished - started,
+            None if mock else {
+                "donor_request_seconds": half["donor_finished"] - started if half else None,
+                "handoff_processing_seconds": receiver_started - half["donor_finished"] if half else None,
+                "receiver_request_seconds": finished - receiver_started,
+                "solo_prompt_seconds": receiver_started - started if half is None else None,
+            },
+        )
+
+
+def _run_online_sequential(store, pairs):
+    """Single GPU: one resident model. Each model runs every online step it can serve, then swaps.
+
+    A handoff's donor half runs while the provider is resident and is saved with its measured
+    times; the receiver half runs later on the same saved tokens. Seeds and prompts are those
+    of the resident mode, so generations are unchanged; only the time scope differs.
+    """
+    mock = store.backend == "mock"
+    donors = store.path / "online_donors"
+
+    def donor_path(identity):
+        return donors / (digest(identity) + ".json")
+
+    def saved_donor(identity):
+        path = donor_path(identity)
+        if not path.exists():
+            return None
+        row = read_json(path)
+        if row.get("fingerprint") != store.fingerprint or row.get("key") != identity:
+            raise ValueError("저장된 온라인 제공 풀이의 실행 해시 또는 키가 일치하지 않습니다")
+        return row
+
+    pending = [
+        (provider, receiver, *job)
+        for provider, receiver in pairs
+        for job in _online_jobs(store, provider, receiver)
+        if store.get(job[-1]) is None
+    ]
+    keys = list(dict.fromkeys(key for pair in pairs for key in pair))
+
+    def role(job):
+        provider, receiver, _, _, condition, _, identity = job
+        return provider if condition == "handoff" and saved_donor(identity) is None else receiver
+
+    current = role(pending[0]) if pending else None
+    memory_path = store.path / "environment" / "online-memory-sequential.json"
+    stalled = 0
+    while pending:
+        remaining, progressed, model = [], False, None
+        try:
+            for job in pending:
+                provider, receiver, item, seed, condition, budget, identity = job
                 if store.get(identity):
                     continue
-                # Durable logging stays outside the measured request interval.
+                if role(job) != current:
+                    remaining.append(job)
+                    continue
+                if model is None:
+                    model = initialize_model(store, current, warmup=False)
+                    warm_backend(model, current, store.config)
+                    store.event("model_ready", model=current)
+                    if not mock:
+                        memory = read_json(memory_path) if memory_path.exists() else {"loads": []}
+                        memory["loads"].append({"model": current, "at_utc": datetime.now(timezone.utc).isoformat(),
+                                                "devices": cuda_memory_snapshot([store.config["devices"][current]])})
+                        atomic_json(memory_path, memory)
+                progressed = True
+                common = _online_common(item, seed, condition, budget, provider, receiver, SEQUENTIAL_TIMING)
+                if current == provider:
+                    store.event("online_donor_started", key=identity)
+                    started = time.perf_counter()
+                    half = _donor_half(store, item, seed, provider, budget, model)
+                    processed = time.perf_counter()
+                    donor_seconds = half["donor_finished"] - started
+                    if half["prefix"] is None:
+                        _save_invalid_source(
+                            store, identity, {**common, "online_timing_scope": SEQUENTIAL_TIMING_SCOPE}, item,
+                            half, None if mock else processed - started, None if mock else {
+                                "donor_request_seconds": donor_seconds,
+                                "handoff_processing_seconds": processed - half["donor_finished"],
+                                "receiver_request_seconds": None,
+                                "solo_prompt_seconds": None,
+                            })
+                        continue
+                    atomic_json(donor_path(identity), {
+                        "key": identity,
+                        "fingerprint": store.fingerprint,
+                        "prompt_source": half["prompt_source"],
+                        "donor": half["donor"],
+                        "trace_status": half["trace_status"],
+                        "prefix": half["prefix"],
+                        "donor_request_seconds": None if mock else donor_seconds,
+                        "donor_processing_seconds": None if mock else processed - half["donor_finished"],
+                    })
+                    remaining.append(job)  # The receiver half still has to run.
+                    continue
                 store.event("request_started", key=identity)
                 started = time.perf_counter()
-                common = {
-                    "item_id": item["id"],
-                    "dataset": item["dataset"],
-                    "condition": "online_" + condition,
-                    "provider": provider,
-                    "receiver": receiver,
-                    "seed": seed,
-                    "budget": budget,
-                    "timing_regime": "two_models_resident_warm",
-                    "initial_load_included": False,
-                }
-                donor = None
-                trace = None  # handoff 분기에서만 할당되므로 명시적으로 초기화
-                prompt_source = None
-                donor_finished = None
-                if condition == "handoff":
-                    prompt_source = make_prompt(
-                        source.tokenizer, MODELS[provider], store.question(item), True
-                    )
-                    donor = source.generate(
-                        prompt_source,
-                        budget,
-                        case_seed(seed, item["id"], provider),
-                        store.config["sampling"]["on"],
-                        stop_think=True,
-                    )
-                    donor_finished = time.perf_counter()
-                    trace = parse_trace(
-                        donor["ids"],
-                        source.tokenizer,
-                        MODELS[provider],
-                        prompt_source,
-                        allow_partial=True,
-                    )
-                    try:
-                        prefix = cut_trace(trace["ids"], source.tokenizer, 1.0, "token")
-                    except NoUsablePrefixError as error:
-                        failed_at = time.perf_counter()
-                        store.save(
-                            identity,
-                            {
-                                **common,
-                                "status": "invalid_source",
-                                "donor_generation": donor,
-                                "donor_trace_status": trace["status"],
-                                "evaluation": {
-                                    "correct": None if item["kind"] == "olympiad" else False
-                                },
-                                "donor_prompt": prompt_source,
-                                "reason": str(error),
-                                "online_end_to_end_seconds": None
-                                if store.backend == "mock"
-                                else failed_at - started,
-                                "online_timing": None if store.backend == "mock" else {
-                                    "donor_request_seconds": donor_finished - started,
-                                    "handoff_processing_seconds": failed_at - donor_finished,
-                                    "receiver_request_seconds": None,
-                                    "solo_prompt_seconds": None,
-                                },
-                            },
-                        )
-                        continue
-                    prompt = make_prompt(
-                        target.tokenizer,
-                        MODELS[receiver],
-                        store.question(item),
-                        False,
-                        prefix["text"],
-                    )
-                    thinking = False
-                else:
-                    thinking = condition == "solo_on"
-                    prefix = None
-                    prompt = make_prompt(
-                        target.tokenizer, MODELS[receiver], store.question(item), thinking
-                    )
+                half = saved_donor(identity) if condition == "handoff" else None
+                prompt, thinking = _receiver_prompt(store, item, receiver, model, condition,
+                                                    half and half["prefix"])
                 receiver_started = time.perf_counter()
-                output = target.generate(
-                    prompt,
-                    store.config["provider_max_new_tokens"]
-                    if thinking
-                    else store.config["receiver_max_new_tokens"],
-                    case_seed(seed, item["id"], receiver),
-                    store.config["sampling"]["on" if thinking else "off"],
-                    **store.answer_kwargs(item, thinking),
-                )
+                output = _receiver_generate(store, item, seed, receiver, model, prompt, thinking)
                 finished = time.perf_counter()
-                scored_output = dict(output)
-                if thinking:
-                    parsed = parse_trace(
-                        output["ids"], target.tokenizer, MODELS[receiver], prompt,
-                        allow_empty=store.config.get("source_failure_policy") == "record",
-                    )
-                    scored_output["text"] = parsed["answer_text"]
-                    scored_output["answer_raw_text"] = parsed.get("answer_raw_text", "")
-                store.save(
-                    identity,
-                    {
-                        **common,
-                        "status": "completed",
-                        "receiver_thinking": thinking,
-                        "prompt": prompt,
-                        "prefix": prefix,
-                        "donor_generation": donor,
-                        "donor_prompt": prompt_source,
-                        "donor_trace_status": trace["status"] if donor else None,
-                        "generation": output,
-                        "evaluation": evaluation(scored_output, item, not thinking, store.strict),
-                        "online_end_to_end_seconds": None
-                        if store.backend == "mock"
-                        else finished - started,
-                        "online_timing": None if store.backend == "mock" else {
-                            "donor_request_seconds": donor_finished - started
-                            if donor_finished is not None else None,
-                            "handoff_processing_seconds": receiver_started - donor_finished
-                            if donor_finished is not None else None,
-                            "receiver_request_seconds": finished - receiver_started,
-                            "solo_prompt_seconds": receiver_started - started
-                            if donor_finished is None else None,
-                        },
-                        "gold_surface_match": exposure_flag(
-                            prefix["text"], item["answer"], item["kind"]
-                        )
-                        if prefix
-                        else None,
-                        **({"exposure": exposure_audit(
-                            prefix["text"], item["answer"], item["kind"]
-                        )} if prefix and store.strict else {}),
-                        "human_trace_error": None,
-                        "human_answer_exposure": None,
-                    },
+                timing = None if mock else {
+                    "donor_request_seconds": half["donor_request_seconds"] if half else None,
+                    "handoff_processing_seconds": half["donor_processing_seconds"] + receiver_started - started
+                    if half else None,
+                    "receiver_request_seconds": finished - receiver_started,
+                    "solo_prompt_seconds": receiver_started - started if half is None else None,
+                }
+                _save_online(
+                    store, identity, {**common, "online_timing_scope": SEQUENTIAL_TIMING_SCOPE}, item,
+                    receiver, model, prompt, thinking, half["prefix"] if half else None,
+                    half and half["donor"], half and half["prompt_source"],
+                    half["trace_status"] if half else None, output,
+                    None if mock else sum(v for v in timing.values() if v is not None), timing,
                 )
+        finally:
+            if model is not None:
+                model.close()
+        pending = remaining
+        stalled = 0 if progressed else stalled + 1
+        if pending and stalled >= len(keys):
+            raise ValueError("온라인 단계에서 더 진행할 수 없는 조건이 남았습니다")
+        current = keys[(keys.index(current) + 1) % len(keys)]
 
 
 def run(config_path, data_path, output, backend, stage, model=None, provider=None, receiver=None,

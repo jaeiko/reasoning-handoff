@@ -1,0 +1,49 @@
+{
+  "models": [
+    "qwen3_1_7b",
+    "qwen3_4b"
+  ],
+  "seeds": [
+    17
+  ],
+  "ratios": [
+    0.25,
+    0.5,
+    0.75,
+    1.0
+  ],
+  "self_ratios": [
+    0.5
+  ],
+  "boundary": "sentence_budget",
+  "provider_max_new_tokens": 32768,
+  "receiver_max_new_tokens": 2048,
+  "online_provider_budgets": [
+    256,
+    512,
+    1024
+  ],
+  "dtype": "bfloat16",
+  "sampling": {
+    "on": {
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "top_k": 20,
+      "presence_penalty": 0.0
+    },
+    "off": {
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "top_k": 20,
+      "presence_penalty": 0.0
+    }
+  },
+  "devices": {
+    "qwen3_1_7b": "cuda:0",
+    "qwen3_4b": "cuda:0"
+  },
+  "prompt_version": 2,
+  "answer_policy": "finite",
+  "model_pair_policy": "same_family",
+  "online_execution": "sequential_single_gpu"
+}

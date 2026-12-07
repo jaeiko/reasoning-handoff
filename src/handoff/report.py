@@ -258,7 +258,9 @@ def summarize(directory, allow_synthetic=False):
             ),
             "mean_seconds": statistics.mean(times) if times else None,
             "time_mean_n": len(times),
-            "time_scope": "end_to_end_two_models_resident"
+            "time_scope": ("sum_of_phases_one_model_resident_swaps_excluded"
+                           if any(r.get("timing_regime", "").startswith("sequential") for r in records)
+                           else "end_to_end_two_models_resident")
             if online
             else "this_generation_only_not_online_latency",
             "paired_vs_solo_off": None,
