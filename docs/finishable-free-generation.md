@@ -142,3 +142,18 @@ PYTHONPATH="$FREEGEN_CHECKOUT/src" "$FREEGEN_PYTHON" -m handoff.finishable_study
 Do not infer a research improvement from a canary, an incomplete set of pairs,
 or selected successful/delivered examples. Compare accuracy and total inference
 cost on the declared cohort and account for the three shared seeds per question.
+
+## 로컬 단일 GPU 실행 (Windows, RTX 5070 12GB)
+
+```powershell
+$env:PYTHONUTF8='1'   # Windows 기본 인코딩(cp949)으로 읽지 않도록
+$env:PYTORCH_CUDA_ALLOC_CONF='per_process_memory_fraction:0.92,garbage_collection_threshold:0.8'
+.venv\Scripts\python.exe -m handoff.finishable_study prepare-local runs/<이름> --inputs runs/finishable_inputs --config configs/finishable_local_1_7b_4b.json
+.venv\Scripts\python.exe -m handoff.finishable_study run runs/<이름>
+```
+
+- 메모리 상한이 없으면 WDDM 드라이버가 VRAM 부족분을 시스템 RAM으로 넘겨, 2만 토큰 이상 생성이 약 2배 느려진다.
+  이 값은 `environment.json`에 기록되므로 같은 실행을 재개할 때도 똑같이 설정해야 한다.
+- 커밋은 `prepare-local` 전에 한다. 계획이 커밋을 고정하므로 그 뒤 커밋하면 `run`이 거부된다.
+- **Save point:** `python -m handoff.finishable_study stop runs/<이름>`을 실행하면 진행 중인 조건까지 저장한 뒤 종료한다.
+  다시 `run`하면 다음 조건부터 이어진다. 프로세스를 강제 종료하면 진행 중이던 조건은 `interrupted`로 영구 기록되고 재시도되지 않는다.

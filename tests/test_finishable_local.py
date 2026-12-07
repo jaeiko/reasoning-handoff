@@ -118,3 +118,26 @@ def test_local_configuration_rejects_unsupported_variants(change):
     with pytest.raises(ValueError):
         study.validate_local(config)
 
+
+
+def test_stop_request_is_a_save_point_and_resume_completes(tmp_path, monkeypatch):
+    journal, plan, items, pool, loads, cases = run_fixture(tmp_path / "run", monkeypatch)
+    calls = []
+    inner = study.one
+
+    def one(journal, c, it, models, config):
+        calls.append(c)
+        if len(calls) == 3:
+            study.request_stop(journal.path)  # Arrives while the third condition is generating.
+        return inner(journal, c, it, models, config)
+
+    monkeypatch.setattr(study, "one", one)
+    assert study.run_sequential(journal, plan, items, pool, LOCAL, PAIR, None) is False
+    saved = [c for c in cases if journal.get(c) is not None]
+    assert len(saved) == 3 and all(journal.get(c)["status"] == "completed" for c in saved)
+    study.stop_file(journal.path).unlink()
+    journal.recover()  # What run does on resume: nothing was left mid-condition, so nothing is interrupted.
+    assert [c for c in cases if journal.get(c) is not None] == saved
+    assert study.run_sequential(journal, plan, items, pool, LOCAL, PAIR, None) is True
+    assert all(journal.get(c)["status"] == "completed" for c in cases)
+    assert len(calls) == len(cases)

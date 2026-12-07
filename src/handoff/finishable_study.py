@@ -461,6 +461,20 @@ def one(journal, c, item, models, config):
         return journal.finish("unavailable", error=str(error), metrics_complete=journal.active["pending_stage"] is None)
 
 
+def stop_file(directory):
+    """Beside the run folder, like the progress sidecars, so it never touches the frozen record set."""
+    return directory.with_name(directory.name + ".stop")
+
+
+def request_stop(directory):
+    """Save point: the running process finishes and saves its current condition, then exits."""
+    atomic_json(stop_file(directory), {"requested_at": ctl.now()})
+
+
+def stop_requested(directory):
+    return stop_file(directory).exists()
+
+
 def run(directory, *, limit=None):
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("limit must be a positive number of new conditions")
@@ -474,6 +488,7 @@ def run(directory, *, limit=None):
             for case in plan["cases"]:
                 reuse_measurement(journal, case)
         journal.recover()
+        stop_file(directory).unlink(missing_ok=True)  # Running again is the resume after a save point.
         models_used = models_of(plan)
         environment = {"runtime": runtime_info(), "models": {k: dataclasses.asdict(MODELS[k]) for k in models_used}}
         write_or_match(directory / "environment.json", environment)
@@ -501,6 +516,9 @@ def run(directory, *, limit=None):
             executed, finished = 0, True
             for i, c in enumerate(plan["cases"]):
                 if journal.get(c) is None:
+                    if stop_requested(directory):
+                        finished = False
+                        break
                     if limit is not None and executed >= limit:
                         finished = False  # A bounded canary is resumable, not a completed cohort.
                         break
@@ -509,6 +527,8 @@ def run(directory, *, limit=None):
                     executed += 1
         if finished:
             atomic_json(directory / "complete.json", {"records": len(plan["cases"]), "at": ctl.now()})
+        elif stop_requested(directory):
+            print("Stopped at a save point; run again to continue.", flush=True)
 
 
 class OneResident:
@@ -553,6 +573,8 @@ def run_sequential(journal, plan, items, models, config, models_used, limit):
                 continue
             if limit is not None and executed >= limit:
                 return False  # A bounded canary is resumable, not a completed cohort.
+            if stop_requested(journal.path):
+                return False  # Save point: every started condition is already saved.
             atomic_json(journal.path / "progress.json",
                         {"index": i, "planned": len(plan["cases"]), "case": c, "at": ctl.now(), "resident": current})
             one(journal, c, items[c["item_id"]], models, config)
@@ -574,7 +596,8 @@ def write_or_match(path, value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["inputs", "prepare", "prepare-local", "run", "status", "audit"])
+    parser.add_argument("action", choices=["inputs", "prepare", "prepare-local", "run", "stop", "status", "audit"],
+                        help="stop: ask a running study to save its current condition and exit")
     parser.add_argument("directory", type=Path)
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--reuse-from", type=Path)
@@ -608,6 +631,9 @@ def main():
         print(plan["fingerprint"], len(plan["cases"]), flush=True)
     elif args.action == "run":
         run(directory, limit=args.limit)
+    elif args.action == "stop":
+        request_stop(directory)
+        print("Stop requested; the run exits after saving its current condition.", flush=True)
     elif args.action == "audit":
         from .finishable_audit import audit
         result = audit(directory)
