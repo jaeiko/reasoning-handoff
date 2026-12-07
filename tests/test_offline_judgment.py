@@ -26,7 +26,7 @@ def test_every_record_is_self_sufficient_for_offline_judgment(tmp_path, config):
     run(config, DATA, tmp_path, "mock", "all")
     provider, receiver = json.loads(config.read_text(encoding="utf-8"))["models"][:2]
     run(config, DATA, tmp_path, "mock", "online", provider=provider, receiver=receiver)
-    items = {json.loads(l)["id"]: json.loads(l) for l in DATA.read_text(encoding="utf-8").splitlines()}
+    items = {item["id"]: item for item in map(json.loads, DATA.read_text(encoding="utf-8").splitlines())}
     rows = _records(tmp_path)
     assert {r["condition"] for r in rows} >= {"solo_on", "handoff", "online_handoff", "online_solo_on"}
     for row in rows:
@@ -81,7 +81,7 @@ def _fake_run(tmp_path):
 def test_candidates_separate_selection_from_mention_and_never_decide(tmp_path):
     directory = _fake_run(tmp_path)
     summary = export_candidates(directory)
-    rows = [json.loads(l) for l in (directory / "exposure_candidates.jsonl").read_text(encoding="utf-8").splitlines()]
+    rows = [json.loads(line) for line in (directory / "exposure_candidates.jsonl").read_text(encoding="utf-8").splitlines()]
     assert summary["candidates"] == 2 and summary["selection_candidates"] == 1 and summary["mention_only"] == 1
     by_item = {r["item_id"]: r for r in rows}
     assert by_item["x/0"]["candidate_class"] == "selection_candidate"
@@ -103,7 +103,7 @@ def test_conditional_accuracy_uses_group_exclusions_and_flags_solo_and_pending(t
     assert solo["conditional_accuracy"] is None
 
     judged = directory / "judged.jsonl"
-    rows = [json.loads(l) for l in (directory / "exposure_candidates.jsonl").read_text(encoding="utf-8").splitlines()]
+    rows = [json.loads(line) for line in (directory / "exposure_candidates.jsonl").read_text(encoding="utf-8").splitlines()]
     for row in rows:
         row["judgment"] = "exposed" if row["candidate_class"] == "selection_candidate" else "ambiguous"
         row["judgment_note"] = "mention without commitment" if row["judgment"] == "ambiguous" else None
