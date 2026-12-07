@@ -1,6 +1,6 @@
 # Vast.ai: Qwen3 4B·8B LogiQA 100
 
-This runs on one or two rented GPUs. It covers generation, audit, summary and the v6 exposure-detector candidates. Judging the candidates happens offline after download ([offline-exposure-judgment.md](offline-exposure-judgment.md)).
+This runs on one or two rented GPUs. The exposure detector is fixed to **v6**: the pipeline stops before any generation if it is not. It covers generation, audit, summary and the v6 exposure-detector candidates. Judging the candidates happens offline after download ([offline-exposure-judgment.md](offline-exposure-judgment.md)).
 
 ## 1. Rent an instance
 

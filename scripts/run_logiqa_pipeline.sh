@@ -36,6 +36,11 @@ step() {
   fi
 }
 
+# This study is fixed to exposure detector v6; stop before any generation otherwise.
+if ! "$py" -c 'from handoff.exposure import DETECTOR_VERSION as v; raise SystemExit(v != 6)'; then
+  echo '=== FAILED: exposure detector is not v6' | tee -a "$log"
+  exit 1
+fi
 if [[ ! -f "$data" ]]; then
   # Same selection as the server pilot: the first n of the seeded dev-split order.
   step prepare --dataset logiqa --partition pilot --seed 20261022 --limit "$n" --output "$data"
