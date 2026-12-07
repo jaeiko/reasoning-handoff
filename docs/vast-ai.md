@@ -1,12 +1,12 @@
 # Vast.ai: Qwen3 4B·8B LogiQA 100
 
-This runs on one rented GPU. It covers generation, audit, summary and the v6 exposure-detector candidates. Judging the candidates happens offline after download ([offline-exposure-judgment.md](offline-exposure-judgment.md)).
+This runs on one or two rented GPUs. It covers generation, audit, summary and the v6 exposure-detector candidates. Judging the candidates happens offline after download ([offline-exposure-judgment.md](offline-exposure-judgment.md)).
 
 ## 1. Rent an instance
 
 | Item | Value |
 |---|---|
-| GPU | **A100 80GB** ×1 (an H100 80GB is faster; a 40GB card also fits both models, but there is little headroom for long KV caches) |
+| GPU | **A100 80GB ×2** (recommended) or ×1. With two GPUs, offline and online run at once, so the run finishes in about half the time for about the same total cost. An H100 is faster. |
 | Driver | `CUDA ≥ 12.8` in the offer filter (otherwise setup stops) |
 | Disk | **≥ 80 GB** (venv about 10 GB, both models about 25 GB, plus results) |
 | Image | Any Ubuntu 22.04/24.04 image with SSH, e.g. the PyTorch or CUDA template. Setup creates its own Python 3.12 venv, so the image's Python does not matter. |
@@ -44,6 +44,8 @@ tail -f runs/vast_qwen3_4b_8b_logiqa100.log
 
 The run is detached (`setsid nohup`), so closing SSH does not stop it.
 
+With **two GPUs**, GPU 0 runs the offline part (solo → handoff) and GPU 1 runs the online part (both models resident) at the same time. The parts write separate folders and logs (`runs/<label>.offline.log`, `runs/<label>.online.log`) and need no merging. With one GPU, both parts run in order into `runs/<label>.log`.
+
 Steps:
 
 1. Prepare the data: the same seeded 100 LogiQA dev items as the local run.
@@ -53,9 +55,9 @@ Steps:
 5. Audit and summarize.
 6. `export-candidates` and `conditional-accuracy`. Without judgments, every group with candidates is `pending_judgment`.
 
-The log ends with `=== DONE` or `=== FAILED`.
+Each log ends with `=== DONE` or `=== FAILED`.
 
-If the run fails or the instance restarts, run `bash scripts/vast_run.sh` again. Saved records are skipped. The run fingerprint includes the GPU, so a **different** instance needs a new label: `bash scripts/vast_run.sh 100 vast_..._b`.
+If the run fails or the instance restarts, run `bash scripts/vast_run.sh` again. Saved records are skipped. Resume on the same GPU split. The run fingerprint includes the GPU, so a **different** instance needs a new label: `bash scripts/vast_run.sh 100 vast_..._b`.
 
 ## 5. Download, then destroy
 

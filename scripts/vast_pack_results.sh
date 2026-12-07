@@ -9,7 +9,7 @@ stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 out="results/${label}-${stamp}.tar.gz"
 mkdir -p results
 paths=()
-for path in "runs/${label}_offline" "runs/${label}_online" "runs/${label}.log" runs/environment; do
+for path in "runs/${label}_offline" "runs/${label}_online" runs/"${label}".*log runs/environment; do
   [[ -e "$path" ]] && paths+=("$path")
 done
 (( ${#paths[@]} )) || { printf '오류: %s 결과가 없습니다\n' "$label" >&2; exit 1; }

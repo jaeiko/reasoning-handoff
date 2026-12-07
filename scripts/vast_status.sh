@@ -5,13 +5,15 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 label="${1:-vast_qwen3_4b_8b_logiqa100}"
-pidfile="runs/${label}.pid"
-if [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
-  printf '상태: 실행 중 (pid %s)\n' "$(cat "$pidfile")"
-else
-  printf '상태: 실행 중 아님\n'
-fi
-grep -E '^=== ' "runs/${label}.log" 2>/dev/null | tail -3
+for part in all offline online; do
+  pidfile="runs/${label}.${part}.pid"
+  [[ -f "$pidfile" ]] || continue
+  log="runs/${label}.${part}.log"
+  [[ "$part" == all ]] && log="runs/${label}.log"
+  if kill -0 "$(cat "$pidfile")" 2>/dev/null; then state="실행 중"; else state="종료"; fi
+  printf '[%s] %s (pid %s)\n' "$part" "$state" "$(cat "$pidfile")"
+  grep -E '^=== ' "$log" 2>/dev/null | tail -2 | sed 's/^/    /'
+done
 for part in offline online; do
   dir="runs/${label}_${part}"
   [[ -d "$dir/records" ]] || continue
@@ -20,4 +22,4 @@ for part in offline online; do
     "$dir/plan.json" 2>/dev/null || echo '?')
   printf '%s: 기록 %s / 계획 %s\n' "$part" "$done_n" "$planned"
 done
-nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader
+nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total --format=csv,noheader
