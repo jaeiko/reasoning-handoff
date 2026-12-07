@@ -297,6 +297,10 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
             else:
                 issue("record_status", "알 수 없는 기록 상태입니다", path)
 
+            if ("gold" in row and row["gold"] != item["answer"]) or (
+                "kind" in row and row["kind"] != item["kind"]
+            ):
+                issue("judgment_fields", "기록의 정답/문항 유형이 문항 스냅샷과 다릅니다", path)
             if row["condition"] in ("handoff", "self"):
                 source_key = ["solo_on", row["item_id"], row["provider"], row["seed"]]
                 source = records.get(digest(source_key))

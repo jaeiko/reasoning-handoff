@@ -344,6 +344,15 @@ def initialize_model(store, key, *, warmup=True):
     return model
 
 
+def judgment_fields(item, provider, receiver):
+    """Fields an offline exposure judgment needs without the data snapshot."""
+    return {
+        "gold": item["answer"],
+        "kind": item["kind"],
+        "direction": None if provider is None else f"{provider}->{receiver}",
+    }
+
+
 def evaluation(output, item, thinking_off=True, strict=False):
     return evaluate_output(output, item, thinking_off, strict)
 
@@ -406,10 +415,10 @@ def record_solo(store, model, key, item, seed, thinking, *, nothinking=False):
                     store.config["boundary"],
                 )
                 cut_seconds[str(ratio)] = time.perf_counter() - cut_started
-                if store.strict:
-                    cuts[str(ratio)]["exposure"] = exposure_audit(
-                        cuts[str(ratio)]["text"], item["answer"], item["kind"]
-                    )
+                # Full detector output for offline judgment, for every prompt version.
+                cuts[str(ratio)]["exposure"] = exposure_audit(
+                    cuts[str(ratio)]["text"], item["answer"], item["kind"]
+                )
             except ValueError as error:
                 cuts[str(ratio)] = {"error": str(error)}
     store.save(
@@ -425,6 +434,7 @@ def record_solo(store, model, key, item, seed, thinking, *, nothinking=False):
             "condition": identity[0],
             "receiver": key,
             "provider": None,
+            **judgment_fields(item, None, key),
             "seed": seed,
             "receiver_thinking": thinking,
             "prompt": prompt,
@@ -506,6 +516,7 @@ def offline_handoffs(store, selected=None):
                                 "receiver": receiver,
                                 "seed": seed,
                                 "ratio": ratio,
+                                **judgment_fields(item, provider, receiver),
                                 "receiver_thinking": False,
                                 "timing_regime": "offline_cached_prefix",
                                 "source_record_key": source["key"],
@@ -610,9 +621,9 @@ def offline_handoffs(store, selected=None):
                                     "gold_surface_match": exposure_flag(
                                         prefix, item["answer"], item["kind"]
                                     ),
-                                    **({"exposure": exposure_audit(
+                                    "exposure": exposure_audit(
                                         prefix, item["answer"], item["kind"]
-                                    )} if store.strict else {}),
+                                    ),
                                     "human_trace_error": None,
                                     "human_answer_exposure": None,
                                     "online_end_to_end_seconds": None,
@@ -677,6 +688,7 @@ def online_pair(store, provider, receiver, source, target):
                     "receiver": receiver,
                     "seed": seed,
                     "budget": budget,
+                    **judgment_fields(item, provider if condition == "handoff" else None, receiver),
                     "timing_regime": "two_models_resident_warm",
                     "initial_load_included": False,
                 }
@@ -801,7 +813,7 @@ def online_pair(store, provider, receiver, source, target):
                         else None,
                         **({"exposure": exposure_audit(
                             prefix["text"], item["answer"], item["kind"]
-                        )} if prefix and store.strict else {}),
+                        )} if prefix else {}),
                         "human_trace_error": None,
                         "human_answer_exposure": None,
                     },
