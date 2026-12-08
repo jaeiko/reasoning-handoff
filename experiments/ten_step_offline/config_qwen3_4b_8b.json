@@ -1,0 +1,53 @@
+{
+  "models": [
+    "qwen3_4b",
+    "qwen3_8b"
+  ],
+  "seeds": [
+    17
+  ],
+  "steps": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10
+  ],
+  "self_steps": [
+    5
+  ],
+  "solo_conditions": [
+    "solo_steps",
+    "solo_on",
+    "solo_off"
+  ],
+  "provider_max_new_tokens": 32768,
+  "receiver_max_new_tokens": 2048,
+  "dtype": "bfloat16",
+  "sampling": {
+    "on": {
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "top_k": 20,
+      "presence_penalty": 0.0
+    },
+    "off": {
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "top_k": 20,
+      "presence_penalty": 0.0
+    }
+  },
+  "devices": {
+    "qwen3_4b": "cuda:0",
+    "qwen3_8b": "cuda:0"
+  },
+  "prompt_version": 3,
+  "answer_policy": "finite",
+  "receiver_free_generation": true
+}
