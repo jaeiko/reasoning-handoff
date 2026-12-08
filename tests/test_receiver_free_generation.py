@@ -10,7 +10,8 @@ from handoff.core import MODELS, atomic_json, digest, make_free_generation_promp
 from handoff.judgment import conditional_accuracy, export_candidates
 from handoff.plan import planned_cases
 from handoff.report import summarize
-from handoff.runner import run
+from handoff import runner
+from handoff.runner import run, validate_config
 
 ROOT = Path(__file__).parents[1]
 DATA = ROOT / "tests/fixtures/synthetic.jsonl"
@@ -18,7 +19,7 @@ FG_CONFIG = ROOT / "configs/pilot_qwen3_4b_8b_v2_fg.json"
 
 
 def _config(tmp_path, **changes):
-    config = json.loads((ROOT / "configs/pilot_qwen35_v2.json").read_text(encoding="utf-8"))
+    config = json.loads((ROOT / "configs/pilot_qwen3_4b_8b_v2.json").read_text(encoding="utf-8"))
     config.update({"receiver_free_generation": True, **changes})
     path = tmp_path / "fg.json"
     path.write_text(json.dumps(config), encoding="utf-8")
@@ -71,6 +72,11 @@ def test_free_generation_reuses_the_same_cut_inside_open_thinking(tmp_path):
         assert row["continuation"]["status"] == "complete"
         assert row["continuation"]["text"] and row["evaluation"]["answer_format_valid"]
         assert row["generation"]["answer_constraint"]["activation"] == "after_think"
+        budget = row["free_generation_budget"]
+        assert budget["requested_thought_tokens"] == 32768 == budget["effective_thought_tokens"]
+        assert row["generation"]["bounded_thinking"]["limit"] == 32768
+        assert row["continuation"]["natural_close"] is True
+        assert "full_reasoning_incomplete" not in row["evaluation"]
         assert row["exposure"] == paired["exposure"]
     mtimes = {p: p.stat().st_mtime_ns for p in (out / "records").glob("*.json")}
     run(config, DATA, out, "mock", "handoff_fg")  # resume skips saved records
@@ -79,6 +85,10 @@ def test_free_generation_reuses_the_same_cut_inside_open_thinking(tmp_path):
     summarize(out, True)
     groups = json.loads((out / "summary.json").read_text(encoding="utf-8"))["groups"]
     assert {"handoff_fg", "self_fg"} <= {g["condition"] for g in groups}
+    for group in (g for g in groups if g["condition"] in ("handoff_fg", "self_fg")):
+        assert group["fg_completed"] == 2 and group["fg_natural_close"] == 2
+        assert group["paired_vs_force_answer"]["n_questions"] == 2
+        assert group["paired_vs_force_answer_delivered"]["n_questions"] == 2
 
 
 def test_all_stage_runs_free_generation_when_enabled(tmp_path):
@@ -150,3 +160,53 @@ def test_unclosed_continuation_has_no_answer():
     closed = parse_continuation(tokenizer.encode("</think>\n\n<answer>B</answer>"), tokenizer, spec)
     assert closed["status"] == "complete" and closed["text"] == ""
     assert closed["answer_raw_text"] == "\n\n<answer>B</answer>"
+
+
+def test_thought_cap_keeps_the_answer_but_fails_the_attempt(tmp_path, monkeypatch):
+    out, config = tmp_path / "run", _config(tmp_path)
+    run(config, DATA, out, "mock", "solo")
+    run(config, DATA, out, "mock", "handoff")
+    original = runner.free_generation_budget
+
+    def tight(model, spec, prompt, requested):
+        # A context that leaves exactly 8 thought tokens after the reservations.
+        budget = original(model, spec, prompt, requested)
+        limit = budget["input_tokens"] + 64 + budget["closing_tokens"] + 8
+        return {**budget, "context_limit": limit, "effective_thought_tokens": 8}
+
+    monkeypatch.setattr(runner, "free_generation_budget", tight)
+    run(config, DATA, out, "mock", "handoff_fg")
+    free = [r for r in _rows(out).values() if r["condition"] in ("handoff_fg", "self_fg")]
+    assert len(free) == 20 and all(r["status"] == "completed" for r in free)
+    for row in free:
+        assert row["continuation"]["natural_close"] is False
+        assert row["continuation"]["termination"] == "budget" and row["continuation"]["tokens"] == 8
+        assert row["evaluation"]["correct"] is False and row["evaluation"]["full_reasoning_incomplete"]
+        assert row["evaluation"]["answer_evaluation"]["answer_format_valid"]
+    assert audit_run(out)["ok"]
+    summarize(out, True)
+    groups = json.loads((out / "summary.json").read_text(encoding="utf-8"))["groups"]
+    assert all(g["fg_thought_cap_reached"] == 2 for g in groups if g["condition"].endswith("_fg"))
+
+
+def test_context_shortfall_is_a_recorded_failure_not_a_stop(tmp_path, monkeypatch):
+    out, config = tmp_path / "run", _config(tmp_path)
+    run(config, DATA, out, "mock", "solo")
+    run(config, DATA, out, "mock", "handoff")
+    monkeypatch.setattr(runner, "context_limit", lambda model: 100)
+    run(config, DATA, out, "mock", "handoff_fg")
+    free = [r for r in _rows(out).values() if r["condition"] in ("handoff_fg", "self_fg")]
+    assert len(free) == 20
+    assert all(r["status"] == "invalid_source" and r["reason"] == "receiver_context_limit"
+               and r["evaluation"]["correct"] is False and not r.get("generation") for r in free)
+    assert audit_run(out)["ok"]
+
+
+def test_free_generation_needs_qwen3_and_finite_answers(tmp_path):
+    base = json.loads(FG_CONFIG.read_text(encoding="utf-8"))
+    validate_config(base)
+    with pytest.raises(ValueError, match="receiver_free_generation"):
+        validate_config({**base, "answer_policy": "prompt"})
+    other = json.loads((ROOT / "configs/pilot_qwen35_v2.json").read_text(encoding="utf-8"))
+    with pytest.raises(ValueError, match="receiver_free_generation"):
+        validate_config({**other, "receiver_free_generation": True})

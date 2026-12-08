@@ -7,6 +7,9 @@ from .core import digest
 # that consumes the same saved donor cut.
 FREE_GENERATION = {"handoff_fg": "handoff", "self_fg": "self"}
 OFFLINE_TRANSFER = ("handoff", "self", *FREE_GENERATION)
+# Answer positions reserved inside a free-generation request after the receiver
+# closes thinking (the finishable study's FG arm reserves the same 64).
+FG_ANSWER_TOKENS = 64
 
 
 def solo_conditions(config):

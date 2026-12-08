@@ -36,7 +36,7 @@ from .core import (
 from .contracts import answer_domain, answer_value_valid
 from .data import load_items
 from .exposure import DETECTOR_VERSION, exposure_audit
-from .plan import FREE_GENERATION, planned_cases, solo_conditions
+from .plan import FG_ANSWER_TOKENS, FREE_GENERATION, planned_cases, solo_conditions
 from .prefix_budget import LEGACY_MESSAGE, PrefixIntegrityError, prefix_budget_policy, validate_prefix_cut
 
 
@@ -74,10 +74,13 @@ def validate_config(config):
         raise ValueError("fit_context는 boolean이어야 합니다")
     if type(config.get("receiver_free_generation", False)) is not bool:
         raise ValueError("receiver_free_generation은 boolean이어야 합니다")
-    if config.get("receiver_free_generation") and not all(
-        MODELS[key].family.startswith("qwen") for key in config["models"] if key in MODELS
+    if config.get("receiver_free_generation") and (
+        config.get("answer_policy") != "finite"
+        or not all(MODELS[key].family == "qwen3" for key in config["models"] if key in MODELS)
     ):
-        raise ValueError("receiver_free_generation은 Qwen 계열 모델만 지원합니다")
+        # The answer is reserved inside the same generation (bounded thinking), which
+        # needs the finite answer grammar and Qwen3's open-thinking template.
+        raise ValueError("receiver_free_generation은 Qwen3 모델과 answer_policy=finite가 필요합니다")
     if type(config.get("nothinking_baseline", False)) is not bool:
         raise ValueError("nothinking_baseline은 boolean이어야 합니다")
     chunk = config.get("prefill_chunk_size")
@@ -366,6 +369,20 @@ def evaluation(output, item, thinking_off=True, strict=False):
     return evaluate_output(output, item, thinking_off, strict)
 
 
+def fg_evaluation(scored, item, extra, strict):
+    """Grade the answer after the receiver closed thinking.
+
+    A thought stopped by the cap is a retained failure even when the answer
+    generated after the forced close happens to be right; that prediction stays
+    in answer_evaluation for error analysis.
+    """
+    result = evaluation(scored, item, False, strict)
+    if extra["continuation"]["natural_close"]:
+        return result
+    return {**result, "correct": False if result["correct"] is not None else None,
+            "full_reasoning_incomplete": True, "answer_evaluation": result}
+
+
 def solo_key(item, key, seed, thinking):
     return ["solo_on" if thinking else "solo_off", item["id"], key, seed]
 
@@ -474,6 +491,34 @@ def offline_solos(store, selected=None):
                                     nothinking=condition == "solo_nothinking")
         finally:
             model.close()
+
+
+def context_limit(model):
+    """The loaded model's finite context (the mock backend has none of its own)."""
+    if hasattr(model, "model"):
+        config = getattr(model.model.config, "text_config", model.model.config)
+        value = getattr(config, "max_position_embeddings", None)
+    else:
+        value = 40960
+    if type(value) is not int or value < 1:
+        raise ValueError("유한한 모델 문맥 한도를 확인할 수 없습니다")
+    return value
+
+
+def free_generation_budget(model, spec, prompt, requested):
+    """Thought cap: solo ON's cap, shortened so closing and answer still fit."""
+    closing = len(model.tokenizer.encode(spec.closing, add_special_tokens=False))
+    input_tokens = len(model.tokenizer.encode(prompt, add_special_tokens=False))
+    limit = context_limit(model)
+    available = limit - input_tokens - FG_ANSWER_TOKENS - closing
+    return {
+        "requested_thought_tokens": requested,
+        "effective_thought_tokens": min(requested, available),
+        "closing_tokens": closing,
+        "answer_tokens": FG_ANSWER_TOKENS,
+        "input_tokens": input_tokens,
+        "context_limit": limit,
+    }
 
 
 def offline_handoffs(store, selected=None, *, free_generation=False):
@@ -599,22 +644,39 @@ def offline_handoffs(store, selected=None, *, free_generation=False):
                             processing_seconds += processing_before_log
                             request_started = time.perf_counter()
                             options = store.answer_kwargs(item, free_generation)
+                            max_new_tokens = store.config["receiver_max_new_tokens"]
+                            fg_budget = None
                             if free_generation:
-                                # Same new-token cap as solo ON, shortened only by the
-                                # model's context limit (prompt + prefix + continuation).
-                                options["fit_context"] = True
+                                # The continued thought gets solo ON's cap, shortened only
+                                # by the context; closing and answer are reserved in the
+                                # SAME generation, so a capped thought still yields an answer.
+                                fg_budget = free_generation_budget(
+                                    model, MODELS[receiver], prompt,
+                                    store.config["provider_max_new_tokens"],
+                                )
+                                effective = fg_budget["effective_thought_tokens"]
+                                options.pop("fit_context", None)
+                                options["thinking_budget"] = effective
+                                max_new_tokens = (effective + fg_budget["closing_tokens"]
+                                                  + FG_ANSWER_TOKENS)
                             try:
+                                if fg_budget and fg_budget["effective_thought_tokens"] < 1:
+                                    raise ContextBudgetError(
+                                        "추가 풀이와 최종 답변 예약 공간을 함께 확보할 수 없습니다"
+                                    )
                                 output = model.generate(
                                     prompt,
-                                    store.config["provider_max_new_tokens" if free_generation
-                                                 else "receiver_max_new_tokens"],
+                                    max_new_tokens,
                                     case_seed(seed, item["id"], receiver),
                                     store.config["sampling"]["on" if free_generation else "off"],
                                     **options,
                                 )
                                 receiver_request_seconds = time.perf_counter() - request_started
                             except ContextBudgetError as error:
-                                if store.config.get("source_failure_policy") != "record":
+                                # A free-generation context shortfall is a retained failure
+                                # of that condition, never a reason to stop the whole run.
+                                if (store.config.get("source_failure_policy") != "record"
+                                        and not free_generation):
                                     raise
                                 store.save(identity, {
                                     **common,
@@ -624,6 +686,7 @@ def offline_handoffs(store, selected=None, *, free_generation=False):
                                     },
                                     "reason": "receiver_context_limit",
                                     "detail": str(error),
+                                    **({"free_generation_budget": fg_budget} if fg_budget else {}),
                                     "handoff_processing_seconds": processing_seconds
                                     if store.backend != "mock" else None,
                                     "failed_receiver_request_seconds": time.perf_counter()
@@ -638,11 +701,20 @@ def offline_handoffs(store, selected=None, *, free_generation=False):
                                 )
                                 scored = {**output, "text": continuation["answer_text"],
                                           "answer_raw_text": continuation.get("answer_raw_text", "")}
-                                extra = {"continuation": {
-                                    "status": continuation["status"],
-                                    "tokens": len(continuation["ids"]),
-                                    "text": continuation["text"],
-                                }}
+                                bounded = output.get("bounded_thinking") or {}
+                                natural = bounded.get("termination") == "natural"
+                                extra = {
+                                    "free_generation_budget": fg_budget,
+                                    "continuation": {
+                                        "status": continuation["status"],
+                                        "tokens": len(continuation["ids"]),
+                                        "text": continuation["text"],
+                                        "termination": bounded.get("termination"),
+                                        "natural_close": natural,
+                                        # A cap is not a minimum: closing at once is valid.
+                                        "zero_additional_thought": not continuation["text"].strip(),
+                                    },
+                                }
                             store.save(
                                 identity,
                                 {
@@ -662,8 +734,9 @@ def offline_handoffs(store, selected=None, *, free_generation=False):
                                     if store.backend != "mock" else None,
                                     "handoff_processing_seconds": processing_seconds
                                     if store.backend != "mock" else None,
-                                    "evaluation": evaluation(scored, item, not free_generation,
-                                                             strict=store.strict),
+                                    "evaluation": fg_evaluation(scored, item, extra, store.strict)
+                                    if free_generation
+                                    else evaluation(scored, item, strict=store.strict),
                                     "gold_surface_match": exposure_flag(
                                         prefix, item["answer"], item["kind"]
                                     ),

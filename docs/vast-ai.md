@@ -67,9 +67,15 @@ The default config `configs/pilot_qwen3_4b_8b_v2_fg.json` is `pilot_qwen3_4b_8b_
 | Condition | Receiver prompt | Generation |
 |---|---|---|
 | `handoff` / `self` (unchanged) | prefix inside a **closed** thinking block, thinking OFF | at most `receiver_max_new_tokens` (2048) |
-| `handoff_fg` / `self_fg` | thinking ON, the **same** saved cut inside an **open** thinking block; nothing appended after it | sampling `on`, at most `provider_max_new_tokens` (32768) new tokens, shortened only by the model's context limit |
+| `handoff_fg` / `self_fg` | thinking ON, the **same** saved cut inside an **open** thinking block; nothing appended after it | sampling `on`; the continued thought gets at most `provider_max_new_tokens` (32768), shortened only by the context limit. The closing tag and 64 answer tokens are reserved in the same request. |
 
-Each `_fg` record points to the same solo donor record (`source_record_digest`) and stores the same `prefix` as its force-answer pair. It also stores the continued thought (`continuation`) and grades only the answer after the receiver closes thinking. A receiver that never closes thinking is an incomplete failure, not a retry. Exposure candidates are shared: one judgment of a prefix covers both receivers.
+Each `_fg` record points to the same solo donor record (`source_record_digest`) and stores the same `prefix` as its force-answer pair. It also stores the continued thought (`continuation`) and the budget (`free_generation_budget`). These rules follow the finishable study's FG arm (`grounded-finish-handoff`):
+
+- **Answer reservation.** Because the answer has room reserved, every request ends with an answer. If the thought reaches its cap, the thinking block is closed there and the answer is generated.
+- **Cap reached = failure.** Such an attempt is scored as wrong (`full_reasoning_incomplete`). Its answer stays in `evaluation.answer_evaluation` for error analysis. Natural closure with zero added thought is valid.
+- **Context shortfall.** If the prompt and prefix leave no room for thought plus the answer, the condition is recorded as `invalid_source` / `receiver_context_limit`. It stays in the denominator and the run continues.
+- **Exposure.** The exposure detector (v6) runs on the transferred prefix. That prefix is identical to the force-answer pair's, so candidates are shared: one judgment covers both receivers.
+- **Summary.** Each `_fg` group adds `paired_vs_force_answer`: same items, seed, receiver and cut, all attempts. It also adds `paired_vs_force_answer_delivered` (both requests completed). Both sit next to `fg_natural_close`, `fg_thought_cap_reached`, `fg_context_unavailable`, `fg_zero_additional_thought` and the added-thought token counts.
 
 Free generation is thinking ON with up to 32k tokens, so this stage takes about as long as the solo stage or longer. To run the old force-answer-only design, pass the old config and its own label: `bash scripts/vast_run.sh 100 vast_qwen3_4b_8b_logiqa100 configs/pilot_qwen3_4b_8b_v2.json`.
 
