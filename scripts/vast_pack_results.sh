@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-label="${1:-vast_qwen3_4b_8b_logiqa100}"
+label="${1:-vast_qwen3_4b_8b_logiqa100_fg}"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 out="results/${label}-${stamp}.tar.gz"
 mkdir -p results

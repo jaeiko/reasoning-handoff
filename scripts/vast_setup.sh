@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-config="${1:-configs/pilot_qwen3_4b_8b_v2.json}"
+config="${1:-configs/pilot_qwen3_4b_8b_v2_fg.json}"
 export HF_HOME="${HF_HOME:-/workspace/.hf}"
 mkdir -p "$HF_HOME"
 

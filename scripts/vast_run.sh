@@ -9,8 +9,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 n="${1:-100}"
-label="${2:-vast_qwen3_4b_8b_logiqa${n}}"
-config="${3:-configs/pilot_qwen3_4b_8b_v2.json}"
+label="${2:-vast_qwen3_4b_8b_logiqa${n}_fg}"
+# Default: force answer plus receiver free generation (handoff_fg / self_fg) offline.
+config="${3:-configs/pilot_qwen3_4b_8b_v2_fg.json}"
 export HF_HOME="${HF_HOME:-/workspace/.hf}"
 mkdir -p runs data
 # shellcheck disable=SC1091

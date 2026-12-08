@@ -60,7 +60,7 @@ def summarize_prefix_budgets(records, boundary):
     source = {"checked": 0, "partial": 0, "over_budget": 0, "partial_over_budget": 0}
     receivers = {
         name: {"checked": 0, "partial": 0, "over_budget": 0, "partial_over_budget": 0}
-        for name in ("handoff", "self")
+        for name in ("handoff", "self", "handoff_fg", "self_fg")
     }
     def source_key(row, model_field):
         # Bad JSON field types must be reported by audit, not crash this summary.
@@ -122,7 +122,7 @@ def summarize_prefix_budgets(records, boundary):
                         unverifiable += 1
                         continue
                     add(source, row, cut, len(ids), ratio, "source_cut")
-        elif row.get("condition") in ("handoff", "self") and row.get("status") == "completed":
+        elif row.get("condition") in ("handoff", "self", "handoff_fg", "self_fg") and row.get("status") == "completed":
             donor = by_source.get(source_key(row, "provider"), {})
             trace = donor.get("trace")
             ids = trace.get("ids") if isinstance(trace, dict) else None

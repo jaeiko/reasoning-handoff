@@ -26,7 +26,9 @@ from .core import (
     digest,
     evaluate_output,
     exposure_flag,
+    make_free_generation_prompt,
     make_prompt,
+    parse_continuation,
     parse_trace,
     question_prompt,
     read_json,
@@ -34,7 +36,7 @@ from .core import (
 from .contracts import answer_domain, answer_value_valid
 from .data import load_items
 from .exposure import DETECTOR_VERSION, exposure_audit
-from .plan import planned_cases, solo_conditions
+from .plan import FREE_GENERATION, planned_cases, solo_conditions
 from .prefix_budget import LEGACY_MESSAGE, PrefixIntegrityError, prefix_budget_policy, validate_prefix_cut
 
 
@@ -55,6 +57,7 @@ def validate_config(config):
     optional = {
         "prompt_version", "answer_policy", "model_pair_policy",
         "source_failure_policy", "fit_context", "prefill_chunk_size", "nothinking_baseline",
+        "receiver_free_generation",
     }
     if not required <= set(config) or set(config) - required - optional:
         raise ValueError(
@@ -69,6 +72,12 @@ def validate_config(config):
         raise ValueError("source_failure_policy는 abort 또는 record")
     if type(config.get("fit_context", False)) is not bool:
         raise ValueError("fit_context는 boolean이어야 합니다")
+    if type(config.get("receiver_free_generation", False)) is not bool:
+        raise ValueError("receiver_free_generation은 boolean이어야 합니다")
+    if config.get("receiver_free_generation") and not all(
+        MODELS[key].family.startswith("qwen") for key in config["models"] if key in MODELS
+    ):
+        raise ValueError("receiver_free_generation은 Qwen 계열 모델만 지원합니다")
     if type(config.get("nothinking_baseline", False)) is not bool:
         raise ValueError("nothinking_baseline은 boolean이어야 합니다")
     chunk = config.get("prefill_chunk_size")
@@ -467,15 +476,26 @@ def offline_solos(store, selected=None):
             model.close()
 
 
-def offline_handoffs(store, selected=None):
+def offline_handoffs(store, selected=None, *, free_generation=False):
+    """Offline receivers on saved donor cuts.
+
+    free_generation=False: the prefix is a closed trace and the receiver answers
+    with thinking OFF (force answer). free_generation=True: the same cut opens the
+    receiver's thinking block and the receiver continues until it closes thinking
+    itself or reaches its token/context limit (conditions handoff_fg / self_fg).
+    """
     # 제공 모델의 가중치는 필요 없다. 저장된 원래 토큰 경계와 prefix를 재사용한다.
+    if free_generation and not store.config.get("receiver_free_generation"):
+        raise ValueError("receiver_free_generation이 켜진 설정에서만 free generation을 실행합니다")
+    kinds = tuple(FREE_GENERATION) if free_generation else ("handoff", "self")
+    suffix = "_fg" if free_generation else ""
     tokenizers = {}
     for receiver in selected or store.config["models"]:
         planned = planned_cases(store.config, store.items).values()
         targets = [
             r
             for r in planned
-            if r["receiver"] == receiver and r["condition"] in ("handoff", "self")
+            if r["receiver"] == receiver and r["condition"] in kinds
         ]
         if all(store.get(r["key"]) for r in targets):
             continue
@@ -504,7 +524,7 @@ def offline_handoffs(store, selected=None):
                             )
                         for ratio in ratios:
                             processing_started = time.perf_counter()
-                            condition = "self" if provider == receiver else "handoff"
+                            condition = ("self" if provider == receiver else "handoff") + suffix
                             identity = [condition, item["id"], provider, receiver, seed, ratio]
                             if store.get(identity):
                                 continue
@@ -517,7 +537,7 @@ def offline_handoffs(store, selected=None):
                                 "seed": seed,
                                 "ratio": ratio,
                                 **judgment_fields(item, provider, receiver),
-                                "receiver_thinking": False,
+                                "receiver_thinking": free_generation,
                                 "timing_regime": "offline_cached_prefix",
                                 "source_record_key": source["key"],
                                 "source_record_digest": digest(source),
@@ -562,24 +582,35 @@ def offline_handoffs(store, selected=None):
                             store.event("request_started", key=identity,
                                         prompt_version=store.config.get("prompt_version", 1))
                             prompt_started = time.perf_counter()
-                            prompt = make_prompt(
-                                model.tokenizer,
-                                MODELS[receiver],
-                                store.question(item),
-                                False,
-                                prefix,
-                            )
+                            if free_generation:
+                                prompt = make_free_generation_prompt(
+                                    model.tokenizer, MODELS[receiver], store.question(item), prefix,
+                                )
+                            else:
+                                prompt = make_prompt(
+                                    model.tokenizer,
+                                    MODELS[receiver],
+                                    store.question(item),
+                                    False,
+                                    prefix,
+                                )
                             # Durable event logging is outside the request measurement.
                             processing_seconds = time.perf_counter() - prompt_started
                             processing_seconds += processing_before_log
                             request_started = time.perf_counter()
+                            options = store.answer_kwargs(item, free_generation)
+                            if free_generation:
+                                # Same new-token cap as solo ON, shortened only by the
+                                # model's context limit (prompt + prefix + continuation).
+                                options["fit_context"] = True
                             try:
                                 output = model.generate(
                                     prompt,
-                                    store.config["receiver_max_new_tokens"],
+                                    store.config["provider_max_new_tokens" if free_generation
+                                                 else "receiver_max_new_tokens"],
                                     case_seed(seed, item["id"], receiver),
-                                    store.config["sampling"]["off"],
-                                    **store.answer_kwargs(item, False),
+                                    store.config["sampling"]["on" if free_generation else "off"],
+                                    **options,
                                 )
                                 receiver_request_seconds = time.perf_counter() - request_started
                             except ContextBudgetError as error:
@@ -599,10 +630,24 @@ def offline_handoffs(store, selected=None):
                                     - request_started if store.backend != "mock" else None,
                                 })
                                 continue
+                            scored = output
+                            extra = {}
+                            if free_generation:
+                                continuation = parse_continuation(
+                                    output["ids"], model.tokenizer, MODELS[receiver]
+                                )
+                                scored = {**output, "text": continuation["answer_text"],
+                                          "answer_raw_text": continuation.get("answer_raw_text", "")}
+                                extra = {"continuation": {
+                                    "status": continuation["status"],
+                                    "tokens": len(continuation["ids"]),
+                                    "text": continuation["text"],
+                                }}
                             store.save(
                                 identity,
                                 {
                                     **common,
+                                    **extra,
                                     "status": "completed",
                                     "prompt": prompt,
                                     "prefix": cut,
@@ -617,7 +662,8 @@ def offline_handoffs(store, selected=None):
                                     if store.backend != "mock" else None,
                                     "handoff_processing_seconds": processing_seconds
                                     if store.backend != "mock" else None,
-                                    "evaluation": evaluation(output, item, strict=store.strict),
+                                    "evaluation": evaluation(scored, item, not free_generation,
+                                                             strict=store.strict),
                                     "gold_surface_match": exposure_flag(
                                         prefix, item["answer"], item["kind"]
                                     ),
@@ -820,16 +866,21 @@ def online_pair(store, provider, receiver, source, target):
                 )
 
 
+STAGES = ("all", "solo", "handoff", "handoff_fg", "online")
+
+
 def run(config_path, data_path, output, backend, stage, model=None, provider=None, receiver=None,
         *, both_directions=False, allow_legacy_boundary=False):
     config = validate_config(read_json(config_path))
-    if backend not in ("mock", "transformers") or stage not in ("all", "solo", "handoff", "online"):
+    if backend not in ("mock", "transformers") or stage not in STAGES:
         raise ValueError("지원하지 않는 backend 또는 stage")
     policy = prefix_budget_policy(
         config, online=stage == "online", allow_legacy_boundary=allow_legacy_boundary,
     )
     if not policy["ready"]:
         raise ValueError(LEGACY_MESSAGE)
+    if stage == "handoff_fg" and not config.get("receiver_free_generation"):
+        raise ValueError("handoff_fg 단계에는 receiver_free_generation: true 설정이 필요합니다")
     pairs = ()
     if stage == "online":
         if both_directions:
@@ -887,14 +938,16 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
             store.register_plan(pairs)
             if stage in ("solo", "all"):
                 offline_solos(store, [model] if model else None)
-            if store.strict and stage in ("solo", "handoff", "all"):
+            if store.strict and stage in ("solo", "handoff", "handoff_fg", "all"):
                 from .readiness import check_solo
 
                 readiness = check_solo(output, allow_legacy_boundary=allow_legacy_boundary)
-                if stage in ("handoff", "all") and not readiness["ready_for_handoff"]:
+                if stage in ("handoff", "handoff_fg", "all") and not readiness["ready_for_handoff"]:
                     raise ValueError("solo 준비 검사 실패. solo_readiness.json을 확인하세요")
             if stage in ("handoff", "all"):
                 offline_handoffs(store, [model] if model else None)
+            if stage == "handoff_fg" or (stage == "all" and config.get("receiver_free_generation")):
+                offline_handoffs(store, [model] if model else None, free_generation=True)
             if stage == "online":
                 _run_online_pairs(store, pairs)
             from .audit import audit_run

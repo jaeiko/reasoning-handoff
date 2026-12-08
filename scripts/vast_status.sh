@@ -4,7 +4,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-label="${1:-vast_qwen3_4b_8b_logiqa100}"
+label="${1:-vast_qwen3_4b_8b_logiqa100_fg}"
 for part in all offline online; do
   pidfile="runs/${label}.${part}.pid"
   [[ -f "$pidfile" ]] || continue

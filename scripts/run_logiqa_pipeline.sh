@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LogiQA pilot end to end: fixed items -> solo -> handoff -> online (both directions) -> audit/summary
+# LogiQA pilot end to end: fixed items -> solo -> handoff [-> handoff_fg] -> online (both directions) -> audit/summary
 # -> exposure judgment candidates (v6 detector output only; judging happens offline).
 # Usage: bash scripts/run_logiqa_pipeline.sh <config.json> <label> [items=10] [part=all|offline|online]
 # offline (solo -> handoff) and online write separate run folders and do not depend on each other,
@@ -49,6 +49,10 @@ dirs=()
 if [[ "$part" != online ]]; then
   step run --config "$config" --data "$data" --output "$offline" --stage solo
   step run --config "$config" --data "$data" --output "$offline" --stage handoff
+  # Receiver free generation on the very same saved donor cuts (handoff_fg / self_fg).
+  if "$py" -c 'import json,sys; raise SystemExit(not json.load(open(sys.argv[1])).get("receiver_free_generation"))' "$config"; then
+    step run --config "$config" --data "$data" --output "$offline" --stage handoff_fg
+  fi
   dirs+=("$offline")
 fi
 if [[ "$part" != offline ]]; then

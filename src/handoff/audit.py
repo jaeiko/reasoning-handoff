@@ -21,6 +21,7 @@ from .core import (
 from .contracts import answer_domain, constraint_metadata
 from .data import load_items
 from .exposure import exposure_audit
+from .plan import FREE_GENERATION, OFFLINE_TRANSFER
 from .prefix_budget import BOUNDED_BOUNDARIES, LEGACY_MESSAGE, summarize_prefix_budgets
 from .reuse import audit_solo_reuse
 
@@ -39,6 +40,19 @@ def trace_from_raw(raw, prompt, spec, *, allow_empty=False):
     if (not trace.strip() and not allow_empty) or any(marker in trace for marker in CONTROL_MARKERS):
         return None, None
     return trace, body[end + len(spec.closing) :] if end >= 0 else None
+
+
+def continuation_from_raw(raw, spec):
+    """Free generation starts inside the open thinking block: no opening tag.
+
+    Returns (continued thought, answer suffix); the suffix is None when thinking
+    never closed or the thought holds control markers.
+    """
+    end = raw.find(spec.closing)
+    trace = raw[:end] if end >= 0 else raw
+    if end < 0 or any(marker in trace for marker in CONTROL_MARKERS):
+        return trace, None
+    return trace, raw[end + len(spec.closing):]
 
 
 def audit_run(directory, *, data_path=None, output=None, require_complete=True):
@@ -147,7 +161,7 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                 timing_fields = []
                 if row["condition"] in ("solo_on", "solo_off", "solo_nothinking"):
                     timing_fields = ["solo_request_seconds", "solo_prompt_seconds", "trace_parse_seconds"]
-                elif row["condition"] in ("handoff", "self"):
+                elif row["condition"] in OFFLINE_TRANSFER:
                     timing_fields = ["handoff_processing_seconds"]
                     if row["status"] == "completed":
                         timing_fields.append("receiver_request_seconds")
@@ -168,7 +182,8 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
             if item["dataset"] != row["dataset"]:
                 issue("dataset", "원본 문항과 기록의 dataset이 다릅니다", path)
             spec = ModelSpec(**manifest["models"][row["receiver"]])
-            on = row["condition"] in ("solo_on", "online_solo_on")
+            free = row["condition"] in FREE_GENERATION
+            on = row["condition"] in ("solo_on", "online_solo_on") or free
             if row["status"] == "invalid_source":
                 counts["invalid_source_records"] += 1
                 expected = None if item["kind"] == "olympiad" else False
@@ -201,7 +216,7 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                     issue("solo_off_prefill", "Qwen 단독 OFF의 빈 thinking 블록이 다릅니다", path)
                 if len(gen["ids"]) != gen["output_tokens"]:
                     issue("output_tokens", "실제 토큰 ID 개수와 출력 길이가 다릅니다", path)
-                if manifest["config"].get("fit_context") and not manifest["synthetic"]:
+                if (manifest["config"].get("fit_context") or free) and not manifest["synthetic"]:
                     budget = gen.get("token_budget", {})
                     requested = manifest["config"][
                         "provider_max_new_tokens" if on else "receiver_max_new_tokens"
@@ -224,10 +239,18 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                     issue("token_ids", "유효하지 않은 생성 토큰 ID입니다", path)
                 if manifest["synthetic"] and MockTokenizer().decode(gen["ids"]) != raw:
                     issue("mock_decode", "모의 생성 토큰과 원문이 다릅니다", path)
-                trace, suffix = trace_from_raw(
-                    raw, prompt, spec,
-                    allow_empty=manifest["config"].get("source_failure_policy") == "record",
-                ) if on else (None, raw)
+                if free:
+                    trace, suffix = continuation_from_raw(raw, spec)
+                    saved = row.get("continuation") or {}
+                    status = "complete" if suffix is not None else (
+                        "unclosed" if spec.closing not in raw else "invalid_trace")
+                    if saved.get("text") != trace or saved.get("status") != status:
+                        issue("continuation", "저장된 이어 쓴 thinking이 생성 원문과 다릅니다", path)
+                else:
+                    trace, suffix = trace_from_raw(
+                        raw, prompt, spec,
+                        allow_empty=manifest["config"].get("source_failure_policy") == "record",
+                    ) if on else (None, raw)
                 actual_answer = extract_answer(suffix) if suffix is not None else None
                 expected = score(actual_answer, item["answer"], item["kind"])
                 if prompt_version >= 2:
@@ -301,7 +324,7 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                 "kind" in row and row["kind"] != item["kind"]
             ):
                 issue("judgment_fields", "기록의 정답/문항 유형이 문항 스냅샷과 다릅니다", path)
-            if row["condition"] in ("handoff", "self"):
+            if row["condition"] in OFFLINE_TRANSFER:
                 source_key = ["solo_on", row["item_id"], row["provider"], row["seed"]]
                 source = records.get(digest(source_key))
                 if source is None:
@@ -338,8 +361,7 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                         )
 
             if row["status"] == "completed" and row["condition"] in (
-                "handoff",
-                "self",
+                *OFFLINE_TRANSFER,
                 "online_handoff",
             ):
                 prefix = row["prefix"]
@@ -363,7 +385,9 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
                             "온라인 prefix가 해당 제공 생성 원문의 앞부분과 다릅니다",
                             path,
                         )
-                if spec.family.startswith("qwen"):
+                if free:
+                    suffix = spec.opening + "\n" + prefix["text"]
+                elif spec.family.startswith("qwen"):
                     suffix = spec.opening + "\n" + prefix["text"] + "\n" + spec.closing + "\n\n"
                 else:
                     suffix = spec.opening + prefix["text"] + spec.closing

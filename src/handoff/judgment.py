@@ -15,12 +15,13 @@ from pathlib import Path
 
 from .core import atomic_json, digest, read_json
 from .exposure import DETECTOR_VERSION, exposure_audit
+from .plan import FREE_GENERATION
 from .report import group_key
 
 CANDIDATE_SCHEMA_VERSION = 1
 JUDGMENTS = ("exposed", "not_exposed", "ambiguous")
 # Conditions whose receiver saw a transferred (closed) trace prefix.
-TRANSFER_CONDITIONS = ("handoff", "self", "online_handoff")
+TRANSFER_CONDITIONS = ("handoff", "self", "online_handoff", *FREE_GENERATION)
 SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
 CONTEXT_CAP = 800
 
@@ -97,6 +98,16 @@ def record_exposure(row, items):
     return gold, kind, exposure_audit(text, gold, kind), f"recomputed_v{DETECTOR_VERSION}"
 
 
+def candidate_id(row):
+    """Free-generation records reuse the candidate of their force-answer pair.
+
+    Both consume the very same saved donor cut, so one human judgment of that
+    prefix applies to both receivers.
+    """
+    paired = FREE_GENERATION.get(row["condition"])
+    return digest([paired, *row["key"][1:]] if paired else row["key"])
+
+
 def candidate_row(directory, row, items):
     gold, kind, exposure, source = record_exposure(row, items)
     if exposure is None or not (exposure["gold_surface_match"] or exposure["gold_selection_candidate"]):
@@ -108,7 +119,7 @@ def candidate_row(directory, row, items):
     item = items.get(row["item_id"], {})
     return {
         "candidate_schema_version": CANDIDATE_SCHEMA_VERSION,
-        "candidate_id": digest(row["key"]),
+        "candidate_id": candidate_id(row),
         "record_path": f"records/{digest(row['key'])}.json",
         "key": row["key"],
         "item_id": row["item_id"],
@@ -144,11 +155,15 @@ def export_candidates(directory, output=None):
     directory = Path(directory)
     _, rows = load_records(directory)
     items = _items(directory)
-    candidates = [
-        c for c in (candidate_row(directory, r, items)
-                    for r in rows if r["condition"] in TRANSFER_CONDITIONS)
-        if c is not None
-    ]
+    candidates, seen = [], set()
+    # Force-answer rows first, so a free-generation row only adds a candidate when
+    # its paired prefix has none (e.g. the force-answer request failed).
+    for r in sorted((r for r in rows if r["condition"] in TRANSFER_CONDITIONS),
+                    key=lambda r: r["condition"] in FREE_GENERATION):
+        c = candidate_row(directory, r, items)
+        if c is not None and c["candidate_id"] not in seen:
+            seen.add(c["candidate_id"])
+            candidates.append(c)
     candidates.sort(key=lambda c: (c["dataset"], c["condition"], str(c["provider"]),
                                    c["receiver"], str(c["ratio"]), str(c["budget"]),
                                    c["item_id"], str(c["seed"])))
@@ -222,7 +237,7 @@ def conditional_accuracy(directory, judgments_path=None, output=None):
                 continue
             if not (exposure["gold_surface_match"] or exposure["gold_selection_candidate"]):
                 continue
-            cid = digest(row["key"])
+            cid = candidate_id(row)
             candidate_ids.add(cid)
             counts["selection_candidates" if exposure["gold_selection_candidate"] else "mention_only"] += 1
             verdict = judgments.get(cid)
@@ -236,8 +251,8 @@ def conditional_accuracy(directory, judgments_path=None, output=None):
                                   "condition": condition, "provider": provider,
                                   "receiver": receiver, "ratio": ratio, "budget": budget,
                                   "note": verdict["note"]})
-        kept = [r for r in records if digest(r["key"]) not in exposed]
-        kept_strict = [r for r in kept if digest(r["key"]) not in ambiguous_ids]
+        kept = [r for r in records if candidate_id(r) not in exposed]
+        kept_strict = [r for r in kept if candidate_id(r) not in ambiguous_ids]
         complete = not pending
         result_groups.append({
             **base,

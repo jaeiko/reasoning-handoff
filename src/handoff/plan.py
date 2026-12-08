@@ -2,6 +2,12 @@
 
 from .core import digest
 
+# Offline receivers that continue the transferred prefix inside an open thinking
+# block (free generation), paired with the closed-trace (force-answer) condition
+# that consumes the same saved donor cut.
+FREE_GENERATION = {"handoff_fg": "handoff", "self_fg": "self"}
+OFFLINE_TRANSFER = ("handoff", "self", *FREE_GENERATION)
+
 
 def solo_conditions(config):
     if config.get("nothinking_baseline"):
@@ -51,15 +57,19 @@ def planned_cases(config, items, provider=None, receiver=None):
                 for source in config["models"]:
                     condition = "self" if source == target else "handoff"
                     ratios = config["self_ratios"] if source == target else config["ratios"]
-                    for ratio in ratios:
-                        cases.append(
-                            {
-                                **base,
-                                "condition": condition,
-                                "provider": source,
-                                "receiver": target,
-                                "ratio": ratio,
-                                "key": [condition, item["id"], source, target, seed, ratio],
-                            }
-                        )
+                    kinds = [condition] + (
+                        [condition + "_fg"] if config.get("receiver_free_generation") else []
+                    )
+                    for kind in kinds:
+                        for ratio in ratios:
+                            cases.append(
+                                {
+                                    **base,
+                                    "condition": kind,
+                                    "provider": source,
+                                    "receiver": target,
+                                    "ratio": ratio,
+                                    "key": [kind, item["id"], source, target, seed, ratio],
+                                }
+                            )
     return {digest(row["key"]): row for row in cases}

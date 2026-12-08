@@ -39,7 +39,8 @@ def main(argv=None):
     execution.add_argument("--data", required=True)
     execution.add_argument("--output", required=True)
     execution.add_argument("--backend", choices=["mock", "transformers"], default="transformers")
-    execution.add_argument("--stage", choices=["all", "solo", "handoff", "online"], default="all")
+    execution.add_argument("--stage", choices=["all", "solo", "handoff", "handoff_fg", "online"],
+                           default="all", help="handoff_fg: 같은 prefix로 thinking을 이어 쓰는 수신 free generation")
     execution.add_argument("--model", choices=MODELS)
     execution.add_argument("--provider", choices=MODELS)
     execution.add_argument("--receiver", choices=MODELS)

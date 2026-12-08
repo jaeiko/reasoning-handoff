@@ -37,9 +37,9 @@ This installs uv, git and tmux if they are missing. It creates `.venv` with Pyth
 ## 4. Run
 
 ```bash
-bash scripts/vast_run.sh            # 100 items, label vast_qwen3_4b_8b_logiqa100
+bash scripts/vast_run.sh            # 100 items, label vast_qwen3_4b_8b_logiqa100_fg
 bash scripts/vast_status.sh         # progress (records / planned), GPU use
-tail -f runs/vast_qwen3_4b_8b_logiqa100.log
+tail -f runs/vast_qwen3_4b_8b_logiqa100_fg.offline.log
 ```
 
 The run is detached (`setsid nohup`), so closing SSH does not stop it.
@@ -50,14 +50,30 @@ Steps:
 
 1. Prepare the data: the same seeded 100 LogiQA dev items as the local run.
 2. Solo: 400 records.
-3. Offline handoff and self: 1000 records.
-4. Online in both directions with both models resident: 1000 records.
-5. Audit and summarize.
-6. `export-candidates` and `conditional-accuracy`. Without judgments, every group with candidates is `pending_judgment`.
+3. Offline handoff and self (force answer): 1000 records.
+4. Offline receiver free generation (`handoff_fg`, `self_fg`): 1000 records on the very same saved donor cuts. See below.
+5. Online in both directions with both models resident: 1000 records.
+6. Audit and summarize.
+7. `export-candidates` and `conditional-accuracy`. Without judgments, every group with candidates is `pending_judgment`.
 
 Each log ends with `=== DONE` or `=== FAILED`.
 
 If the run fails or the instance restarts, run `bash scripts/vast_run.sh` again. Saved records are skipped. Resume on the same GPU split. The run fingerprint includes the GPU, so a **different** instance needs a new label: `bash scripts/vast_run.sh 100 vast_..._b`.
+
+### Receiver free generation
+
+The default config `configs/pilot_qwen3_4b_8b_v2_fg.json` is `pilot_qwen3_4b_8b_v2.json` plus `"receiver_free_generation": true`. It adds two offline conditions next to the force-answer `handoff` and `self`:
+
+| Condition | Receiver prompt | Generation |
+|---|---|---|
+| `handoff` / `self` (unchanged) | prefix inside a **closed** thinking block, thinking OFF | at most `receiver_max_new_tokens` (2048) |
+| `handoff_fg` / `self_fg` | thinking ON, the **same** saved cut inside an **open** thinking block; nothing appended after it | sampling `on`, at most `provider_max_new_tokens` (32768) new tokens, shortened only by the model's context limit |
+
+Each `_fg` record points to the same solo donor record (`source_record_digest`) and stores the same `prefix` as its force-answer pair. It also stores the continued thought (`continuation`) and grades only the answer after the receiver closes thinking. A receiver that never closes thinking is an incomplete failure, not a retry. Exposure candidates are shared: one judgment of a prefix covers both receivers.
+
+Free generation is thinking ON with up to 32k tokens, so this stage takes about as long as the solo stage or longer. To run the old force-answer-only design, pass the old config and its own label: `bash scripts/vast_run.sh 100 vast_qwen3_4b_8b_logiqa100 configs/pilot_qwen3_4b_8b_v2.json`.
+
+The code change alters the run fingerprint. A folder started with earlier code cannot be resumed with this code; use a new label (the default label now ends in `_fg`).
 
 ## 5. Download, then destroy
 

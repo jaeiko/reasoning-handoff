@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .audit import audit_run, trace_from_raw
 from .core import ModelSpec, atomic_json, digest, read_json
-from .plan import planned_cases, solo_conditions
+from .plan import OFFLINE_TRANSFER, planned_cases, solo_conditions
 
 
 def paired_bootstrap(differences, repetitions=5000, seed=1729):
@@ -247,7 +247,7 @@ def summarize(directory, allow_synthetic=False):
             "accuracy": accuracy_unfiltered,
             "accuracy_unfiltered": accuracy_unfiltered,
             "accuracy_excluding_gold_surface_match": (accuracy_filtered if condition in (
-                "handoff", "self", "online_handoff") else None),
+                *OFFLINE_TRANSFER, "online_handoff") else None),
             # 완료 기록만 집계. invalid_source 기록은 생성이 없으므로 율 계산에서 제외한다.
             "strict_answer_only_rate": statistics.mean(
                 r["evaluation"].get("strict_answer_only", False)
@@ -347,7 +347,7 @@ def summarize(directory, allow_synthetic=False):
             if r.get("generation", {}).get("peak_allocated_bytes") is not None
         ]
         row["max_receiver_device_peak_allocated_bytes"] = max(memory) if memory else None
-        if condition in ("handoff", "self"):
+        if condition in OFFLINE_TRANSFER:
             sources = [
                 rows_by_key.get(("solo_on", record["item_id"], provider, record["seed"]), {})
                 .get("generation", {})
@@ -424,7 +424,7 @@ def summarize(directory, allow_synthetic=False):
             for r in prefixes
         )
         row["prefix_budget_ok"] = row["prefix_budget_exceeded"] == 0 if prefixes else None
-        if condition in ("handoff", "self", "online_handoff") and not ungraded and complete_group:
+        if condition in (*OFFLINE_TRANSFER, "online_handoff") and not ungraded and complete_group:
             for solo in solo_conditions(manifest["config"]):
                 baseline_key = (
                     dataset,
