@@ -59,3 +59,9 @@ def test_other_option_selection_is_not_gold_exposure():
 def test_first_selection_wins():
     text = "First pass done. C is correct. Then later, the answer is C."
     assert cut(text)["cut_char"] == len("First pass done. ")
+
+
+def test_undecided_pairs_and_membership_are_not_selection():
+    assert cut("So the correct answer would be C or D. Let me check.")["action"] == "keep"
+    text = "Looking at the options, male catheters are longer than female catheters is one of them (option C)."
+    assert cut(text)["action"] == "keep"

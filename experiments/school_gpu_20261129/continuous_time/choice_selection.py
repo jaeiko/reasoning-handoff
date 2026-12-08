@@ -19,14 +19,15 @@ POLICY = "choice_selection_v1"
 
 _REF = r"(?:(?:option|choice|answer)\s+)?(?:\*\*)?\(?{label}\)?(?:\*\*)?"
 _GOOD = (r"(?:the\s+)?(?:(?:most\s+)?(?:correct|right|best|accurate|appropriate|likely|valid|true)"
-         r"(?:\s+(?:answer|option|choice|one|statement))?|answer|one)")
+         r"(?:\s+(?:answer|option|choice|one|statement))?|answer)")
 _NEG = re.compile(r"\b(?:not|n't|never|no\s+longer|incorrect|wrong|unlikely|false)\b", re.I)
 _HEDGE = re.compile(r"\b(?:if|whether|unless|suppose|assuming|maybe|might|could|or\s+is)\b", re.I)
 
 
 def _label_patterns(label):
     ref = _REF.format(label=re.escape(label))
-    lab = r"(?<![\w'’])" + ref + r"(?![\w'’])"
+    # "A or C" is still undecided, so a label joined to another label is not a selection.
+    lab = r"(?<![\w'’])" + ref + r"(?![\w'’])(?!\s*(?:or|and|/)\s*(?:option\s+)?\(?[A-Z]\b)"
     return (
         ("answer_tag", r"<answer>\s*\(?" + re.escape(label) + r"\)?(?![\w])"),
         ("boxed", r"\\boxed\s*\{\s*(?:\\(?:text|mathrm)\s*\{\s*)?\(?" + re.escape(label) + r"\)?\s*\}"),
@@ -62,7 +63,7 @@ def options(question):
 
 
 def sentence_start(text, index):
-    """Start of the sentence containing ``index`` (after ., !, ? followed by space, or a newline)."""
+    """Start of the sentence containing index (after ., !, ? followed by space, or a newline)."""
     best = 0
     for match in re.finditer(r"(?:[.!?](?:\*\*)?[\"”')\]]*\s+|\n+)", text[:index]):
         best = match.end()
@@ -77,7 +78,7 @@ def _sentence(text, index):
 
 
 def selections(text, gold, question=""):
-    """Every gold commitment in ``text`` with its sentence span. Labels are upper case."""
+    """Every gold commitment in text with its sentence span. Labels are upper case."""
     gold = str(gold).strip().strip("()")
     found = []
     patterns = list(_label_patterns(gold))
@@ -105,7 +106,7 @@ def selections(text, gold, question=""):
 
 
 def _ci_keywords(expression):
-    """Fold case for the whole pattern; ``_label_is_upper`` re-checks the label afterwards."""
+    """Fold case for the whole pattern; _label_is_upper re-checks the label afterwards."""
     return r"(?i:" + expression + r")"
 
 
