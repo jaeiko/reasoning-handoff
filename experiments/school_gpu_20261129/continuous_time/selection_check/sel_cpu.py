@@ -12,21 +12,24 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 torch.set_num_threads(int(os.environ.get('THREADS', '6')))
 REPO = {'qwen3_4b': ('Qwen/Qwen3-4B', '1cfa9a7208912126459214e8b04321603b3df60c'),
         'qwen3_8b': ('Qwen/Qwen3-8B', 'b968826d9c46dd6066d109eabc6255188de91218')}
-OUT = 'claude-check/sel_cpu.jsonl'
+OUT = os.environ.get('OUT', 'claude-check/sel_cpu.jsonl')
 done = set()
 if os.path.exists(OUT):
     for line in open(OUT):
         r = json.loads(line); done.add((r['pair'], r['variant']))
-reqs = [json.loads(l) for l in open('claude-check/sel_requests.jsonl')]
+reqs = [json.loads(l) for l in open(os.environ.get('REQ', 'claude-check/sel_requests.jsonl'))]
 log = open('claude-check/sel_cpu.log', 'a')
 def L(*a):
     print(time.strftime('%H:%M:%S'), *a, file=log, flush=True)
 jobs = []
 for r in reqs:
-    pr = json.load(open('paired-dispatch-1130-r1/pairs/%s.json' % r['pair']))
-    old = json.load(gzip.open('paired-dispatch-1130-r1/' + pr['receiver_file']))['raw']
+    if 'old_prompt' in r:
+        old_prompt = r['old_prompt']
+    else:
+        pr = json.load(open('paired-dispatch-1130-r1/pairs/%s.json' % r['pair']))
+        old_prompt = json.load(gzip.open('paired-dispatch-1130-r1/' + pr['receiver_file']))['raw']['stages'][0]['prompt']
     jobs.append((r, 'new_cut', r['prompt']))
-    jobs.append((r, 'old_cut', old['stages'][0]['prompt']))
+    jobs.append((r, 'old_cut', old_prompt))
 jobs.sort(key=lambda j: (j[0]['receiver'], j[1] != 'new_cut'))
 model = None; current = None
 for r, variant, prompt in jobs:
