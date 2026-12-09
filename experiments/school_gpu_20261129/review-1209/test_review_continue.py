@@ -174,3 +174,35 @@ def test_cohort_and_order():
         'aime2025/test/9', 'aime2025/test/0', 'aime2025/test/1']
     with pytest.raises(RuntimeError):
         rc.order({'aime2025/test/0': 0})
+
+
+def test_plan_matches_its_saved_json(tmp_path):
+    p, signature = rc.plan('saved-fingerprint')
+    path = tmp_path/'protocol.json'
+    study.atomic_json(path, dict(plan=p, fingerprint=signature))
+    assert study.read_json(path) == dict(plan=p, fingerprint=signature)
+    assert signature == study.digest(study.read_json(path)['plan'])
+
+
+def test_canary_rows_carry_over_after_the_plan_fix(tmp_path, models, monkeypatch):
+    import admit_canary
+    new, signature = rc.plan('orig')
+    old_plan = dict(new, files={'review_continue.py': 'canary-code-hash'})
+    old_sig = study.digest(old_plan)
+    (tmp_path/'review_continue.py').write_bytes(Path(rc.__file__).read_bytes())
+    monkeypatch.setattr(rc, 'ROOT', tmp_path)
+    monkeypatch.setattr(rc.base, 'setup', lambda: (None, None, None, 'orig'))
+    monkeypatch.setattr(rc, 'residency', lambda m: dict(both_resident=True, separate_devices=True, models={}))
+    study.atomic_json(tmp_path/'protocol.json', dict(plan=old_plan, fingerprint=old_sig))
+    canary = rc.ReviewStudy(tmp_path, tmp_path, {'aime2025': [ITEM]}, {'aime2025': CFG}, old_sig, (), models)
+    first = None
+    for i, (provider, method, level) in enumerate(rc.cohort(ITEM)):
+        row = canary.receive(rc.PHASE, method, ITEM, provider, level, 'on', boundary(), study.cost(1, 1, 1),
+                             'ref'+str(i), 'n')
+        first = first or (row, (rc.PHASE, method, ITEM['id'], 17, provider, study.other(provider), level,
+                                rc.ARM, 'ref0'))
+    admit_canary.main()
+    assert not (tmp_path/'protocol.json').exists() and (tmp_path/'protocol-canary.json').exists()
+    fresh = rc.ReviewStudy(tmp_path, tmp_path, {'aime2025': [ITEM]}, {'aime2025': CFG}, signature, (), models)
+    monkeypatch.setattr(study, 'solve', lambda *a, **k: pytest.fail('canary row ran again'))
+    assert fresh.compact(fresh.store.read('results', first[1])) == first[0]

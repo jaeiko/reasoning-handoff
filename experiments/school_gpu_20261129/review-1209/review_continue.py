@@ -227,6 +227,7 @@ def plan(signature_of_saved):
              metrics=['latency seconds (provider to cut + receiver request)', 'receiver tokens/sec',
                       'prefill seconds', 'GPU residency per request', 'model load seconds at start'],
              files={n: study.sha(ROOT/n) for n in ('review_continue.py',)})
+    p = json.loads(json.dumps(p))  # tuples become lists, so the saved protocol.json compares equal
     return p, study.digest(p)
 
 
