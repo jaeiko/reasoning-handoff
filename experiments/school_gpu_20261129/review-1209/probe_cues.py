@@ -14,17 +14,40 @@ import study
 BUDGET = 200
 ITEMS = ('aime2025/test/9', 'aime2025/test/0', 'aime2025/test/1')
 CELLS = (('online', 8192), ('offline', 50))
-CANDIDATES = {
-    'v1': rc.CUES,
-    'v2': {
-        rc.SMALL: ("\n\nWait, the reasoning so far was written by a smaller model, so it may contain mistakes. "
-                   "Before going further, let me re-check its approach and key calculations step by step, fix "
-                   "anything that is wrong, and then continue from there. First,"),
-        rc.LARGE: ("\n\nThe reasoning so far was written by a stronger model, so its approach is most likely "
-                   "right. I will keep that approach, re-check only the last step, and then continue from "
-                   "where it stopped. Checking the last step:"),
-    },
+V2 = {
+    rc.SMALL: ("\n\nWait, the reasoning so far was written by a smaller model, so it may contain mistakes. "
+               "Before going further, let me re-check its approach and key calculations step by step, fix "
+               "anything that is wrong, and then continue from there. First,"),
+    rc.LARGE: ("\n\nThe reasoning so far was written by a stronger model, so its approach is most likely "
+               "right. I will keep that approach, re-check only the last step, and then continue from "
+               "where it stopped. Checking the last step:"),
 }
+NOTES = {
+    # Added to the receiver's user turn, before the pinned answer-format instruction.
+    rc.SMALL: ("Note: the reasoning already in your thinking was started by a smaller model (Qwen3-4B) and may "
+               "contain mistakes. Before continuing it, check its approach and key calculations, fix any error "
+               "you find, and then finish the solution."),
+    rc.LARGE: ("Note: the reasoning already in your thinking was started by a stronger model (Qwen3-8B). Keep "
+               "its approach, check only its last step, and then finish the solution."),
+}
+NONE = {rc.SMALL: '', rc.LARGE: ''}
+CANDIDATES = {
+    'v1': dict(cue=rc.CUES, note=NONE),
+    'v2': dict(cue=V2, note=NONE),
+    'v3': dict(cue={
+        rc.SMALL: ("\n\nWait, before going further I should double-check the work so far, because the earlier "
+                   "steps may contain mistakes. Let me re-verify the approach and the key calculations step by "
+                   "step, fix anything that is wrong, and then continue. First,"),
+        rc.LARGE: ("\n\nThe approach so far looks sound, so I will keep it. Let me double-check only the last "
+                   "step and then continue from where I stopped. The last step"),
+    }, note=NONE),
+    'u1': dict(cue=NONE, note=NOTES),
+    'u2': dict(cue=V2, note=NOTES),
+}
+
+
+def with_note(item, note):
+    return dict(item, question=item['question'] + '\n\n' + note) if note else item
 
 
 def main(names):
@@ -47,8 +70,9 @@ def main(names):
                             point, *_ = rc.saved_point(saved, item, provider, method, level, index)
                             if not point.get('text'):
                                 continue
-                            cue = CANDIDATES[name][provider]
-                            res = study.solve(models[study.other(provider)], item, cfg['aime2025'], BUDGET,
+                            cue = CANDIDATES[name]['cue'][provider]
+                            asked = with_note(item, CANDIDATES[name]['note'][provider])
+                            res = study.solve(models[study.other(provider)], asked, cfg['aime2025'], BUDGET,
                                               point['text'] + cue)
                             tr = res.get('additional_trace') or {}
                             rows.append(dict(cue=name, item=item_id, provider=provider, method=method, level=level,
@@ -59,7 +83,7 @@ def main(names):
                                              seconds=res['seconds']))
                             print(json.dumps({k: rows[-1][k] for k in ('cue', 'item', 'provider', 'method', 'level',
                                                                          'trace_tokens', 'termination')}), flush=True)
-            study.atomic_json(out/'probe-results.json', dict(budget=BUDGET, candidates=CANDIDATES, rows=rows,
+            study.atomic_json(out/('probe-results-'+'-'.join(names)+'.json'), dict(budget=BUDGET, candidates=CANDIDATES, rows=rows,
                                                              load_seconds=seconds, at=study.now()))
         finally:
             for m in models.values():
