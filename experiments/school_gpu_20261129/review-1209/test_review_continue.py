@@ -45,8 +45,9 @@ def boundary(text='So far x = 3 - 3 and I keep simplifying.', n=12, seconds=2.0)
 
 def test_cue_depends_on_who_wrote_the_prefix():
     assert rc.cue_for(SMALL) != rc.cue_for(LARGE)
-    assert 're-verify the approach' in rc.cue_for(SMALL) and 'fix anything' in rc.cue_for(SMALL)
-    assert 'keep it' in rc.cue_for(LARGE) and 'only the last' in rc.cue_for(LARGE)
+    for cue in rc.CUES.values():
+        assert 'right direction for this problem' in cue and 'If it is wrong' in cue
+    assert 'each step carefully' in rc.cue_for(SMALL) and 'most likely right' in rc.cue_for(LARGE)
     for cue in rc.CUES.values():
         assert cue.startswith('\n\n') and '</think>' not in cue and '<answer>' not in cue
         assert not cue.rstrip().endswith('.')  # an open sentence keeps the receiver thinking

@@ -5,10 +5,10 @@ The receiver keeps thinking ON and continues inside the same open <think>, with 
 and sampling as fixed_receiver_on. The only change from that run is the cue appended after the
 provider's prefix:
 
-* 4B -> 8B: the smaller model wrote the prefix, so the 8B re-verifies the approach and key
-  calculations step by step, fixes what is wrong and then continues.
-* 8B -> 4B: the larger model wrote the prefix, so the 4B keeps the approach and only checks the last
-  step before building on it (the latency-oriented direction).
+* Both: first check whether the reasoning so far heads in the right direction for the problem; if it
+  is correct, take it over and continue; if not, find where it went wrong, redo from there and answer.
+* 4B -> 8B: the smaller model wrote the prefix, so the 8B checks each step carefully.
+* 8B -> 4B: the larger model wrote the prefix, so the 4B checks briefly, since it is most likely right.
 
 The cue is written as the receiver's own thought and ends mid-sentence; see CUE_SELECTION for why.
 
@@ -49,25 +49,33 @@ from study import (
 )
 
 PHASE = 'review_receiver_on'
-ARM = 'review_v2'
+ARM = 'review_v3'
 DATASETS = ('aime2025',)
 CANARY = ('aime2025/test/9',)
 SMALL, LARGE = MODEL_KEYS
 CUES = {
     # provider -> text appended after the provider's prefix inside the receiver's open <think>.
-    # Each cue ends mid-sentence so the receiver starts by checking rather than closing its thinking.
-    SMALL: ("\n\nWait, before going further I should double-check the work so far, because the earlier "
-            "steps may contain mistakes. Let me re-verify the approach and the key calculations step by "
-            "step, fix anything that is wrong, and then continue. First,"),
-    LARGE: ("\n\nThe approach so far looks sound, so I will keep it. Let me double-check only the last "
-            "step and then continue from where I stopped. The last step"),
+    # The user's wording (12/9): check the direction against the problem, keep it if right, otherwise
+    # find the error and redo from there. It ends mid-sentence so the receiver starts checking.
+    SMALL: ("\n\nBefore continuing, let me first check whether the reasoning so far has been heading in the "
+            "right direction for this problem, checking each step carefully. If it is correct, I will take "
+            "it over and continue from where it stopped. If it is wrong, I will find where it went wrong, "
+            "redo the reasoning from that point, and then give the answer. Checking it against the problem, "
+            "first,"),
+    LARGE: ("\n\nBefore continuing, let me first briefly check whether the reasoning so far has been heading "
+            "in the right direction for this problem; it is most likely right. If it is correct, I will take "
+            "it over and continue from where it stopped. If it is wrong, I will find where it went wrong, "
+            "redo the reasoning from that point, and then give the answer. Checking it against the problem, "
+            "first,"),
 }
 CUE_SELECTION = (
     'review_v1 (a finished sentence saying a smaller/stronger model wrote the prefix) made the 8B receiver '
-    'close its thinking at the first token on all seven 4B prefixes of the AIME Q9 canary (kept in '
-    'cue-v1-canary/). In a 200-token probe on Q9, Q0 and Q1 (online 8192, offline 50, both directions) the '
-    'receiver kept thinking in 3/12 cells with v1, 9/12 with v1 ending mid-sentence, 7/12 and 10/12 with a '
-    'provider note in the user turn (with and without a cue), and 11/12 with this cue (probe/).')
+    'close its thinking at the first token on all seven 4B prefixes of the AIME Q9 canary (cue-v1-canary/). '
+    'In a 200-token probe on Q9, Q0 and Q1 (online 8192, offline 50, both directions; probe/) the receiver '
+    'kept thinking in 3/12 cells with v1, 9/12 with v1 ending mid-sentence, 7/12 and 10/12 with a provider '
+    'note in the user turn, 11/12 with a plain self-check cue (review_v2, stopped after its first canary '
+    'row; cue-v2-canary-stopped/), 2/12 with the user-proposed wording ending in a full stop, and 12/12 '
+    'with the same wording ending mid-sentence, used here.')
 BASELINE = V7/'priority-1129'/'stages'/FIXED/'paired-results.csv'
 PER_ITEM = 2 * (3 + len(RATIOS))  # two directions x (three online caps + four offline ratios)
 
