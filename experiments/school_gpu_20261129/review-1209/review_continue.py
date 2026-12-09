@@ -279,6 +279,12 @@ def run(only_canary=False):
 
 def receiver_row(saved, fresh, item, provider, method, level, index):
     """continue_saved.receiver_row for one fixed cut: re-check the saved link, then run the reviewed receiver."""
+    point, full_cost, source_ref, stop = saved_point(saved, item, provider, method, level, index)
+    return fresh.receive(PHASE, method, item, provider, level, 'on', point, full_cost, source_ref, stop)
+
+
+def saved_point(saved, item, provider, method, level, index):
+    """The exact prefix, cut cost and source link that fixed_receiver_on used for this cut, re-verified."""
     arms = index[(item['id'], provider, method, level)]
     require('off_B' in arms, 'original reference row missing')
     ref = arms['off_B']
@@ -295,8 +301,7 @@ def receiver_row(saved, fresh, item, provider, method, level, index):
         point = dict(text=raw['prefix_text'], n=raw['prefix_tokens'], cost=raw['source_at_boundary'])
     else:
         point = dict(error=raw['observed'])
-    return fresh.receive(PHASE, method, item, provider, level, 'on', point, src['full_cost'],
-                         raw['source_ref'], raw['source_stop'])
+    return point, src['full_cost'], raw['source_ref'], raw['source_stop']
 
 
 def baseline_on(path=BASELINE):
