@@ -44,6 +44,22 @@ CANDIDATES = {
     'u1': dict(cue=NONE, note=NOTES),
     'u2': dict(cue=V2, note=NOTES),
 }
+# The user's proposed wording (12/9): check the direction against the problem, keep it if right,
+# otherwise find the error, redo from there and answer. v4 ends mid-sentence, v4s ends with a period.
+V4 = {
+    rc.SMALL: ("\n\nBefore continuing, let me first check whether the reasoning so far has been heading in the "
+               "right direction for this problem, checking each step carefully. If it is correct, I will take "
+               "it over and continue from where it stopped. If it is wrong, I will find where it went wrong, "
+               "redo the reasoning from that point, and then give the answer. Checking it against the problem, "
+               "first,"),
+    rc.LARGE: ("\n\nBefore continuing, let me first briefly check whether the reasoning so far has been heading "
+               "in the right direction for this problem; it is most likely right. If it is correct, I will take "
+               "it over and continue from where it stopped. If it is wrong, I will find where it went wrong, "
+               "redo the reasoning from that point, and then give the answer. Checking it against the problem, "
+               "first,"),
+}
+CANDIDATES['v4'] = dict(cue=V4, note=NONE)
+CANDIDATES['v4s'] = dict(cue={k: v.rsplit(' Checking it against', 1)[0] for k, v in V4.items()}, note=NONE)
 
 
 def with_note(item, note):
