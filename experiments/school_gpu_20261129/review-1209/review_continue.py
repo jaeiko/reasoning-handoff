@@ -5,10 +5,12 @@ The receiver keeps thinking ON and continues inside the same open <think>, with 
 and sampling as fixed_receiver_on. The only change from that run is the cue appended after the
 provider's prefix:
 
-* 4B -> 8B: the smaller model wrote the prefix, so the 8B checks the approach and key calculations
-  first, continues when they hold and fixes them when they do not.
+* 4B -> 8B: the smaller model wrote the prefix, so the 8B re-verifies the approach and key
+  calculations step by step, fixes what is wrong and then continues.
 * 8B -> 4B: the larger model wrote the prefix, so the 4B keeps the approach and only checks the last
   step before building on it (the latency-oriented direction).
+
+The cue is written as the receiver's own thought and ends mid-sentence; see CUE_SELECTION for why.
 
 Every row also records latency (provider time to the cut plus receiver request time), receiver
 tokens/sec, prefill time, and where both models sit in GPU memory at request time. Both models are
@@ -47,20 +49,25 @@ from study import (
 )
 
 PHASE = 'review_receiver_on'
-ARM = 'review_v1'
+ARM = 'review_v2'
 DATASETS = ('aime2025',)
 CANARY = ('aime2025/test/9',)
 SMALL, LARGE = MODEL_KEYS
 CUES = {
-    # provider -> text appended after the provider's prefix inside the receiver's open <think>
-    SMALL: ("\n\nWait. The reasoning so far was written by a smaller model, so it may contain mistakes. "
-            "Before continuing, let me check whether its approach is right and re-verify its key "
-            "calculations. If they hold, I will continue from where it stopped. If I find an error, "
-            "I will fix it and continue from the corrected step."),
-    LARGE: ("\n\nThe reasoning so far was written by a stronger model, so its approach is most likely "
-            "right. I will keep that approach and continue from where it stopped, checking only the "
-            "last step before building on it."),
+    # provider -> text appended after the provider's prefix inside the receiver's open <think>.
+    # Each cue ends mid-sentence so the receiver starts by checking rather than closing its thinking.
+    SMALL: ("\n\nWait, before going further I should double-check the work so far, because the earlier "
+            "steps may contain mistakes. Let me re-verify the approach and the key calculations step by "
+            "step, fix anything that is wrong, and then continue. First,"),
+    LARGE: ("\n\nThe approach so far looks sound, so I will keep it. Let me double-check only the last "
+            "step and then continue from where I stopped. The last step"),
 }
+CUE_SELECTION = (
+    'review_v1 (a finished sentence saying a smaller/stronger model wrote the prefix) made the 8B receiver '
+    'close its thinking at the first token on all seven 4B prefixes of the AIME Q9 canary (kept in '
+    'cue-v1-canary/). In a 200-token probe on Q9, Q0 and Q1 (online 8192, offline 50, both directions) the '
+    'receiver kept thinking in 3/12 cells with v1, 9/12 with v1 ending mid-sentence, 7/12 and 10/12 with a '
+    'provider note in the user turn (with and without a cue), and 11/12 with this cue (probe/).')
 BASELINE = V7/'priority-1129'/'stages'/FIXED/'paired-results.csv'
 PER_ITEM = 2 * (3 + len(RATIOS))  # two directions x (three online caps + four offline ratios)
 
@@ -206,7 +213,7 @@ def load_models(configs):
 def plan(signature_of_saved):
     p = dict(phase=PHASE, arm=ARM, datasets=list(DATASETS), canary=list(CANARY), seed=17,
              directions=[SMALL+'->'+LARGE, LARGE+'->'+SMALL], caps={d: CAPS[d] for d in DATASETS}, ratios=RATIOS,
-             cues=CUES, receiver_thinking='on, same open <think>, budget full, same seed as fixed_receiver_on',
+             cues=CUES, cue_selection=CUE_SELECTION, receiver_thinking='on, same open <think>, budget full, same seed as fixed_receiver_on',
              source='same committed prefixes, cut points and provider timing as fixed_receiver_on (original cuts)',
              saved_protocol=signature_of_saved, comparison='fixed_receiver_on arm on (same prefix, no cue)',
              metrics=['latency seconds (provider to cut + receiver request)', 'receiver tokens/sec',
