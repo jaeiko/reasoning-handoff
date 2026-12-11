@@ -1,36 +1,87 @@
-# Reasoning Handoff
+# 🧩 Reasoning Handoff
 
-명목상 8B급 이하 Qwen·Gemma 추론 모델의 **단일 양방향 trace 전달**을 평가하는 연구용 실행 코드입니다. 실제 매개변수 안전 한도는 등록/적재 시 동일하게 9B입니다. 기존 파일럿은 제공 모델이 생각하고 수신 모델은 추가 생각 없이 답하는 조건입니다. 별도 [통제 비교 v4](docs/protocol-v4.md)는 예측 답만 전달하기, 짧은 추가 생각, 같은 설정의 반복, 예산을 맞춘 온라인 비교를 구현합니다.
+Can a smaller model draft enough of a solution to save a larger model time? Can a larger model leave a smaller model enough information to solve a problem it misses alone? Team Quokka at Sungkyunkwan University tested both questions by passing partial solutions between **Qwen3-4B and Qwen3-8B**.
 
-교수님의 메일은 수신 모델의 reasoning effort를 **OFF 또는 최소 설정**으로 제어하도록 요청했습니다. OFF만이 유일한 최종 지침이라는 뜻은 아닙니다. v4의 128·512토큰 추가 생각은 우리가 정한 실험 상한이며, 모델 제공자의 공식 minimum 설정을 뜻하지 않습니다. 공식 최소 설정과 허용 정답률 감소 폭은 별도로 확정해야 합니다.
+The **provider** starts solving the problem. The **receiver** gets the original question and a prefix of that solution. It can answer immediately or continue thinking from the last token. We save the text, cut position, answer and cost so that each result can be traced back to the request that produced it.
 
-**검증 범위를 구분합니다.** 코드 검사, 실제 GPU에서의 입력·종료 검사, 전체 데이터 완료, 연구 목표 달성은 서로 다른 단계입니다. 실행별 고정 계획·원문·실패·감사 기록을 확인하며, 검사 통과만으로 정확도·비용·시간 개선을 선언하지 않습니다.
+[Experiment branches](#experiment-branches) · [A real handoff](#a-real-handoff) · [Run the local check](#-run-the-local-check)
 
-**새 통제 비교는 [v4 실행 안내](docs/protocol-v4.md)와 `configs/controlled_qwen3_v4.json`을 사용합니다.** v4는 `python -m handoff.controlled` 전용 실행기를 사용하고 새 출력 폴더에 새 기준선을 만듭니다. 아래의 [출력 제약 v2 안내](docs/smoke-v2.md)와 기존 도우미는 이전 실행 재현을 위해 유지합니다. 기존 설정·실험 폴더를 v4로 바꾸지 않습니다.
+## 🔬 What we tested
 
-- [공통 문항 평가와 고정 prefix 파일럿 사용법·수정 기록](docs/evaluation-revisions-2026-11-25.md)
-- [설계 검토 및 교체 문장](docs/design-review.md)
-- [AIME 2025 수식 표기 복원·입력 검증·분리 재실행](docs/aime25-input-repair.md)
-- [실험 프로토콜](docs/protocol.md)
-- [모델 선정 근거](docs/models.md)
-- [일반 추론 데이터셋 후보](docs/datasets.md)
-- [서하님 서버 실행 절차](docs/server-runbook.md)
-- [Sirius/Backend.AI 스토리지·GPU 세션 설정](docs/backend-ai.md)
-- [전달·원문 채점 검수와 로그 확인](docs/auditing.md)
-- [답 형식·OFF 출력·노출 탐지 수정과 v2 재실행](docs/smoke-v2.md)
-- [같은 출시군 4B·8B 선정, 동시 푸시 검토와 안전한 재실행](docs/model-pair-selection.md)
-- [GPU/CUDA 자동 감지와 개인 환경의 Git 제외 범위](docs/environment-profiles.md)
-- [Backend.AI 두 문항 확인 뒤 10문항 offline 파일럿으로 확대](docs/pilot-expansion.md)
-- [구현 범위·검증 상태](docs/validation.md)
+| Experiment | Where the provider stops | What the receiver does |
+|---|---|---|
+| Online handoff | A cap on **generated** reasoning tokens, or the model’s own earlier stop. AIME caps are 8,192, 16,384 and 36,864. MMLU-Pro caps are 256, 512 and 1,024. | Answers immediately or continues the received draft. The question and fixed closing instruction sit outside the provider budget. |
+| Offline handoff | The first 25%, 50%, 75% or 100% of a completed reasoning trace, by token count. | Receives that prefix. An immediate answer and continued reasoning are separate runs. |
+| Step-boundary handoff | The provider marks ten steps. Each observed end marker defines a cut. | The school runner and the offline LogiQA/ZebraLogic implementation have different timing coverage. See the branch guide below. |
+| Content-based stopping | A separate experimental rule looks for enough information to finish before the answer becomes visible. | Answers from the selected clue. The fixed-cut results below use token budgets or percentages. |
 
-## GPU 없이 실행 경로 확인
+```mermaid
+flowchart LR
+    Q["Original question"] --> P["Provider writes a partial solution"]
+    P --> C["Choose the cut"]
+    Q --> R["Receiver reads question and prefix"]
+    C --> R
+    R --> F["Close thinking and answer"]
+    R --> G["Keep thinking open and continue"]
+```
 
-Python 3.11 이상, 권장 3.12. 저장소 루트에서 실행합니다.
+The **main baseline** is the receiver solving the same questions alone with thinking on. Two other controls measure the value of a draft. The receiver answers the question with thinking off, or starts from **its own** reasoning at the same cap or percentage. Every paired comparison fixes the question and seed. A planned 100% cut can still end earlier if the explicit correct answer appears before the end of the trace.
+
+## Capstone results
+
+These measurements use seed 17 on the 30 AIME 2025 problems and all 70 MMLU-Pro validation questions. Seconds and tokens are per-question means. Generated tokens count the provider through the actual cut plus the receiver’s new output. Reading the prefix takes time, and its length is recorded separately.
+
+| Immediate-answer condition | Handoff | Receiver alone, thinking on | Mean time, handoff / alone | Mean generated tokens, handoff / alone |
+|---|---:|---:|---:|---:|
+| AIME, 4B → 8B, last offline cut before the explicit correct answer | 13/30 (43.3%) | 23/30 (76.7%) | 508.1 / 672.8 s | 12,629 / 15,158 |
+| MMLU-Pro, 4B → 8B, original 75% offline prefix | 52/70 (74.3%) | 52/70 (74.3%) | 54.8 / 67.7 s | 1,343 / 1,543 |
+
+- **Which baseline changes the conclusion?** On AIME, the first route saved about 165 seconds but lost ten correct answers. In reverse, the 8B draft helped the immediate 4B receiver reach 17/30, compared with 14/30 from its own stopped trace and 21/30 with full solo reasoning. One missed transfer counts in the 30 attempts.
+- **Was the answer already visible?** The original MMLU-Pro prefix could name the correct choice. A revised CPU evaluation cut before explicit choice selection and gave 51/70. Its GPU time and generated-token cost are still pending.
+- **Does “check the draft” help?** On identical screened AIME prefixes, plain continuation solved 299/420 conditions. An instruction to check and then continue solved 277/420. Seven cuts per direction reused the same 30 problems. After grouping identical prefixes, the instruction fixed six outcomes and changed nineteen previously correct outcomes to errors.
+
+A transferred draft can save time or help a stopped receiver. The benefit depends on what the receiver would otherwise do and what the draft reveals. These runs cover one seed and one model family. Screening against the known answer is a retrospective evaluation. A stopping rule for new questions must work without that answer.
+
+## A real handoff
+
+**AIME 2025, `test/10` · seed 17 · 8B → 4B · immediate answer.** The problem asks for the sum of four integers derived from the intersections of a periodic function and a parabola. Below is the end of the actual receiver input. The bracketed text indicates omitted material.
+
+```text
+user: [original problem and answer-format instruction]
+assistant: <think>
+[earlier 8B reasoning omitted]
+Therefore, the answer is a + b + c + d = 1 + 5 + 185 + 68
+
+Considering the limited time by the user, I have to give the solution based on the thinking directly now.
+</think>
+```
+
+The **4B receiver answered 259**. Its full solo run missed the question. The transmitted reasoning contained the four terms and did not contain the number 259. The provider generated 21,631 tokens through the cut and the receiver generated nine. The measured route took 963.5 seconds for this item. The fixed sentence and closing tag are used for an immediate answer. Plain continuation leaves the thinking block open.
+
+Extra context can also reinforce an error. On `test/9`, the 8B receiver continued a 4B draft and returned **81**, the correct answer, at the 8,192-token cap. At the 36,864-token cap it returned **57**, which the longer draft had proposed. The logs show which input and answer changed. The internal cause is unknown.
+
+## Experiment branches
+
+| Branch | What to open and when to use it |
+|---|---|
+| [`main`](https://github.com/jaeiko/reasoning-handoff/tree/main) | Common CLI, model registry, solo and handoff pilot, and controlled v4 protocol. Start with the [pilot](docs/protocol.md) or [v4 guide](docs/protocol-v4.md). |
+| [`claude/project-thread-hbytot`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-hbytot) | School GPU code for fixed cuts, timestamp validation, receiver continuation, and AIME prompt calibration. [School measurement guide](https://github.com/jaeiko/reasoning-handoff/blob/0dd7c03886b087cea2fa789224e49bac3bc7bb3f/experiments/school_gpu_20261129/README.md) · [Subsequent review rerun](https://github.com/jaeiko/reasoning-handoff/blob/84b518563ee91f0cc802e0931127671ca9b9b1f7/experiments/school_gpu_20261129/review-1211/review_rerun.py). |
+| [`experiment/aime-review-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/aime-review-continuation) | Earlier test of whether a receiver can verify and repair an inherited AIME draft. The [screened runner](https://github.com/jaeiko/reasoning-handoff/blob/b35197d019b6ab54f2404762698917f28a75c7b6/experiments/school_gpu_20261129/review-1209/review_screened.py) fixes the prefix for comparison with plain continuation. |
+| [`experiment/online-same-cap-control`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/online-same-cap-control) | AIME control in which the receiver uses its own reasoning at the same cap and receives the same closing sentence. [Control implementation](https://github.com/jaeiko/reasoning-handoff/blob/beb5a3fdccae50f2449ea03b02d2ab5d2864980a/experiments/school_gpu_20261129/continuous_time/online_self_cap.py). |
+| [`experiment/colab-a100-4b-8b`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/colab-a100-4b-8b) | [Colab A100 notebook](https://github.com/jaeiko/reasoning-handoff/blob/4cb4d81027a92c81eaf45564795c859343bce670/colab/a100_logiqa_qwen3_4b_8b.ipynb) for the Qwen3-4B/8B LogiQA pilot. |
+| [`feat/offline-exposure-judgment`](https://github.com/jaeiko/reasoning-handoff/tree/feat/offline-exposure-judgment) | Flags possible answer disclosure during generation and judges the candidates offline. Includes force-answer and free-generation controls with room for the final answer. [Scoring guide](https://github.com/jaeiko/reasoning-handoff/blob/8e8cf324d2e13efc228519a35cd4eca77de69749/docs/offline-exposure-judgment.md). |
+| [`feat/ten-step-handoff`](https://github.com/jaeiko/reasoning-handoff/tree/feat/ten-step-handoff) | Offline LogiQA and ZebraLogic experiment using ten end markers, with immediate-answer and continuation runs. The stored-trace version lacks timing to each original step. [Step experiment and commands](https://github.com/jaeiko/reasoning-handoff/blob/9e50deff3e39d5caa2a153cb7c0278569f855b50/experiments/ten_step_offline/README.md). |
+
+The December 11 capstone source package uses [`0dd7c03`](https://github.com/jaeiko/reasoning-handoff/tree/0dd7c03886b087cea2fa789224e49bac3bc7bb3f). Branch heads can move as new prompts are tested.
+
+## 🛠 Run the local check
+
+From a clone of `main`, use Python 3.11 or newer. The small synthetic fixture exercises the command sequence without downloading model weights.
 
 ```bash
-conda activate urp
+python -m venv .venv
+source .venv/bin/activate
 python -m pip install -e '.[dev]'
-python -m pytest -q
 handoff run --config configs/pilot_qwen3_4b_8b_v2.json \
   --data tests/fixtures/synthetic.jsonl --output runs/mock \
   --backend mock --stage all
@@ -38,60 +89,30 @@ handoff summarize runs/mock --allow-synthetic
 handoff audit runs/mock
 ```
 
-모의 결과는 배관 검사이며 모델 성능이 아닙니다. 실제 데이터셋으로 모의 실험하는 것은 코드에서 차단합니다. 모의 기록에는 시간이 `null`, `synthetic=true`로 저장됩니다.
-
-## 서버에서 첫 실험
-
-저장소 clone 후 **배정받은 GPU 한 대**를 선택한 환경에서 실행합니다. 스케줄러가 지정한 `CUDA_VISIBLE_DEVICES`는 유지합니다. 직접 지정하는 방법은 [서하님 실행 안내](docs/server-runbook.md)를 따릅니다.
+Synthetic records carry a flag and have no GPU timing. For a GPU pilot, use the [server instructions](docs/server-runbook.md) and [CUDA environment guide](docs/environment-profiles.md). The v2 pilot starts with `bash scripts/server_setup.sh` followed by `bash scripts/run_pilot.sh smoke`. To inspect the fixed-cut runner that the school study uses, open its branch in a fresh directory:
 
 ```bash
-bash scripts/server_setup.sh
-bash scripts/run_pilot.sh smoke
+git clone --single-branch --branch claude/project-thread-hbytot \
+  https://github.com/jaeiko/reasoning-handoff.git school-handoff
+cd school-handoff
+python scripts/run_fixed_cut_continuation.py --help
 ```
 
-설치·CUDA·메모리·ON/OFF 템플릿을 자동 점검한 뒤 LogiQA 개발 2문항을 실행합니다. 기본 설정은 출력 제약 v2이며 결과는 `runs/qwen3_4b_8b_v2_logiqa_smoke/`에 저장합니다. 단독 준비 검사를 통과해야 전달을 계속해 28개 기록을 완성합니다. 원문·종료·OFF 준수·채점을 검토한 다음 `bash scripts/run_pilot.sh solo`, `bash scripts/run_pilot.sh handoff` 순서로 개발 10문항(총 140개 기록)을 진행합니다. 온라인은 두 모델이 배정 GPU에 함께 적재될 때 별도 검증합니다.
+## Inspect a run
 
-가중치는 실행할 때 다운로드합니다. GPU가 없으면 CPU 실험으로 자동 전환하지 않습니다. 자동 점검 성공만으로 실제 모델 적재/생성이 성공했다고 기록하지 않습니다. 구체적인 실패 대응·재개·다른 데이터/모델 명령은 실행 안내에 있습니다.
+| File in a pilot run | What it tells you |
+|---|---|
+| `manifest.json` and `plan.json` | Model revisions, environment, input hashes and planned conditions |
+| `records/*.json` | Actual prompt, generated trace, sent prefix, response, scoring status and measured cost |
+| `logs/events.jsonl` and `audit.json` | Generation events, transfer failures and checks on saved records |
 
-도우미의 네 번째 인수는 데이터셋입니다(생략하면 `logiqa`). 예: `bash scripts/run_pilot.sh smoke configs/pilot_qwen3_4b_8b_v2.json qwen3_4b_8b_v2 mmlupro`. 실행 이름만 바꾸면 데이터셋은 바뀌지 않습니다. Conda가 없는 이미지에서는 [Backend.AI 안내](docs/backend-ai.md)의 venv와 일반 CLI 경로를 사용합니다.
+For a transfer at 25%, use the provider time measured at that token and the measured receiver time. The cost of acquiring a complete offline trace is a separate figure. Report missing times and undelivered attempts explicitly. Raw prompts and run directories stay in controlled research storage.
 
-run/setup 도우미는 [GPU 프로필을 자동 선택](docs/environment-profiles.md)합니다. CUDA 12.8은 `gpu-cu128`(PyTorch 2.11.0), CUDA 13.0은 `gpu`(PyTorch 2.14.1) 프로필을 사용합니다. 한 venv에 두 extra를 함께 설치하지 않습니다. 직접 preflight CLI를 쓸 때는 해당 `--dependency-profile`을 명시합니다. 개인 환경과 실험 로그는 이미 Git ignore 대상이며, 공통 지원 프로필은 재현성을 위해 공유합니다.
+<details>
+<summary>Protocol history, datasets and reproducibility notes</summary>
 
-## 기존 파일럿의 비교
+The [original project guide in Korean](https://github.com/jaeiko/reasoning-handoff/blob/f8515781ae26f9381f8332580398f9ba7c9e3016/README.md) preserves earlier commands and model settings. The [evaluation revisions](docs/evaluation-revisions-2026-11-25.md) describe paired questions, failed responses, human exposure review, receiver seeds and a matched-length control. The [audit guide](docs/auditing.md) explains missing records and scoring. The baseline runner's formal equivalence scorer for OlympiadBench remains incomplete.
 
-| 조건 | 제공 모델 | 수신 모델 | 목적 |
-|---|---|---|---|
-| solo_on | 해당 모델 | 없음 | 정상 thinking 기준선 |
-| solo_off | 없음 | thinking OFF | 외부 trace 없는 직접 답변 기준선 |
-| handoff | thinking ON | thinking OFF | 25/50/75% 전달, 100% 진단 조건 |
-| self | 자기 trace | thinking OFF | 50% 재입력 대조군 |
-| online_handoff | 고정 생성 토큰 예산 | thinking OFF | 두 모델 상주 조건의 실제 전체 경과 시간 |
+See [model selection](docs/models.md), [dataset support](docs/datasets.md), [AIME input repair](docs/aime25-input-repair.md) and [v2 output handling](docs/smoke-v2.md) for implementation details. The measured pair used [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) and [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B). The benchmarks are [AIME 2025](https://huggingface.co/datasets/math-ai/aime25) and [MMLU-Pro](https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro). [Reasoning that Travels](https://arxiv.org/abs/2605.28913) studies the force-answer and continuation comparison.
 
-SELF는 재시작과 강제 추론 종료가 함께 포함된 대조군입니다. 이를 순수한 재시작 비용으로 해석하지 않습니다.
-
-`configs/pilot_qwen35.json`은 최신 소형 Qwen 후보, `pilot_qwen3.json`은 노션의 기존 모델 쌍, `pilot_gemma4.json`은 Gemma 쌍입니다. `matrix_draft.json`은 확장 설정 예시이며 확정된 본 실험 계획이 아닙니다. 설정별 결과를 섞지 않습니다.
-
-## 결과 저장
-
-`runs/<이름>/manifest.json`에 설정·모델 revision·코드 해시·문항 해시·환경과 GPU 노출 설정을 저장합니다. `plan.json`은 사전 계획한 문항·조건 목록입니다. `records/*.json`에는 프롬프트, 생성 토큰, trace, prefix, 출력, 채점, 시간이 저장됩니다. 기록은 원자적으로 교체되어 중단 후 동일 명령으로 재개할 수 있습니다. 완료 단계는 가중치도 다시 적재하지 않습니다. 한 실행 폴더에는 동시에 한 실행 프로세스만 접근합니다.
-
-요약표는 통째로 미실행된 조건도 0개/누락으로 표시합니다. 누락 조건과 누락 기준선의 정확도·대응 비교는 산출하지 않습니다. 도우미 스크립트는 실행 중 출력과 오류를 `logs/`에 남깁니다.
-
-새 실행은 원본 문항 `data_snapshot.json`, 단계·모델·요청·저장 이벤트 `logs/events.jsonl`, 단계 종료 시 자동 검수 `audit.json`도 저장합니다. 오프라인 전달 기록은 제공 기록의 키/해시를 참조합니다. 새 형식의 요약은 원문 재채점과 전달 검수를 통과해야 생성됩니다. `audit`의 완결성은 예정 기록의 존재 여부이며, 무효 제공 trace나 정상 오답도 기록으로 포함됩니다. [검수 범위와 실패 대응](docs/auditing.md)을 확인합니다.
-
-요약 v2의 `accuracy`는 전체 예정 표본 기준입니다. 정답 표면 일치 제외 분석은 별도 `accuracy_excluding_gold_surface_match`와 대응 진단 필드로 보존합니다. 자동 문자열 일치를 정답 노출의 확정 판정으로 사용하지 않습니다. 구버전 요약과 지표 의미가 달라 버전/분모를 함께 확인해야 합니다.
-
-자료·설정·코드·실행 환경이 바뀌면 새 폴더가 필요합니다. 실패한 제공 trace를 조용히 빼지 않고 기록합니다. 데이터셋, 가중치, 실제 연구 결과, 인증 정보는 Git에 올리지 않습니다.
-
-## 채점 범위
-
-- AIME: `<answer>` 안의 정수만 비교합니다. `062`와 `62`는 동일합니다.
-- ZebraLogic·MMLU-Pro·LogiQA·ARC: 선택지 문자열을 비교합니다.
-- GSM8K: 숫자를 비교합니다.
-- **OlympiadBench: 자료 정규화·생성은 지원하지만 공식 수학 동치 평가기 연결은 미완료입니다.** 답을 문자열만으로 맞다고 판단하지 않고 `correct=null`로 남깁니다. 이 상태의 정답률은 내보내지 않습니다.
-
-정답률은 지정한 출력 형식에 따른 값입니다. 형식 실패율, 추론 태그 재생성률을 함께 확인해야 합니다.
-
-## 기준 문서
-
-[노션 실험 설계](https://app.notion.com/p/196f4466469e8284adf70106a0f596fa)의 2026-10-22 개정본에 수신 OFF/최소 설정의 구분과 현재 구현 범위를 반영했습니다. [일반 추론 데이터셋 준비](https://app.notion.com/p/401f4466469e80e5ba85f657e26776fc)에는 담당자 검토용 후보·분할·채점·이용 조건을 정리했습니다. 사용자 제공 회의록과 후속 메일을 근거로 하며, 교수님의 설명되지 않은 의도까지 확인한 것으로 간주하지 않습니다.
+</details>
