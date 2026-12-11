@@ -27,7 +27,8 @@ from handoff.backend import MockBackend
 
 SMALL, LARGE = study.MODEL_KEYS
 ITEM = t.ITEM
-PROMPTS = ('user', 'sofar', 'sofar_strict', 'note', 'note_sofar', 'note_sofar_strict', 'external')
+PROMPTS = ('user', 'sofar', 'sofar_strict', 'note', 'note_sofar', 'note_sofar_strict', 'external',
+           'first', 'first_strict', 'first_recompute', 'colon', 'note_first', 'external_first')
 
 
 @pytest.fixture
@@ -66,8 +67,9 @@ def test_build_places_the_cue_the_note_or_the_reasoning(make, name, provider):
     asked, prefix, prompt = fresh.build(ITEM, provider, t.ORIGINAL)
     head = prompt.split('<think>\n')[0]
     assert prompt.count('<think>\n') == 1 and head.index(ITEM['question']) < head.index('Return a single integer')
-    if name == 'external':
-        assert prefix == '' and prompt.endswith('<think>\n')
+    if 'external' in spec:  # the thinking holds at most the opening of the check, none of the provider's reasoning
+        assert prefix == spec['cue'][provider] == ('' if name == 'external' else cal.OPEN_EXTERNAL)
+        assert prompt.endswith('<think>\n' + (prefix + '\n' if prefix else ''))
         assert '--- reasoning so far ---\n' + t.ORIGINAL + '\n--- end of the reasoning so far ---' in head
     else:
         assert prefix == t.ORIGINAL + spec['cue'][provider] and prompt.endswith('<think>\n' + prefix + '\n')
@@ -89,7 +91,7 @@ def test_a_keep_cell_gets_its_original_prefix_with_the_review_prompt(make, name)
     assert raw['receiver_raw']['stages'][0]['seed'] == study.case_seed(17, ITEM['id'], fresh.models[LARGE].spec.key)
     assert raw['prefix_text'] == t.ORIGINAL and raw['prefix_tokens'] == 20 and raw['screened'] is None
     assert raw['review_cue'] == cal.CANDIDATES[name]['cue'][SMALL] and raw['review_note'] == cal.CANDIDATES[name]['note'][SMALL]
-    assert (raw['handed_as'], bool(raw['review_external'])) == (('question_turn', True) if name == 'external'
+    assert (raw['handed_as'], bool(raw['review_external'])) == (('question_turn', True) if name.startswith('external')
                                                                 else ('thinking', False))
     assert row['phase'] == rr.PHASE and row['arm'] == 'review_' + name and row['candidate'] == name
     assert row['delivered'] and row['status'] == 'completed' and row['reused_from'] == ''
@@ -99,7 +101,7 @@ def test_a_keep_cell_gets_its_original_prefix_with_the_review_prompt(make, name)
     assert memo == {(LARGE, raw['prompt_sha']): raw}
 
 
-@pytest.mark.parametrize('name', ['user', 'sofar', 'sofar_strict'])
+@pytest.mark.parametrize('name', ['user', 'sofar', 'sofar_strict', 'first', 'first_strict', 'first_recompute', 'colon'])
 def test_a_cut_cell_gets_the_earlier_screened_request_plus_the_cue(tmp_path, models, make, name):
     fresh = make(name)
     cell = t.screened_cell(tmp_path, models, SMALL)
@@ -113,7 +115,7 @@ def test_a_cut_cell_gets_the_earlier_screened_request_plus_the_cue(tmp_path, mod
     assert row['phase'] == rr.SCREENED and not row['answer_exposure_candidate'] and row['donor_timing'] == rs.TIMINGS[0]
 
 
-@pytest.mark.parametrize('name', ['note', 'note_sofar_strict', 'external'])
+@pytest.mark.parametrize('name', ['note', 'note_sofar_strict', 'note_first', 'external', 'external_first'])
 def test_a_cut_cell_with_a_note_keeps_the_seed_and_sampling_of_the_earlier_request(tmp_path, models, make, name):
     fresh = make(name)
     cell = t.screened_cell(tmp_path, models, LARGE)

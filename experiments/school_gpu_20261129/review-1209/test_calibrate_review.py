@@ -113,7 +113,10 @@ def test_note_goes_between_the_task_and_the_answer_format():
 
 
 def test_candidates_keep_the_users_wording_and_differ_by_provider():
-    for name in ('user', 'sofar', 'sofar_strict'):
+    tails = dict(user='give the answer.', sofar=' So far, the reasoning', sofar_strict=' So far, the reasoning',
+                 first=' Checking the reasoning so far, first,', first_strict=' Checking the reasoning so far, first,',
+                 first_recompute=' Checking the reasoning so far, first,', colon='\n\nCheck of the reasoning so far:')
+    for name in tails:
         small, large = cal.CANDIDATES[name]['cue'][SMALL], cal.CANDIDATES[name]['cue'][LARGE]
         for cue in (small, large):
             assert 'heading in the right direction for this problem' in cue
@@ -121,9 +124,10 @@ def test_candidates_keep_the_users_wording_and_differ_by_provider():
             assert 'work out where it went wrong, redo the reasoning from there' in cue
             assert 'each step carefully' not in cue and 'against the problem, first' not in cue
             assert 'smaller model' not in cue and 'larger model' not in cue  # who wrote it is not said in the thought
+            assert cue.endswith(tails[name])
             assert cue.endswith('give the answer.') == (name == 'user')      # `user` is the wording and nothing else
-            assert cue.endswith(' So far, the reasoning') == (name != 'user')
-            assert ('I will not keep the earlier result just because it is already written' in cue) == (name == 'sofar_strict')
+            assert ('I will not keep the earlier result just because it is already written' in cue) == name.endswith('strict')
+            assert ('recompute the key intermediate results myself' in cue) == (name == 'first_recompute')
         assert 'most likely right' in large and 'most likely right' not in small
         assert 'it may contain a mistake' in small and 'it may contain a mistake' not in large
     assert cal.CANDIDATES['plain'] == dict(cue=cal.NONE, note=cal.NONE)
@@ -132,7 +136,7 @@ def test_candidates_keep_the_users_wording_and_differ_by_provider():
 
 
 def test_question_turn_notes_name_the_provider_and_keep_the_triage():
-    for name in ('note', 'note_sofar', 'note_sofar_strict'):
+    for name in ('note', 'note_sofar', 'note_sofar_strict', 'note_first'):
         small, large = cal.CANDIDATES[name]['note'][SMALL], cal.CANDIDATES[name]['note'][LARGE]
         for note in (small, large):
             assert note.startswith('Note: the reasoning already in your thinking was written by a ')
@@ -143,11 +147,13 @@ def test_question_turn_notes_name_the_provider_and_keep_the_triage():
         assert 'smaller model (Qwen3-4B), so it may contain a mistake' in small
         assert 'larger model (Qwen3-8B), so it is most likely right' in large and 'only briefly' in large
         cue = cal.CANDIDATES[name]['cue']
+        start = '\n\nBefore continuing, let me check the reasoning so far.'
         assert cue == (cal.NONE if name == 'note' else
-                       {k: '\n\nBefore continuing, let me check the reasoning so far. So far, the reasoning' for k in cue})
+                       {k: start + (' Checking it, first,' if name == 'note_first' else ' So far, the reasoning')
+                        for k in (SMALL, LARGE)})
 
 
-@pytest.mark.parametrize('name', sorted(n for n in cal.CANDIDATES if n != 'external'))
+@pytest.mark.parametrize('name', sorted(n for n in cal.CANDIDATES if 'external' not in cal.CANDIDATES[n]))
 def test_ask_sends_the_prefix_the_cue_and_the_note(tmp_path, models, name):
     req = cal.requests(cells(tmp_path, models))[0]
     row = cal.ask(models, CFG, req, name, 300)
@@ -185,19 +191,26 @@ def test_another_seed_changes_only_the_seed(tmp_path, models, monkeypatch):
     assert study.ctl.solve is pinned  # the pinned solver is put back
 
 
-def test_external_shows_the_reasoning_as_another_models_attempt(tmp_path, models):
+@pytest.mark.parametrize('name', ['external', 'external_first'])
+def test_external_shows_the_reasoning_as_another_models_attempt(tmp_path, models, name):
     for req in (cal.requests(cells(tmp_path, models))[0], cal.requests(cells(tmp_path, models))[3]):
         provider = req['cell']['provider']
         seen = []
         real = study.solve
         study.solve = lambda *a, **k: seen.append(real(*a, **k)) or seen[-1]
         try:
-            row = cal.ask(models, CFG, req, 'external', 300)
+            row = cal.ask(models, CFG, req, name, 300)
         finally:
             study.solve = real
         prompt = seen[0]['stages'][0]['prompt']
         head = prompt.split('<think>\n')[0]
-        assert prompt.endswith('<think>\n') and prompt.count('<think>\n') == 1  # the thinking starts empty
+        assert prompt.count('<think>\n') == 1
+        if name == 'external':
+            assert prompt.endswith('<think>\n')  # the thinking starts empty
+        else:  # the thinking holds the opening of the check only, none of the provider's reasoning
+            assert prompt.endswith('<think>\nRather than starting over, let me check the given reasoning and continue '
+                                   'from where it stops. Checking the given reasoning, first,\n')
+            assert req['text'] not in prompt.split('<think>\n')[1]
         assert '--- reasoning so far ---\n' + req['text'] + '\n--- end of the reasoning so far ---' in head
         assert ('smaller model (Qwen3-4B)' in head and 'it may contain a mistake' in head) == (provider == SMALL)
         assert ('larger model (Qwen3-8B)' in head and 'most likely right' in head) == (provider == LARGE)

@@ -63,7 +63,8 @@ class RerunStudy(rc.ReviewStudy):
         """What the receiver is asked for one received reasoning: (item, text in the open thinking, prompt)."""
         external = self.spec.get('external')
         if external:
-            asked, prefix = cal.with_note(item, external[provider].format(attempt=text)), ''
+            # the cue of an external candidate is the first words of the receiver's own thinking
+            asked, prefix = cal.with_note(item, external[provider].format(attempt=text)), self.spec['cue'][provider]
         else:
             asked, prefix = cal.with_note(item, self.spec['note'][provider]), text + self.spec['cue'][provider]
         model = self.models[other(provider)]

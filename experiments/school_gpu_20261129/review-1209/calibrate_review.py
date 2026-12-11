@@ -50,6 +50,17 @@ runs right_track, repairable and finished_wrong to an answer with the budget of 
 ('full': what is left of the receiver's context), so an outcome row is the row a full run would
 produce for that prefix. `list` and `summary` need no model.
 
+What the first probe showed (12/11, 14 prefixes per candidate). The pinned template puts a newline after
+the prefix, so a cue is always followed by a line break. After the user's wording ending in a full stop the
+receiver closed its thinking with 0 added tokens on 9 of 14 prefixes and answered wrong on 8 of the 9, among
+them unfinished reasoning (Q10 at 8,192 tokens) and a 정답 노출 전 cut. With ` So far, the reasoning` as the
+last words it did so on 6 to 8 of 14. So an in-thought cue must end in words that the receiver has to go on
+from. The tail of review_v3 did that (1 of 14 closed) but pointed the check at the problem, and the receiver
+then re-derived the solution from the start: it lost 10 of the 98 정답 노출 전 cells for 4B->8B and 2 of 98
+for 8B->4B that the plain continuation had right. With `external` the receiver began to solve the problem from
+its first step on most prefixes. The second-round candidates keep the user's wording and end by pointing the
+first words of the check at the received reasoning.
+
 References measured with the candidates: `plain` is the plain continuation with the original seed (it
 must reproduce the saved answers), and `plain_s18` is the plain continuation with another seed. The
 second one gives the number of answers that change by chance alone.
@@ -128,6 +139,17 @@ NONE = {SMALL: '', LARGE: ''}
 START = '\n\nBefore continuing, let me check the reasoning so far.'
 SOFAR = ' So far, the reasoning'  # opens a judgement of the received reasoning, not a re-reading of the problem
 
+# Second round (12/12): endings that the receiver has to go on from, pointed at the received reasoning.
+FIRST = ' Checking the reasoning so far, first,'
+COLON = '\n\nCheck of the reasoning so far:'
+# What the review of review_v3 did not do on Q17: it re-read the earlier totals and called them correct.
+RECOMPUTE = ' To check it, I will recompute the key intermediate results myself rather than only re-read them.'
+OPEN = '\n\nBefore continuing, let me check the reasoning so far. Checking it, first,'
+# With `external` the thinking starts empty; these are its first words, so the receiver checks the given
+# reasoning and goes on from it rather than solving the problem again from its first step.
+OPEN_EXTERNAL = ('Rather than starting over, let me check the given reasoning and continue from where it stops. '
+                 'Checking the given reasoning, first,')
+
 
 def _each(tail, source=BODY):
     return {k: v + tail for k, v in source.items()}
@@ -149,6 +171,14 @@ CANDIDATES = {
     'note_sofar_strict': dict(cue={k: START + SOFAR for k in (SMALL, LARGE)}, note=_each(STRICT_YOU, NOTE)),
     # The provider's reasoning as another model's attempt in the question turn; empty thinking.
     'external': dict(cue=NONE, note=NONE, external=EXTERNAL),
+    # Second round: the user's wording with an ending the receiver has to go on from.
+    'first': dict(cue=_each(FIRST), note=NONE),
+    'first_strict': dict(cue=_each(STRICT_I + FIRST), note=NONE),
+    'first_recompute': dict(cue=_each(RECOMPUTE + FIRST), note=NONE),
+    'colon': dict(cue=_each(COLON), note=NONE),
+    'note_first': dict(cue={k: OPEN for k in (SMALL, LARGE)}, note=NOTE),
+    # Another model's attempt in the question turn; the receiver's own thinking opens with the check.
+    'external_first': dict(cue={k: OPEN_EXTERNAL for k in (SMALL, LARGE)}, note=NONE, external=EXTERNAL),
 }
 
 
@@ -244,7 +274,7 @@ def ask(models, cfg, req, name, budget):
     cue, note, seed = cand['cue'][provider], cand['note'][provider], cand.get('seed', 17)
     external = cand.get('external')
     if external:
-        note, prefix = external[provider].format(attempt=req['text']), ''
+        note, prefix = external[provider].format(attempt=req['text']), cue  # cue: first words of its own thinking
     else:
         prefix = req['text'] + cue
     item = with_note(cell['item'], note)
