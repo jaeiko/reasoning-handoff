@@ -64,6 +64,34 @@ def test_one_prefix_cannot_sit_in_two_groups(tmp_path, models):
     twice = [keep(SMALL, 'offline', 100, 'Same text'), keep(SMALL, 'offline', 50, 'Same text')]
     with pytest.raises(RuntimeError, match='two calibration groups'):
         cal.requests(twice)
+    with pytest.raises(RuntimeError, match='two items'):
+        cal.requests([keep(SMALL, 'offline', 50, 'Same text'),
+                      keep(SMALL, 'offline', 50, 'Same text', item=dict(t.ITEM, id='aime2025/test/3'))])
+
+
+def solo(provider_right, receiver_right):
+    return dict(provider_solo_full_correct=str(provider_right), solo_full_correct=str(receiver_right))
+
+
+def test_repairable_is_a_wrong_provider_handed_to_a_receiver_that_is_right_alone():
+    made = [keep(SMALL, 'online', 8192, 'Early part'), keep(SMALL, 'offline', 50, 'Half way'),
+            keep(SMALL, 'online', 36864, 'The whole wrong solution'), keep(SMALL, 'offline', 100, 'The whole wrong solution'),
+            keep(LARGE, 'online', 8192, 'Early part of the larger one'), keep(LARGE, 'offline', 50, 'Half of the larger one')]
+    baseline = {(t.ITEM['id'], SMALL, m, lv): solo(False, True)
+                for m, lv in (('online', 8192), ('offline', 50), ('online', 36864), ('offline', 100))}
+    baseline.update({(t.ITEM['id'], LARGE, 'online', 8192): solo(True, False),
+                     (t.ITEM['id'], LARGE, 'offline', 50): solo(False, False)})
+    reqs = cal.requests(made, baseline)
+    assert [(r['group'], r['cell']['provider'], r['cells']) for r in reqs] == [
+        ('repairable', SMALL, ['online:8192']),
+        ('repairable', SMALL, ['offline:50']),                       # repairable wins over midway
+        ('finished_wrong', SMALL, ['online:36864', 'offline:100']),  # the complete reasoning stays finished_wrong
+        ('midway', LARGE, ['offline:50']),                           # the receiver is wrong alone: not repairable
+    ]
+    assert [(r['receiver_alone'], r['provider_alone']) for r in reqs] == [(True, False)] * 3 + [(False, False)]
+    assert all('labels' not in r and 'repairable' not in r for r in reqs)
+    assert [r['group'] for r in cal.requests(made)] == ['midway', 'finished_wrong', 'midway']  # no solo results known
+    assert [r['group'] for r in cal.sample(reqs, 1)] == ['repairable', 'finished_wrong', 'midway']
 
 
 def test_sample_takes_the_hand_read_cases_first(tmp_path, models):
@@ -74,6 +102,7 @@ def test_sample_takes_the_hand_read_cases_first(tmp_path, models):
     assert [(r['cell']['provider'], r['cell']['item']['id']) for r in picked] == [
         (SMALL, 'aime2025/test/9'), (SMALL, 'aime2025/test/20'), (LARGE, 'aime2025/test/0'), (LARGE, 'aime2025/test/9')]
     assert len(cal.sample(reqs, None)) == 8
+    assert {(SMALL, 'aime2025/test/10'), (SMALL, 'aime2025/test/17')} <= cal.PINNED  # the two the 8B solves alone
 
 
 def test_note_goes_between_the_task_and_the_answer_format():
@@ -84,17 +113,38 @@ def test_note_goes_between_the_task_and_the_answer_format():
 
 
 def test_candidates_keep_the_users_wording_and_differ_by_provider():
-    for name in ('sofar', 'verdict'):
+    for name in ('user', 'sofar', 'sofar_strict'):
         small, large = cal.CANDIDATES[name]['cue'][SMALL], cal.CANDIDATES[name]['cue'][LARGE]
         for cue in (small, large):
             assert 'heading in the right direction for this problem' in cue
             assert 'take it over as it is and continue from where it stopped' in cue
             assert 'work out where it went wrong, redo the reasoning from there' in cue
             assert 'each step carefully' not in cue and 'against the problem, first' not in cue
-            assert not cue.rstrip().endswith('.')  # an ended sentence made the receiver stop thinking
+            assert 'smaller model' not in cue and 'larger model' not in cue  # who wrote it is not said in the thought
+            assert cue.endswith('give the answer.') == (name == 'user')      # `user` is the wording and nothing else
+            assert cue.endswith(' So far, the reasoning') == (name != 'user')
+            assert ('I will not keep the earlier result just because it is already written' in cue) == (name == 'sofar_strict')
         assert 'most likely right' in large and 'most likely right' not in small
+        assert 'it may contain a mistake' in small and 'it may contain a mistake' not in large
     assert cal.CANDIDATES['plain'] == dict(cue=cal.NONE, note=cal.NONE)
+    assert cal.CANDIDATES['plain_s18'] == dict(cue=cal.NONE, note=cal.NONE, seed=18)
     assert cal.CANDIDATES['v3']['cue'] == rc.CUES
+
+
+def test_question_turn_notes_name_the_provider_and_keep_the_triage():
+    for name in ('note', 'note_sofar', 'note_sofar_strict'):
+        small, large = cal.CANDIDATES[name]['note'][SMALL], cal.CANDIDATES[name]['note'][LARGE]
+        for note in (small, large):
+            assert note.startswith('Note: the reasoning already in your thinking was written by a ')
+            assert 'it may stop partway' in note and 'stops partway' not in note  # true for finished reasoning too
+            assert 'If it is right, take it over as it is and continue from exactly where it stops.' in note
+            assert 'work out where it went wrong, redo the reasoning from there, and then give the answer.' in note
+            assert ('do not keep the earlier result just because it is already written' in note) == (name.endswith('strict'))
+        assert 'smaller model (Qwen3-4B), so it may contain a mistake' in small
+        assert 'larger model (Qwen3-8B), so it is most likely right' in large and 'only briefly' in large
+        cue = cal.CANDIDATES[name]['cue']
+        assert cue == (cal.NONE if name == 'note' else
+                       {k: '\n\nBefore continuing, let me check the reasoning so far. So far, the reasoning' for k in cue})
 
 
 @pytest.mark.parametrize('name', sorted(n for n in cal.CANDIDATES if n != 'external'))
@@ -109,6 +159,15 @@ def test_ask_sends_the_prefix_the_cue_and_the_note(tmp_path, models, name):
     assert row['old_correct'] is True and row['gold'] == '81' and row['cells'] == ['online:16384', 'offline:100']
     assert row['trace_tokens'] <= 300 and row['termination'] in ('natural', 'budget')
     assert row['seed'] == (18 if name == 'plain_s18' else 17)
+    assert row['room'] == 300 and row['input_tokens'] > 0 and row['text'].startswith(row['starts_with'])
+    assert row['receiver_alone'] is None and row['provider_alone'] is None  # no solo results were passed
+
+
+def test_full_budget_is_what_is_left_of_the_context(tmp_path, models):
+    req = cal.requests(cells(tmp_path, models))[0]
+    row = cal.ask(models, CFG, req, 'sofar', 'full')
+    assert row['budget'] == 'full' and 0 < row['room'] <= t.CFG['full_thinking_tokens']
+    assert row['trace_tokens'] <= row['room']
 
 
 def test_another_seed_changes_only_the_seed(tmp_path, models, monkeypatch):
@@ -140,8 +199,9 @@ def test_external_shows_the_reasoning_as_another_models_attempt(tmp_path, models
         head = prompt.split('<think>\n')[0]
         assert prompt.endswith('<think>\n') and prompt.count('<think>\n') == 1  # the thinking starts empty
         assert '--- reasoning so far ---\n' + req['text'] + '\n--- end of the reasoning so far ---' in head
-        assert ('smaller model (Qwen3-4B)' in head) == (provider == SMALL)
+        assert ('smaller model (Qwen3-4B)' in head and 'it may contain a mistake' in head) == (provider == SMALL)
         assert ('larger model (Qwen3-8B)' in head and 'most likely right' in head) == (provider == LARGE)
+        assert 'it may stop partway' in head and 'your thinking' not in head
         assert head.index(req['cell']['item']['question']) < head.index('--- reasoning so far') < head.index('Return a single integer')
         assert row['prompt_sha'] == rs.sha_text(prompt) and row['seed'] == 17
 
@@ -169,14 +229,15 @@ def test_summary_counts_kept_gained_and_lost():
                     trace_tokens=tokens, termination=end)
     out = cal.summarize([row(True, True, 10), row(False, True, 6000, 'budget'), row(True, False, 0)])
     assert out == [dict(candidate='sofar', group='right_track', provider=SMALL, n=3, correct=2,
-                        plain_continuation_correct=2, gained=1, lost=1, median_added_tokens=10,
-                        max_added_tokens=6000, hit_cap=1, no_added_thought=1)]
+                        plain_continuation_correct=2, receiver_alone_correct=0, gained=1, lost=1,
+                        median_added_tokens=10, max_added_tokens=6000, hit_cap=1, no_added_thought=1)]
 
 
 def test_run_saves_each_row_and_resumes(tmp_path, models, monkeypatch):
     made = cells(tmp_path, models)
     monkeypatch.setattr(cal, 'STORE', tmp_path/'calibration')
     monkeypatch.setattr(rs, 'prepare', lambda: (None, CFG, None, None, None, made))
+    monkeypatch.setattr(rs, 'baseline_rows', lambda: {})
     monkeypatch.setattr(rc, 'load_models', lambda cfg: (models, {SMALL: 1.0, LARGE: 1.0}))
     monkeypatch.setattr(cal.base, 'BASE', tmp_path)
     monkeypatch.setattr(MockBackend, 'close', lambda self: None, raising=False)
@@ -190,7 +251,13 @@ def test_run_saves_each_row_and_resumes(tmp_path, models, monkeypatch):
     assert study.read_json(tmp_path/'calibration'/'status.json')['state'] == 'completed'
     cal.run('probe', ['plain', 'sofar'], 3)
     assert len(calls) == 8  # saved rows are not measured again
+    cal.run('outcome', ['sofar'], None, ['finished_wrong'])
+    assert calls[8:] == ['full', 'full']  # only the group that was asked for
     cal.run('outcome', ['sofar'], None)
-    assert calls[8:] == [8000, 12000, 12000]  # no midway requests in the outcome stage
+    assert calls[8:] == ['full'] * 3      # the right_track request is added; no midway in the outcome stage
+    assert [r['group'] for r in study.read_json(cal.result_file('outcome', 'sofar'))['rows']] == [
+        'finished_wrong', 'finished_wrong', 'right_track']
     with pytest.raises(RuntimeError, match='unknown stage or candidate'):
         cal.run('probe', ['nope'], 3)
+    with pytest.raises(RuntimeError, match='does not run that group'):
+        cal.run('outcome', ['sofar'], None, ['midway'])
