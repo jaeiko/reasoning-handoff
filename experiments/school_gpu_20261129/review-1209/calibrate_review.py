@@ -9,13 +9,22 @@ user's wording of the cue) asks for a triage:
 * the provider's reasoning is right  -> take it over as it is and continue from where it stopped;
 * the provider's reasoning is wrong  -> find where it went wrong, redo from there, then answer.
 
-review_v3 lost answers on prefixes that stop right before the answer, where a working triage has
-nothing to repair, and it did not repair AIME Q9 "57", the case the professor named. So a candidate
-prompt is measured here on prefixes whose state is known, before any full run:
+What the audit of review_v3 showed (12/11, 244 unique requests):
+
+* On the 15 finished provider solutions that end on a wrong answer, the receiver repaired none and
+  gave the same wrong answer as the plain continuation in 14. On AIME Q9 "57", the case the professor named, the
+  8B called the 4B's work "my previous reasoning", tried again for 1,808 tokens, found a different
+  count, and then went back to 57 "given the time I've spent".
+* The cue hardly changed how much the receiver writes (median 9,492 vs 9,028 tokens for 4B->8B and
+  8,365 vs 8,455 for 8B->4B on prefixes without the answer).
+* Every cell is one sample and the plain continuation was never sampled twice, so it is unknown how
+  many of the 6 gains and 19 losses are chance.
+
+So a candidate prompt is measured here on prefixes whose state is known, before any full run:
 
   right_track     정답 노출 전 cuts. The provider's reasoning stops right before the answer first
                   appears, and the plain continuation got every one of them right. A working prompt
-                  keeps them right and adds few tokens.
+                  keeps them right.
   finished_wrong  complete provider reasoning (offline 100%) that never reaches the answer. A working
                   prompt lets the receiver notice the error and repair some of them (Q9 "57" is one).
   midway          unfinished reasoning (offline 50%, no answer yet). The receiver has to go on
@@ -25,11 +34,16 @@ Stages: `probe` gives each request 300 thinking tokens, to read how the receiver
 runs right_track and finished_wrong to an answer under a planned cap (a capped answer is still scored).
 `list` and `summary` need no model.
 
-Selection rule, fixed before any row is read. A candidate passes only if it loses none of the
-right_track answers. Among the passing candidates, the one that repairs more finished_wrong prefixes
-wins; on a tie, the one that adds fewer tokens. If none passes, the one with the fewest right_track
-losses is reported and no full run starts without the user. The choice uses AIME prefixes, so the AIME
-numbers of the chosen prompt are in-sample for that choice; MMLU-Pro is the out-of-sample check.
+References measured with the candidates: `plain` is the plain continuation with the original seed (it
+must reproduce the saved answers), and `plain_s18` is the plain continuation with another seed. The
+second one gives the number of answers that change by chance alone.
+
+Selection rule, fixed before any outcome row is read. A candidate passes only if it loses no more
+right_track answers than `plain_s18` does. Among the passing candidates, the one that repairs more
+finished_wrong prefixes wins; on a tie, the one that adds fewer tokens. If no candidate repairs
+more than `plain_s18`, that is the result, and no full run starts without the user. The choice uses
+AIME prefixes, so the AIME numbers of the chosen prompt are in-sample for that choice; MMLU-Pro is
+the out-of-sample check.
 """
 import argparse
 import fcntl
@@ -52,7 +66,7 @@ SMALL, LARGE = rc.SMALL, rc.LARGE
 STORE = HERE/'calibration-1211'
 GROUPS = ('right_track', 'finished_wrong', 'midway')
 BUDGETS = dict(probe=dict(right_track=300, finished_wrong=300, midway=300),
-               outcome=dict(right_track=6000, finished_wrong=12000))
+               outcome=dict(right_track=8000, finished_wrong=12000))
 # Cases read by hand in review_v3; they are always part of a sample.
 PINNED = {(SMALL, 'aime2025/test/9'), (SMALL, 'aime2025/test/20'), (SMALL, 'aime2025/test/1'),
           (LARGE, 'aime2025/test/19')}
@@ -78,6 +92,20 @@ NOTE = {
             "over as it is and continue from exactly where it stops. If it is wrong, work out where it went "
             "wrong, redo the reasoning from there, and then give the answer."),
 }
+# The provider's reasoning shown in the question turn as another model's attempt; the receiver's thinking
+# starts empty. This is a different way to hand the reasoning over (it is no longer the receiver's own
+# thought), measured here because the receiver of review_v3 treated the received reasoning as its own.
+_ATTEMPT = "\n\n--- reasoning so far ---\n{attempt}\n--- end of the reasoning so far ---"
+EXTERNAL = {
+    SMALL: ("Another, smaller model (Qwen3-4B) started on this problem. Its reasoning so far stops partway and is "
+            "given below. First check whether it has been heading in the right direction for this problem. If it "
+            "is right, take it over as it is and continue from exactly where it stops. If it is wrong, work out "
+            "where it went wrong, redo the reasoning from there, and then give the answer." + _ATTEMPT),
+    LARGE: ("Another, larger model (Qwen3-8B) started on this problem. Its reasoning so far stops partway and is "
+            "given below; it is most likely right. Check its direction only briefly. If it is right, take it over "
+            "as it is and continue from exactly where it stops. If it is wrong, work out where it went wrong, "
+            "redo the reasoning from there, and then give the answer." + _ATTEMPT),
+}
 NONE = {SMALL: '', LARGE: ''}
 
 
@@ -88,6 +116,7 @@ def _each(tail, source=BODY):
 CANDIDATES = {
     # References under the same harness: the plain continuation and the cue of the first review run.
     'plain': dict(cue=NONE, note=NONE),
+    'plain_s18': dict(cue=NONE, note=NONE, seed=18),
     'v3': dict(cue=dict(rc.CUES), note=NONE),
     # In-thought cue that ends on a judgement of the received reasoning, not on re-reading the problem.
     'sofar': dict(cue=_each(' So far, the reasoning'), note=NONE),
@@ -97,7 +126,24 @@ CANDIDATES = {
     # Instruction in the question turn plus a short in-thought start of the check.
     'note_sofar': dict(cue={k: '\n\nBefore continuing, let me check the reasoning so far. So far, the reasoning'
                             for k in (SMALL, LARGE)}, note=NOTE),
+    # The provider's reasoning as another model's attempt in the question turn; empty thinking.
+    'external': dict(cue=NONE, note=NONE, external=EXTERNAL),
 }
+
+
+def solve(model, item, cfg, budget, prefix, seed=17):
+    """study.solve; another seed goes through the same pinned solver with only the seed changed."""
+    if seed == 17:
+        return study.solve(model, item, cfg, budget, prefix)
+    pinned = study.ctl.solve
+
+    def seeded(journal, model_, item_, _seed, config, budget_, prefix_=''):
+        return pinned(journal, model_, item_, seed, config, budget_, prefix_)
+    study.ctl.solve = seeded
+    try:
+        return study.solve(model, item, cfg, budget, prefix)
+    finally:
+        study.ctl.solve = pinned
 
 
 def with_note(item, note):
@@ -154,26 +200,32 @@ def ask(models, cfg, req, name, budget):
     """One receiver request for a candidate; the request is checked before the row is built."""
     cand, cell = CANDIDATES[name], req['cell']
     provider, receiver = cell['provider'], other(cell['provider'])
-    cue, note = cand['cue'][provider], cand['note'][provider]
+    cue, note, seed = cand['cue'][provider], cand['note'][provider], cand.get('seed', 17)
+    external = cand.get('external')
+    if external:
+        note, prefix = external[provider].format(attempt=req['text']), ''
+    else:
+        prefix = req['text'] + cue
     item = with_note(cell['item'], note)
-    prefix = req['text'] + cue
-    res = study.solve(models[receiver], item, cfg[item['dataset']], budget, prefix)
+    res = solve(models[receiver], item, cfg[item['dataset']], budget, prefix, seed)
     shared = dict(candidate=name, group=req['group'], item=cell['item']['id'], provider=provider, receiver=receiver,
                   cells=req['cells'], prefix_tokens=req['prefix_tokens'], prefix_sha=req['key'][1], budget=budget,
-                  status=res['status'], gold=cell['item']['answer'], old_correct=req['old_correct'],
+                  seed=seed, status=res['status'], gold=cell['item']['answer'], old_correct=req['old_correct'],
                   source_stop=cell['stop'], prefix_tail=req['text'][-300:], seconds=res['seconds'])
     if not res['stages']:  # the prefix plus this cap does not fit the receiver's context
         return dict(shared, cause=res.get('cause'), predicted=None, correct=False, trace_tokens=0,
                     termination='not_sent', starts_with='', ends_with='', prompt_sha=None)
     st = res['stages'][0]
-    require(st['model'] == receiver and st['prompt'].endswith('<think>\n'+prefix+'\n')
+    require(st['model'] == receiver and st['prompt'].endswith('<think>\n'+(prefix+'\n' if prefix else ''))
             and st['prompt'].count('<think>\n') == 1, 'calibration request lost the prefix or the open thinking')
     head = st['prompt'].split('<think>\n')[0]
-    require((note in head) if note else ('Note: the reasoning already in your thinking' not in head),
+    require((note in head) if note else ('Note: the reasoning already in your thinking' not in head
+                                         and '--- reasoning so far ---' not in head),
             'question turn does not match the candidate')
     if cell['action'] == 'cut' and not note:
-        require(st['prompt'] == cell['screened_ref']['prompt'][:-1] + cue + '\n'
-                and st['seed'] == cell['screened_ref']['seed'] and st['sampling'] == cell['screened_ref']['sampling'],
+        ref = cell['screened_ref']
+        require(st['prompt'] == ref['prompt'][:-1] + cue + '\n' and st['sampling'] == ref['sampling']
+                and (st['seed'] == ref['seed']) == (seed == 17),
                 'calibration request differs from the earlier screened request by more than the cue')
     tr = res.get('additional_trace') or {}
     text = tr.get('text') or ''
@@ -238,6 +290,7 @@ def run(stage, names, per_group):
                         rows.append(ask(models, cfg, req, name, BUDGETS[stage][req['group']]))
                         study.atomic_json(result_file(stage, name), dict(
                             stage=stage, candidate=name, cue=CANDIDATES[name]['cue'], note=CANDIDATES[name]['note'],
+                            external=CANDIDATES[name].get('external'), seed=CANDIDATES[name].get('seed', 17),
                             budgets=BUDGETS[stage], load_seconds=seconds, at=study.now(), rows=rows,
                             summary=summarize(rows)))
                 state('completed', stage=stage, candidates=names)

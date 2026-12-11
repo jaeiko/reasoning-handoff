@@ -97,7 +97,7 @@ def test_candidates_keep_the_users_wording_and_differ_by_provider():
     assert cal.CANDIDATES['v3']['cue'] == rc.CUES
 
 
-@pytest.mark.parametrize('name', sorted(cal.CANDIDATES))
+@pytest.mark.parametrize('name', sorted(n for n in cal.CANDIDATES if n != 'external'))
 def test_ask_sends_the_prefix_the_cue_and_the_note(tmp_path, models, name):
     req = cal.requests(cells(tmp_path, models))[0]
     row = cal.ask(models, CFG, req, name, 300)
@@ -108,6 +108,42 @@ def test_ask_sends_the_prefix_the_cue_and_the_note(tmp_path, models, name):
     assert row['group'] == 'right_track' and row['receiver'] == LARGE and row['budget'] == 300
     assert row['old_correct'] is True and row['gold'] == '81' and row['cells'] == ['online:16384', 'offline:100']
     assert row['trace_tokens'] <= 300 and row['termination'] in ('natural', 'budget')
+    assert row['seed'] == (18 if name == 'plain_s18' else 17)
+
+
+def test_another_seed_changes_only_the_seed(tmp_path, models, monkeypatch):
+    req = cal.requests(cells(tmp_path, models))[0]
+    seen = []
+    real = study.solve
+    monkeypatch.setattr(study, 'solve', lambda *a, **k: seen.append(real(*a, **k)) or seen[-1])
+    cal.ask(models, CFG, req, 'plain', 300)
+    pinned = study.ctl.solve
+    cal.ask(models, CFG, req, 'plain_s18', 300)
+    first, second = (r['stages'][0] for r in seen)
+    assert first['prompt'] == second['prompt'] == req['cell']['screened_ref']['prompt']
+    assert first['sampling'] == second['sampling'] and first['seed'] == req['cell']['screened_ref']['seed']
+    assert second['seed'] == study.case_seed(18, t.ITEM['id'], models[LARGE].spec.key) != first['seed']
+    assert study.ctl.solve is pinned  # the pinned solver is put back
+
+
+def test_external_shows_the_reasoning_as_another_models_attempt(tmp_path, models):
+    for req in (cal.requests(cells(tmp_path, models))[0], cal.requests(cells(tmp_path, models))[3]):
+        provider = req['cell']['provider']
+        seen = []
+        real = study.solve
+        study.solve = lambda *a, **k: seen.append(real(*a, **k)) or seen[-1]
+        try:
+            row = cal.ask(models, CFG, req, 'external', 300)
+        finally:
+            study.solve = real
+        prompt = seen[0]['stages'][0]['prompt']
+        head = prompt.split('<think>\n')[0]
+        assert prompt.endswith('<think>\n') and prompt.count('<think>\n') == 1  # the thinking starts empty
+        assert '--- reasoning so far ---\n' + req['text'] + '\n--- end of the reasoning so far ---' in head
+        assert ('smaller model (Qwen3-4B)' in head) == (provider == SMALL)
+        assert ('larger model (Qwen3-8B)' in head and 'most likely right' in head) == (provider == LARGE)
+        assert head.index(req['cell']['item']['question']) < head.index('--- reasoning so far') < head.index('Return a single integer')
+        assert row['prompt_sha'] == rs.sha_text(prompt) and row['seed'] == 17
 
 
 def test_ask_refuses_a_request_that_changed_more_than_the_cue(tmp_path, models):
@@ -155,6 +191,6 @@ def test_run_saves_each_row_and_resumes(tmp_path, models, monkeypatch):
     cal.run('probe', ['plain', 'sofar'], 3)
     assert len(calls) == 8  # saved rows are not measured again
     cal.run('outcome', ['sofar'], None)
-    assert calls[8:] == [6000, 12000, 12000]  # no midway requests in the outcome stage
+    assert calls[8:] == [8000, 12000, 12000]  # no midway requests in the outcome stage
     with pytest.raises(RuntimeError, match='unknown stage or candidate'):
         cal.run('probe', ['nope'], 3)
