@@ -65,6 +65,12 @@ References measured with the candidates: `plain` is the plain continuation with 
 must reproduce the saved answers), and `plain_s18` is the plain continuation with another seed. The
 second one gives the number of answers that change by chance alone.
 
+Stage `alone` (12/12) runs one model alone on an item with other seeds. The groups above rest on what each
+model did alone in one sample (seed 17): "repairable" means the 4B was wrong alone and the 8B right alone, and
+that holds for two items only (Q10 and Q17). When the plain continuation, review_v3 and `external` all stay at 1
+or 2 right of those 10 prefixes, the question is how often the 8B solves the two items alone at all. Seed 17 is
+run again first; it must reproduce the saved solo result.
+
 Selection rule, fixed before any outcome row is read. A candidate passes only if it loses no more
 right_track answers than `plain_s18` does. Among the passing candidates, the one with more right
 answers on repairable and finished_wrong prefixes together wins; on a tie, the one that adds fewer
@@ -379,6 +385,69 @@ def run(stage, names, per_group, groups=None):
                     m.close()
 
 
+def alone_baseline(baseline):
+    """(model, item) -> what that model did alone in the reported run (seed 17)."""
+    out = {}
+    for (item_id, provider, _, _), row in baseline.items():
+        out[(other(provider), item_id)] = dict(correct=row.get('solo_full_correct') == 'True',
+                                               tokens=row.get('solo_full_tokens'))
+    return out
+
+
+def alone(models, cfg, item, model, seed, known=None):
+    """One model alone on one item: the question with an empty open thinking and the budget of a reported run."""
+    res = solve(models[model], item, cfg[item['dataset']], 'full', '', seed)
+    require(bool(res['stages']), 'the question alone does not fit the context')
+    st = res['stages'][0]
+    require(st['model'] == model and st['prompt'].endswith('<think>\n') and st['prompt'].count('<think>\n') == 1
+            and (st['seed'] == study.case_seed(17, item['id'], models[model].spec.key)) == (seed == 17),
+            'solo request is not the question with an empty open thinking')
+    tr = res.get('additional_trace') or {}
+    text = tr.get('text') or ''
+    return dict(candidate='alone', item=item['id'], model=model, seed=seed, status=res['status'], gold=item['answer'],
+                predicted=res['evaluation'].get('answer'),
+                correct=bool(res['status'] == 'completed' and res['evaluation'].get('correct')),
+                trace_tokens=len(tr.get('ids') or []), termination=tr.get('termination'),
+                room=tr.get('effective_budget'), input_tokens=st.get('input_tokens'), seconds=res['seconds'],
+                flags=res.get('flags'), reported_seed_17=known, starts_with=text[:700], ends_with=text[-400:],
+                text=text, prompt_sha=rs.sha_text(st['prompt']))
+
+
+def run_alone(item_ids, model_keys, seeds):
+    STORE.mkdir(exist_ok=True)
+    with (STORE/'worker.lock').open('a') as single:
+        fcntl.flock(single, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        data, cfg, _, _, _, _ = rs.prepare()
+        items = {i['id']: i for ds in rc.DATASETS for i in data[ds]}
+        require(bool(item_ids and seeds and model_keys) and all(i in items for i in item_ids)
+                and all(m in (SMALL, LARGE) for m in model_keys), 'unknown item or model')
+        known = alone_baseline(rs.baseline_rows())
+        todo = [(m, i, s) for m in model_keys for s in seeds for i in item_ids]
+        with (base.BASE/'.controlled-pilot.lock').open('a') as gpu:
+            state('waiting_for_gpu_lock', stage='alone')
+            fcntl.flock(gpu, fcntl.LOCK_EX)
+            state('loading_models', stage='alone')
+            models, seconds = rc.load_models(cfg)
+            try:
+                path = STORE/'alone.json'
+                rows = study.read_json(path)['rows'] if path.exists() else []
+                done = {(r['model'], r['item'], r['seed']) for r in rows}
+                for m, i, s in todo:
+                    if (m, i, s) in done:
+                        continue
+                    state('running', stage='alone', rows=len(rows), of=len(todo), item=i, model=m, seed=s)
+                    rows.append(alone(models, cfg, items[i], m, s, known.get((m, i))))
+                    study.atomic_json(path, dict(stage='alone', budget='full', load_seconds=seconds, at=study.now(),
+                                                 rows=rows))
+                state('completed', stage='alone')
+            except BaseException as error:
+                state('failed', stage='alone', error=repr(error), detail=traceback.format_exc())
+                raise
+            finally:
+                for m in models.values():
+                    m.close()
+
+
 def listing(per_group):
     _, _, _, _, _, cells = rs.prepare()
     reqs = requests(cells, rs.baseline_rows())
@@ -395,13 +464,18 @@ def listing(per_group):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['list', 'probe', 'outcome', 'summary'])
+    parser.add_argument('action', choices=['list', 'probe', 'outcome', 'summary', 'alone'])
     parser.add_argument('names', nargs='*')
     parser.add_argument('--per-group', type=int, default=None,
                         help='requests per provider and group (default: 3 for probe and list, all for outcome)')
     parser.add_argument('--groups', nargs='+', choices=GROUPS, default=None, help='only these groups')
+    parser.add_argument('--items', nargs='+', default=None, help='alone: item ids, or AIME item numbers')
+    parser.add_argument('--models', nargs='+', choices=[SMALL, LARGE], default=[LARGE], help='alone: which models')
+    parser.add_argument('--seeds', nargs='+', type=int, default=[17, 18, 19, 20], help='alone: seeds, 17 first')
     args = parser.parse_args()
-    if args.action == 'list':
+    if args.action == 'alone':
+        run_alone(['aime2025/test/'+i if i.isdigit() else i for i in args.items or []], args.models, args.seeds)
+    elif args.action == 'list':
         listing(args.per_group or 3)
     elif args.action == 'summary':
         print(json.dumps({stage: summarize([r for n in (args.names or CANDIDATES) for r in read_rows(stage, n)])

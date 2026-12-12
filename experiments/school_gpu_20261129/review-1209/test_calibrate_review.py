@@ -274,3 +274,54 @@ def test_run_saves_each_row_and_resumes(tmp_path, models, monkeypatch):
         cal.run('probe', ['nope'], 3)
     with pytest.raises(RuntimeError, match='does not run that group'):
         cal.run('outcome', ['sofar'], None, ['midway'])
+
+
+def test_alone_is_the_question_with_an_empty_thinking_and_the_full_budget(models):
+    seen = []
+    real = study.solve
+    study.solve = lambda *a, **k: seen.append((a, real(*a, **k))) or seen[-1][1]
+    try:
+        first = cal.alone(models, CFG, t.ITEM, LARGE, 17, dict(correct=True, tokens='9'))
+        second = cal.alone(models, CFG, t.ITEM, LARGE, 18)
+    finally:
+        study.solve = real
+    (args, res), (_, other_res) = seen
+    assert args[3] == 'full' and args[4] == ''
+    sent, resent = res['stages'][0], other_res['stages'][0]
+    assert sent['prompt'].endswith('<think>\n') and sent['prompt'].count('<think>\n') == 1
+    assert t.ITEM['question'] in sent['prompt'] and sent['prompt'] == resent['prompt']
+    assert sent['seed'] == study.case_seed(17, t.ITEM['id'], models[LARGE].spec.key)
+    assert resent['seed'] == study.case_seed(18, t.ITEM['id'], models[LARGE].spec.key) != sent['seed']
+    assert first['model'] == LARGE and first['seed'] == 17 and first['reported_seed_17'] == dict(correct=True, tokens='9')
+    assert second['seed'] == 18 and second['reported_seed_17'] is None and second['gold'] == '81'
+    assert 0 < first['room'] <= t.CFG['full_thinking_tokens'] and first['trace_tokens'] <= first['room']
+    assert first['prompt_sha'] == rs.sha_text(sent['prompt'])
+
+
+def test_alone_baseline_reads_what_the_receiver_did_alone():
+    baseline = {('aime2025/test/10', SMALL, 'online', 8192): dict(solo_full_correct='True', solo_full_tokens='23374'),
+                ('aime2025/test/10', LARGE, 'online', 8192): dict(solo_full_correct='False', solo_full_tokens='31000')}
+    assert cal.alone_baseline(baseline) == {(LARGE, 'aime2025/test/10'): dict(correct=True, tokens='23374'),
+                                            (SMALL, 'aime2025/test/10'): dict(correct=False, tokens='31000')}
+
+
+def test_run_alone_saves_each_row_and_resumes(tmp_path, models, monkeypatch):
+    monkeypatch.setattr(cal, 'STORE', tmp_path/'calibration')
+    monkeypatch.setattr(rs, 'prepare', lambda: ({'aime2025': [t.ITEM]}, CFG, None, None, None, []))
+    monkeypatch.setattr(rs, 'baseline_rows', lambda: {(t.ITEM['id'], SMALL, 'online', 8192):
+                                                      dict(solo_full_correct='True', solo_full_tokens='12')})
+    monkeypatch.setattr(rc, 'load_models', lambda cfg: (models, {SMALL: 1.0, LARGE: 1.0}))
+    monkeypatch.setattr(cal.base, 'BASE', tmp_path)
+    monkeypatch.setattr(MockBackend, 'close', lambda self: None, raising=False)
+    calls = []
+    real = study.solve
+    monkeypatch.setattr(study, 'solve', lambda *a, **k: calls.append(a[0].spec.key) or real(*a, **k))
+    cal.run_alone([t.ITEM['id']], [LARGE], [17, 18])
+    saved = study.read_json(tmp_path/'calibration'/'alone.json')
+    assert [(r['model'], r['seed']) for r in saved['rows']] == [(LARGE, 17), (LARGE, 18)] and saved['budget'] == 'full'
+    assert saved['rows'][0]['reported_seed_17'] == dict(correct=True, tokens='12')
+    assert study.read_json(tmp_path/'calibration'/'status.json')['state'] == 'completed'
+    cal.run_alone([t.ITEM['id']], [LARGE, SMALL], [17, 18, 19])
+    assert len(calls) == 6 and calls[2:] == [models[LARGE].spec.key] + [models[SMALL].spec.key] * 3
+    with pytest.raises(RuntimeError, match='unknown item or model'):
+        cal.run_alone(['aime2025/test/99'], [LARGE], [17])
