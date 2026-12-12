@@ -28,7 +28,7 @@ from handoff.backend import MockBackend
 SMALL, LARGE = study.MODEL_KEYS
 ITEM = t.ITEM
 PROMPTS = ('user', 'sofar', 'sofar_strict', 'note', 'note_sofar', 'note_sofar_strict', 'external',
-           'first', 'first_strict', 'first_recompute', 'colon', 'note_first', 'external_first')
+           'first', 'first_strict', 'first_recompute', 'colon', 'first_restart', 'note_first', 'external_first')
 
 
 @pytest.fixture
@@ -101,7 +101,8 @@ def test_a_keep_cell_gets_its_original_prefix_with_the_review_prompt(make, name)
     assert memo == {(LARGE, raw['prompt_sha']): raw}
 
 
-@pytest.mark.parametrize('name', ['user', 'sofar', 'sofar_strict', 'first', 'first_strict', 'first_recompute', 'colon'])
+@pytest.mark.parametrize('name', ['user', 'sofar', 'sofar_strict', 'first', 'first_strict', 'first_recompute', 'colon',
+                                  'first_restart'])
 def test_a_cut_cell_gets_the_earlier_screened_request_plus_the_cue(tmp_path, models, make, name):
     fresh = make(name)
     cell = t.screened_cell(tmp_path, models, SMALL)

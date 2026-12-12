@@ -71,12 +71,27 @@ that holds for two items only (Q10 and Q17). When the plain continuation, review
 or 2 right of those 10 prefixes, the question is how often the 8B solves the two items alone at all. Seed 17 is
 run again first; it must reproduce the saved solo result.
 
+What `first` and stage `alone` showed (12/12). On the 10 repairable prefixes `first` was right on 1 (plain 1,
+plain_s18 2, review_v3 2, external 1) and on the 15 finished wrong solutions on none. The 8B alone solved Q10
+with seed 17 only (seeds 18 and 19 wrong), so Q10 is not an item the 8B solves; it solved Q17 with seeds 17
+and 18 (the other runs were not finished when this was written). On Q17 the receiver did what the cue asks
+for up to a point: on two of the five prefixes it named the 4B's mistake ("the number of internal sides in a
+2x2 grid of squares should be 4. But according to my previous count, I had five. Where is the mistake?"), then
+went on inside the 4B's labelling and case split and ended on a guess ("Given that I'm stuck, I'll conclude
+that the answer is 60"). `first_restart` adds one sentence for that case: after a mistake is found, go back to
+the problem statement instead of patching. It is measured on the Q17 prefixes first
+(`outcome first_restart --groups repairable --items 17`).
+
 Selection rule, fixed before any outcome row is read. A candidate passes only if it loses no more
 right_track answers than `plain_s18` does. Among the passing candidates, the one with more right
 answers on repairable and finished_wrong prefixes together wins; on a tie, the one that adds fewer
 tokens. If no candidate has more of them right than `plain_s18`, that is the result, and no full run
 starts without the user. The choice uses AIME prefixes, so the AIME numbers of the chosen prompt are
 in-sample for that choice; MMLU-Pro is the out-of-sample check.
+
+12/12: no candidate had more of them right than `plain_s18`, and the user decided to run the full AIME rerun
+with the new prompt. select_review.py applies the right_track part of the rule to the prompt that goes into
+that run (`guard`) and decides between `first` and `first_restart` (`choose`).
 """
 import argparse
 import fcntl
@@ -151,6 +166,9 @@ COLON = '\n\nCheck of the reasoning so far:'
 # What the review of review_v3 did not do on Q17: it re-read the earlier totals and called them correct.
 RECOMPUTE = ' To check it, I will recompute the key intermediate results myself rather than only re-read them.'
 OPEN = '\n\nBefore continuing, let me check the reasoning so far. Checking it, first,'
+# What the review of `first` did not do on Q17: it named the mistake and kept working inside the earlier setup.
+RESTART = (" If I find a mistake, I will not patch the earlier reasoning or keep its notation and case split; "
+           "I will go back to the problem statement and solve the problem again in my own way before answering.")
 # With `external` the thinking starts empty; these are its first words, so the receiver checks the given
 # reasoning and goes on from it rather than solving the problem again from its first step.
 OPEN_EXTERNAL = ('Rather than starting over, let me check the given reasoning and continue from where it stops. '
@@ -182,6 +200,8 @@ CANDIDATES = {
     'first_strict': dict(cue=_each(STRICT_I + FIRST), note=NONE),
     'first_recompute': dict(cue=_each(RECOMPUTE + FIRST), note=NONE),
     'colon': dict(cue=_each(COLON), note=NONE),
+    # Third round: after a mistake is found, start again from the problem statement.
+    'first_restart': dict(cue=_each(RESTART + FIRST), note=NONE),
     'note_first': dict(cue={k: OPEN for k in (SMALL, LARGE)}, note=NOTE),
     # Another model's attempt in the question turn; the receiver's own thinking opens with the check.
     'external_first': dict(cue={k: OPEN_EXTERNAL for k in (SMALL, LARGE)}, note=NONE, external=EXTERNAL),
@@ -347,7 +367,8 @@ def state(label, **fields):
     study.atomic_json(STORE/'status.json', dict(state=label, pid=os.getpid(), at=study.now(), **fields))
 
 
-def run(stage, names, per_group, groups=None):
+def run(stage, names, per_group, groups=None, items=None):
+    """Measure the candidates on the sampled requests; `groups` and `items` limit the requests, saved rows stay."""
     require(stage in BUDGETS and names and all(n in CANDIDATES for n in names), 'unknown stage or candidate')
     require(all(g in BUDGETS[stage] for g in groups or ()), 'this stage does not run that group')
     STORE.mkdir(exist_ok=True)
@@ -355,7 +376,8 @@ def run(stage, names, per_group, groups=None):
         fcntl.flock(single, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _, cfg, _, _, _, cells = rs.prepare()
         todo = [r for r in sample(requests(cells, rs.baseline_rows()), per_group)
-                if r['group'] in (groups or BUDGETS[stage])]
+                if r['group'] in (groups or BUDGETS[stage]) and (items is None or r['cell']['item']['id'] in items)]
+        require(bool(todo), 'no request is left for these groups and items')
         with (base.BASE/'.controlled-pilot.lock').open('a') as gpu:
             state('waiting_for_gpu_lock', stage=stage, candidates=names)
             fcntl.flock(gpu, fcntl.LOCK_EX)
@@ -469,12 +491,14 @@ if __name__ == '__main__':
     parser.add_argument('--per-group', type=int, default=None,
                         help='requests per provider and group (default: 3 for probe and list, all for outcome)')
     parser.add_argument('--groups', nargs='+', choices=GROUPS, default=None, help='only these groups')
-    parser.add_argument('--items', nargs='+', default=None, help='alone: item ids, or AIME item numbers')
+    parser.add_argument('--items', nargs='+', default=None,
+                        help='item ids, or AIME item numbers (alone: the items to run; probe and outcome: only these)')
     parser.add_argument('--models', nargs='+', choices=[SMALL, LARGE], default=[LARGE], help='alone: which models')
     parser.add_argument('--seeds', nargs='+', type=int, default=[17, 18, 19, 20], help='alone: seeds, 17 first')
     args = parser.parse_args()
+    item_ids = ['aime2025/test/'+i if i.isdigit() else i for i in args.items] if args.items else None
     if args.action == 'alone':
-        run_alone(['aime2025/test/'+i if i.isdigit() else i for i in args.items or []], args.models, args.seeds)
+        run_alone(item_ids or [], args.models, args.seeds)
     elif args.action == 'list':
         listing(args.per_group or 3)
     elif args.action == 'summary':
@@ -482,4 +506,4 @@ if __name__ == '__main__':
                           for stage in BUDGETS}, ensure_ascii=False, indent=1))
     else:
         run(args.action, args.names, args.per_group if args.per_group else 3 if args.action == 'probe' else None,
-            args.groups)
+            args.groups, item_ids)

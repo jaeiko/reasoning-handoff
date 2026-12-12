@@ -115,7 +115,8 @@ def test_note_goes_between_the_task_and_the_answer_format():
 def test_candidates_keep_the_users_wording_and_differ_by_provider():
     tails = dict(user='give the answer.', sofar=' So far, the reasoning', sofar_strict=' So far, the reasoning',
                  first=' Checking the reasoning so far, first,', first_strict=' Checking the reasoning so far, first,',
-                 first_recompute=' Checking the reasoning so far, first,', colon='\n\nCheck of the reasoning so far:')
+                 first_recompute=' Checking the reasoning so far, first,', colon='\n\nCheck of the reasoning so far:',
+                 first_restart=' Checking the reasoning so far, first,')
     for name in tails:
         small, large = cal.CANDIDATES[name]['cue'][SMALL], cal.CANDIDATES[name]['cue'][LARGE]
         for cue in (small, large):
@@ -128,6 +129,8 @@ def test_candidates_keep_the_users_wording_and_differ_by_provider():
             assert cue.endswith('give the answer.') == (name == 'user')      # `user` is the wording and nothing else
             assert ('I will not keep the earlier result just because it is already written' in cue) == name.endswith('strict')
             assert ('recompute the key intermediate results myself' in cue) == (name == 'first_recompute')
+            assert ('go back to the problem statement and solve the problem again in my own way' in cue) == (
+                name == 'first_restart')
         assert 'most likely right' in large and 'most likely right' not in small
         assert 'it may contain a mistake' in small and 'it may contain a mistake' not in large
     assert cal.CANDIDATES['plain'] == dict(cue=cal.NONE, note=cal.NONE)
@@ -270,6 +273,13 @@ def test_run_saves_each_row_and_resumes(tmp_path, models, monkeypatch):
     assert calls[8:] == ['full'] * 3      # the right_track request is added; no midway in the outcome stage
     assert [r['group'] for r in study.read_json(cal.result_file('outcome', 'sofar'))['rows']] == [
         'finished_wrong', 'finished_wrong', 'right_track']
+    cal.run('outcome', ['first'], None, ['finished_wrong'], ['aime2025/test/99'] + [made[0]['item']['id']])
+    first = study.read_json(cal.result_file('outcome', 'first'))['rows']
+    assert first and {r['item'] for r in first} == {made[0]['item']['id']}  # only the items that were asked for
+    assert len(first) == sum(r['item'] == made[0]['item']['id'] and r['group'] == 'finished_wrong'
+                             for r in study.read_json(cal.result_file('outcome', 'sofar'))['rows'])
+    with pytest.raises(RuntimeError, match='no request is left'):
+        cal.run('outcome', ['first'], None, ['finished_wrong'], ['aime2025/test/99'])
     with pytest.raises(RuntimeError, match='unknown stage or candidate'):
         cal.run('probe', ['nope'], 3)
     with pytest.raises(RuntimeError, match='does not run that group'):
