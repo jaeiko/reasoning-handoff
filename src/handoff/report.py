@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .audit import audit_run, trace_from_raw
 from .core import ModelSpec, atomic_json, digest, read_json
-from .plan import planned_cases, solo_conditions
+from .plan import FREE_GENERATION, OFFLINE_TRANSFER, planned_cases, solo_conditions
 
 
 def paired_bootstrap(differences, repetitions=5000, seed=1729):
@@ -48,6 +48,22 @@ def group_key(row):
         row.get("ratio"),
         row.get("budget"),
     )
+
+
+def free_generation_summary(records):
+    """Diagnostics that stay visible next to free-generation accuracy."""
+    done = [r for r in records if r["status"] == "completed"]
+    tokens = [r["continuation"]["tokens"] for r in done]
+    return {
+        "fg_completed": len(done),
+        "fg_context_unavailable": sum(r.get("reason") == "receiver_context_limit" for r in records),
+        "fg_natural_close": sum(r["continuation"]["natural_close"] for r in done),
+        "fg_thought_cap_reached": sum(not r["continuation"]["natural_close"] for r in done),
+        "fg_zero_additional_thought": sum(r["continuation"]["zero_additional_thought"] for r in done),
+        "fg_mean_additional_thought_tokens": statistics.mean(tokens) if tokens else None,
+        "fg_median_additional_thought_tokens": statistics.median(tokens) if tokens else None,
+        "fg_max_additional_thought_tokens": max(tokens) if tokens else None,
+    }
 
 
 def paired_comparison(records, baselines, seeds, excluded_item_ids=frozenset(), item_groups=None):
@@ -247,7 +263,7 @@ def summarize(directory, allow_synthetic=False):
             "accuracy": accuracy_unfiltered,
             "accuracy_unfiltered": accuracy_unfiltered,
             "accuracy_excluding_gold_surface_match": (accuracy_filtered if condition in (
-                "handoff", "self", "online_handoff") else None),
+                *OFFLINE_TRANSFER, "online_handoff") else None),
             # 완료 기록만 집계. invalid_source 기록은 생성이 없으므로 율 계산에서 제외한다.
             "strict_answer_only_rate": statistics.mean(
                 r["evaluation"].get("strict_answer_only", False)
@@ -347,7 +363,7 @@ def summarize(directory, allow_synthetic=False):
             if r.get("generation", {}).get("peak_allocated_bytes") is not None
         ]
         row["max_receiver_device_peak_allocated_bytes"] = max(memory) if memory else None
-        if condition in ("handoff", "self"):
+        if condition in OFFLINE_TRANSFER:
             sources = [
                 rows_by_key.get(("solo_on", record["item_id"], provider, record["seed"]), {})
                 .get("generation", {})
@@ -424,7 +440,7 @@ def summarize(directory, allow_synthetic=False):
             for r in prefixes
         )
         row["prefix_budget_ok"] = row["prefix_budget_exceeded"] == 0 if prefixes else None
-        if condition in ("handoff", "self", "online_handoff") and not ungraded and complete_group:
+        if condition in (*OFFLINE_TRANSFER, "online_handoff") and not ungraded and complete_group:
             for solo in solo_conditions(manifest["config"]):
                 baseline_key = (
                     dataset,
@@ -444,6 +460,20 @@ def summarize(directory, allow_synthetic=False):
                 row["paired_excluding_gold_surface_match_vs_" + solo] = paired_comparison(
                     records, baselines, seeds, exposed_item_ids, item_groups=item_groups or None
                 )
+        if condition in FREE_GENERATION:
+            row.update(free_generation_summary(records))
+            pair_key = (dataset, FREE_GENERATION[condition], provider, receiver, ratio, budget)
+            pairs = {(r["item_id"], r["seed"]): r for r in groups.get(pair_key, [])}
+            if (not ungraded and complete_group
+                    and {digest(r["key"]) for r in pairs.values()} == expected_groups.get(pair_key, set())):
+                # Same item, seed, receiver and donor cut; only the receiver policy differs.
+                row["paired_vs_force_answer"] = paired_comparison(
+                    records, pairs, seeds, item_groups=item_groups or None)
+                delivered = {k for k, r in pairs.items() if r["status"] == "completed"}
+                row["paired_vs_force_answer_delivered"] = paired_comparison(
+                    [r for r in records if r["status"] == "completed"
+                     and (r["item_id"], r["seed"]) in delivered],
+                    {k: pairs[k] for k in delivered}, seeds, item_groups=item_groups or None)
         output.append(row)
     result = {
         "summary_schema_version": 3 if manifest.get("record_schema_version", 1) >= 3 else 2,

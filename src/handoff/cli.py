@@ -6,6 +6,7 @@ from .audit import audit_run
 from .core import MODELS, atomic_json
 from .data import HF_DATA, prepare
 from .preflight import DEPENDENCY_PROFILES, preflight
+from .judgment import conditional_accuracy, export_candidates
 from .report import export_review, summarize
 from .readiness import check_solo
 from .runner import doctor, run
@@ -38,7 +39,8 @@ def main(argv=None):
     execution.add_argument("--data", required=True)
     execution.add_argument("--output", required=True)
     execution.add_argument("--backend", choices=["mock", "transformers"], default="transformers")
-    execution.add_argument("--stage", choices=["all", "solo", "handoff", "online"], default="all")
+    execution.add_argument("--stage", choices=["all", "solo", "handoff", "handoff_fg", "online"],
+                           default="all", help="handoff_fg: 같은 prefix로 thinking을 이어 쓰는 수신 free generation")
     execution.add_argument("--model", choices=MODELS)
     execution.add_argument("--provider", choices=MODELS)
     execution.add_argument("--receiver", choices=MODELS)
@@ -56,6 +58,15 @@ def main(argv=None):
     audit.add_argument("--allow-incomplete", action="store_true", help="진행 중 누락은 허용하되 기록 오류는 실패")
     review = sub.add_parser("export-review", help="수동 검토표 내보내기")
     review.add_argument("directory")
+    candidates = sub.add_parser("export-candidates",
+                                help="오프라인 노출 판정 후보 (v6 검출기 언급·선택 후보) 내보내기")
+    candidates.add_argument("directory")
+    candidates.add_argument("--output", help="기본: 실행 폴더의 exposure_candidates.jsonl")
+    conditional = sub.add_parser("conditional-accuracy",
+                                 help="판정 파일로 조건 그룹별 P(정답 | 노출 아님) 계산")
+    conditional.add_argument("directory")
+    conditional.add_argument("--judgments", help="judgment가 채워진 후보 JSONL; 없으면 전부 미판정")
+    conditional.add_argument("--output", help="기본: 실행 폴더의 conditional_accuracy.json")
     readiness = sub.add_parser("check-solo", help="단독 답 형식·소스 완결·cut 준비 상태 검사")
     readiness.add_argument("directory")
     readiness.add_argument("--output", help="기본: 실행 폴더의 solo_readiness.json")
@@ -124,6 +135,10 @@ def main(argv=None):
         if not result["ready_for_handoff"]:
             raise SystemExit(2)
         return
+    elif args.command == "export-candidates":
+        result = export_candidates(args.directory, args.output)
+    elif args.command == "conditional-accuracy":
+        result = conditional_accuracy(args.directory, args.judgments, args.output)
     else:
         result = export_review(args.directory)
     print(json.dumps(result, ensure_ascii=False, indent=2))

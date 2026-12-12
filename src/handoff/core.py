@@ -216,6 +216,56 @@ def make_prompt(tokenizer, spec, question, thinking, prefix=None):
     return base
 
 
+def make_free_generation_prompt(tokenizer, spec, question, prefix):
+    """Thinking-ON prompt whose open thinking block already holds the prefix.
+
+    The receiver continues the transferred reasoning, closes thinking itself and
+    then answers. Nothing is appended after the prefix: no closing tag, stop
+    instruction or answer cue.
+    """
+    validate_text(question)
+    validate_text(prefix)
+    if not spec.family.startswith("qwen"):
+        raise ValueError("수신 free generation은 Qwen 계열 thinking 템플릿만 지원합니다")
+    if not prefix.strip():
+        raise ValueError("free generation에 빈 prefix를 넣을 수 없습니다")
+    base = tokenizer.apply_chat_template(
+        [{"role": "user", "content": question}],
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=True,
+    )
+    if spec.closing in base[-64:]:
+        raise ValueError("Qwen thinking ON 템플릿이 닫힌 thinking 블록으로 끝납니다")
+    opening = spec.opening + "\n"
+    if not base.endswith(opening):
+        base += opening
+    return base + prefix
+
+
+def parse_continuation(ids, tokenizer, spec):
+    """Split a free-generation output into the continued thought and the answer.
+
+    The output starts inside the open thinking block, so there is no opening tag
+    to find. An empty continuation (the receiver closes thinking at once) is valid.
+    """
+    closing = tokenizer.encode(spec.closing, add_special_tokens=False)
+    end = find_sequence(ids, closing)
+    if end < 0:
+        text = tokenizer.decode(ids, skip_special_tokens=False)
+        return {"status": "unclosed", "ids": ids, "text": text, "answer_text": ""}
+    text = tokenizer.decode(ids[:end], skip_special_tokens=False)
+    if any(x in text for x in CONTROL_MARKERS):
+        return {"status": "invalid_trace", "ids": ids[:end], "text": text, "answer_text": ""}
+    return {
+        "status": "complete",
+        "ids": ids[:end],
+        "text": text,
+        "answer_text": tokenizer.decode(ids[end + len(closing):], skip_special_tokens=True),
+        "answer_raw_text": tokenizer.decode(ids[end + len(closing):], skip_special_tokens=False),
+    }
+
+
 def find_sequence(ids, needle, start=0):
     for i in range(start, len(ids) - len(needle) + 1):
         if ids[i : i + len(needle)] == needle:
