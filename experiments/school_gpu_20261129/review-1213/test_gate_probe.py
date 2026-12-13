@@ -235,7 +235,8 @@ def test_run_saves_each_row_and_resumes(tmp_path, models, replies, monkeypatch):
 
 def test_mmlupro_cells_are_what_the_plain_run_delivered(models, monkeypatch):
     item = dict(id='mmlupro/test/5', dataset='mmlupro', kind='choice', question='Pick one. A. x B. y', answer='B')
-    monkeypatch.setattr(gp.base, 'setup', lambda: ({'aime2025': [t.ITEM], 'mmlupro': [item]}, CFG, None, 'sig'))
+    not_run = dict(item, id='mmlupro/test/6')  # fixed_receiver_on has no row for this one
+    monkeypatch.setattr(gp.base, 'setup', lambda: ({'aime2025': [t.ITEM], 'mmlupro': [item, not_run]}, CFG, None, 'sig'))
     monkeypatch.setattr(study, 'Study', lambda *a: 'saved')
     monkeypatch.setattr(rc, 'original_index', lambda saved, phase: dict(saved=saved, phase=phase))
     seen = []
@@ -260,7 +261,10 @@ def test_mmlupro_cells_are_what_the_plain_run_delivered(models, monkeypatch):
     reqs = gb.requests(cells)
     assert len(reqs) == 13 and reqs[0]['prefix_tokens'] == 9 and reqs[0]['text'] == SMALL + ' online 256'
     rows[('mmlupro/test/5', SMALL, 'online', 256)]['source_ref'] = 'other'
-    with pytest.raises(RuntimeError, match='fixed_receiver_on row missing'):
+    with pytest.raises(RuntimeError, match='belongs to another source'):
+        gp.cells_of('mmlupro')
+    del rows[('mmlupro/test/5', SMALL, 'online', 256)]
+    with pytest.raises(RuntimeError, match='incomplete'):
         gp.cells_of('mmlupro')
     with pytest.raises(RuntimeError, match='unknown dataset'):
         gp.cells_of('gsm8k')

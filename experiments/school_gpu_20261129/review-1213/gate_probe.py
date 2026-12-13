@@ -36,7 +36,8 @@ alone 161) at 772 s to the answer (plain 658, alone 673), because a DISCARD pays
 for the whole solo run.
 
 `--dataset mmlupro` runs the same probes on the MMLU-Pro prefixes that fixed_receiver_on delivered (original
-cuts; no 정답 노출 전 screening exists for that set), as a check outside the items the thresholds were read on.
+cuts; no 정답 노출 전 screening exists for that set; 51 of the 70 items, the others were not run before the
+12/9 stop), as a check outside the items the thresholds were read on.
 """
 import argparse
 import fcntl
@@ -175,10 +176,14 @@ def cells_of(dataset=AIME):
     baseline = rs.baseline_rows()
     cells = []
     for item in data[dataset]:
-        for provider, method, level in rc.cohort(item):
+        plan = list(rc.cohort(item))
+        rows = [baseline.get((item['id'], provider, method, int(level))) for provider, method, level in plan]
+        if not any(rows):
+            continue  # fixed_receiver_on was stopped on 12/9 before this item (51 of the 70 items have rows)
+        require(all(rows), 'fixed_receiver_on rows of one item are incomplete')
+        for (provider, method, level), old in zip(plan, rows):
             point, _, source_ref, _ = rc.saved_point(saved, item, provider, method, level, index)
-            old = baseline.get((item['id'], provider, method, int(level)))
-            require(old is not None and old['source_ref'] == source_ref, 'fixed_receiver_on row missing')
+            require(old['source_ref'] == source_ref, 'fixed_receiver_on row belongs to another source')
             cells.append(dict(item=item, provider=provider, method=method, level=level, point=point,
                               action='keep' if point.get('text') else 'no_delivery',
                               previous_screened_correct=old['correct'] == 'True'))
