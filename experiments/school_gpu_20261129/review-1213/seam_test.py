@@ -8,7 +8,7 @@ In Qwen3's format a finished reasoning is followed by "\n</think>". So after a r
 middle of a sentence, the inserted "\n" puts the receiver exactly where a closing tag usually comes. In the
 saved MMLU-Pro rows of fixed_receiver_on the receiver wrote no reasoning at all (12 tokens or fewer: the
 closing tag and the answer) on 267 of the 515 handoffs whose reasoning was cut partway, and those were right
-less often (4B->8B 107 of 158, 8B->4B 50 of 109) than the ones where it went on (79 of 100, 102 of 137).
+less often (4B->8B 107 of 158, 8B->4B 50 of 109) than the ones where it went on (80 of 101, 111 of 147).
 On AIME this did not happen on a cut reasoning (0 of 242).
 
 This test continues the same received reasoning with the seam changed and everything else as in gate_run.py

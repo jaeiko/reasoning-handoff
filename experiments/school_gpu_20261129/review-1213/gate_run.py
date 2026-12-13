@@ -24,8 +24,8 @@ The seam. The pinned prompt puts a line break after the received reasoning: "<th
 In Qwen3's format a finished reasoning is followed by "\n</think>", so after a reasoning that is cut in the
 middle of a sentence the line break puts the receiver where a closing tag usually comes. In the saved
 MMLU-Pro rows of fixed_receiver_on the receiver then wrote no reasoning at all on 267 of the 515 handoffs
-with a cut reasoning (and was right on 157 of them, against 181 of the 237 where it went on); seam_test.py
-repeated it with the same seed: with the line break 7 generated tokens, without it 100 to 900. So here
+with a cut reasoning (and was right on 157 of them, against 191 of the 248 where it went on); seam_test.py
+repeated it with the same seed: with the line break 7 generated tokens, without it 100 to 2,000. So here
 (GENERATION 2) a reasoning that is cut partway is continued `direct`ly at the cut, with nothing added; a
 whole reasoning (the provider closed its thinking there) keeps the `newline` of the pinned prompt, which is
 where its own line break was. The saved rows of fixed_receiver_on are the old seam on the same prefixes.
