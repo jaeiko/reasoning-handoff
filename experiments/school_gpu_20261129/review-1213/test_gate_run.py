@@ -109,13 +109,18 @@ def test_one_solo_run_per_item_and_four_probes_and_one_continuation_per_prefix(b
 
 
 def test_the_requests_are_the_question_alone_and_the_plain_continuation(bench):
+    pinned = gr.ctl.think_prompt
     gr.work(bench.store[LARGE], bench.models, CFG, AIME, bench.cells, LARGE)
-    alone, cut, plain = (s['res']['stages'][0] for s in bench.solved[:3])
+    assert gr.ctl.think_prompt is pinned  # the direct seam puts the pinned prompt back
+    alone, cut, plain, half = (s['res']['stages'][0] for s in bench.solved[:4])
     assert alone['prompt'].endswith('<think>\n') and alone['prompt'].count('<think>\n') == 1
     assert t.ITEM['question'] in alone['prompt'] and t.SCREENED not in alone['prompt']
     ref = bench.cells[0]['screened_ref']
-    assert cut['prompt'] == ref['prompt'] and cut['seed'] == ref['seed']  # the earlier 정답 노출 전 request, no cue
-    assert plain['prompt'] == alone['prompt'] + 'An early online prefix\n'
+    # a cut reasoning: the earlier 정답 노출 전 request without its line break, and no cue
+    assert ref['prompt'].endswith(t.SCREENED + '\n') and cut['prompt'] == ref['prompt'][:-1]
+    assert cut['seed'] == ref['seed']
+    assert plain['prompt'] == alone['prompt'] + 'An early online prefix\n'  # a whole reasoning keeps the line break
+    assert half['prompt'] == alone['prompt'] + 'Half of a line of'           # half of one is continued at the cut
     assert all(s['res']['stages'][0]['seed'] == alone['seed'] for s in bench.solved)
     for text in (c for spec in gp.PROBES.values() for c in spec.get('cue', {}).values()):
         assert all(text not in s['res']['stages'][0]['prompt'] for s in bench.solved)  # no review text is generated on
@@ -127,11 +132,16 @@ def test_the_requests_are_the_question_alone_and_the_plain_continuation(bench):
     assert row['seconds'] == res['seconds'] and row['predicted'] == res['evaluation'].get('answer')
     assert row['output_tokens'] == res['stages'][0]['generation']['output_tokens']
     assert row['input_tokens'] == res['stages'][0]['generation']['input_tokens']
-    assert row['text'] == res['additional_trace']['text'] and row['prompt_sha'] == rs.sha_text(ref['prompt'])
+    assert row['text'] == res['additional_trace']['text'] and row['prompt_sha'] == rs.sha_text(ref['prompt'][:-1])
+    assert row['seam'] == 'direct'
+    whole = bench.store[LARGE].read('continued', gr.keys_of(AIME, t.ITEM['id'], LARGE,
+                                                            rs.sha_text('An early online prefix'))['continued'])
+    assert whole['seam'] == 'newline' and whole['prompt_sha'] == rs.sha_text(plain['prompt'])
     assert row['correct'] == bool(res['status'] == 'completed' and res['evaluation'].get('correct'))
     assert row['written_by'] == study.sha(HERE/'gate_run.py') and row['protocol'] == 'generation-fp'
     solo = bench.store[LARGE].read('alone', gr.keys_of(AIME, t.ITEM['id'], LARGE)['alone'])
     assert solo['sent'] and solo['prompt_sha'] == rs.sha_text(alone['prompt']) and 'provider' not in solo
+    assert solo['seam'] is None
     asked = bench.store[LARGE].read('probe', keys['think_path'])
     assert asked['doubt'] == pytest.approx(math.log(0.3/0.6)) and asked['dataset'] == AIME
     assert asked['protocol'] == 'probe-fp'
@@ -265,12 +275,15 @@ def test_saved_compares_the_new_records_with_the_saved_rows(bench):
     old[(t.ITEM['id'], SMALL, 'online', 8192)] = tg.solo(130.0, 20 + plain['output_tokens'], False, alone_tokens=whole)
     out = rep.saved(bench.store, AIME, bench.cells, old)
     ab = out[SMALL+'->'+LARGE]
-    assert ab['continued'] == 3 and ab['alone'] == 1  # per unique prefix, and per item
+    # per unique prefix, by its seam (the screened one and half a line are cut partway), and per item
+    assert ab['continued_direct'] == 2 and ab['continued_newline'] == 1 and ab['alone'] == 1
     assert ab['alone_same_token_count'] == 1 and ab['alone_same_answer_correctness'] == 1
     mock_cut = generation(t.SCREENED)['output_tokens']
-    assert ab['continued_same_token_count'] == 1 + (mock_cut == cut_tokens)
-    assert ab['continued_right_saved'] == 1 and ab['continued_right_now'] == 0  # the cut cell was right in the saved run
-    assert out[LARGE+'->'+SMALL]['continued'] == 1
+    assert ab['continued_newline_same_token_count'] == 1  # a whole reasoning asks what the saved row asked
+    assert ab['continued_direct_same_token_count'] == (mock_cut == cut_tokens)
+    # the cut cell was right in the saved run
+    assert ab['continued_direct_right_saved'] == 1 and ab['continued_direct_right_now'] == 0
+    assert out[LARGE+'->'+SMALL]['continued_direct'] == 1
 
 
 def test_progress_and_look_read_the_records(bench):
@@ -356,3 +369,21 @@ def test_run_holds_its_own_lock_and_shares_the_gpu_lock(bench, tmp_path, monkeyp
         gr.run(LARGE, (AIME,), None, tmp_path/'new')
     with pytest.raises(RuntimeError, match='unknown receiver or dataset'):
         gr.run('qwen3_14b', (AIME,), None, tmp_path/'new')
+
+
+def test_a_whole_reasoning_keeps_the_line_break_and_a_cut_one_is_continued_at_the_cut(bench):
+    def cell(action, stop, method, level):
+        return dict(action=action, stop=stop, method=method, level=level)
+    assert gr.whole(cell('keep', 'natural', 'offline', 100)) and gr.whole(cell('keep', 'natural', 'online', 16384))
+    assert not gr.whole(cell('keep', 'natural', 'offline', 75))        # part of a finished reasoning
+    assert not gr.whole(cell('keep', 'planned_budget', 'online', 512))  # stopped by the cap
+    assert not gr.whole(cell('cut', 'natural', 'offline', 100))         # 정답 노출 전: cut before the answer appears
+    item, reqs = gr.by_item(bench.cells, LARGE)[t.ITEM['id']]
+    assert [(r['cells'], r['seam']) for r in reqs] == [
+        (['online:16384', 'offline:100'], 'direct'), (['online:8192'], 'newline'), (['offline:50'], 'direct')]
+    mixed = [dict(c) for c in bench.cells if c['action'] == 'keep' and c['provider'] == SMALL]
+    mixed[1] = dict(mixed[1], point=mixed[0]['point'])  # the offline:50 cell now hands over the online cell's text
+    with pytest.raises(RuntimeError, match='whole reasoning in one cell'):
+        gr.by_item(mixed, LARGE)
+    with pytest.raises(RuntimeError, match='unknown seam'):
+        gr.generate(bench.models, CFG, item, LARGE, '', None, 'direct')

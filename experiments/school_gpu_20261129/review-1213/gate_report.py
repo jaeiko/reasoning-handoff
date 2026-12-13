@@ -119,8 +119,10 @@ def sweep(made):
 
 
 def saved(files, dataset, cells, baseline):
-    """Per direction: do the new records repeat the saved receiver rows (same answer, same number of tokens)?
+    """Per direction: the new records beside the saved receiver rows (same answer? same number of tokens?).
 
+    `alone` and `continued_newline` (a whole reasoning) ask what the saved rows asked, so they should repeat
+    them. `continued_direct` (a reasoning cut partway) is the new seam against the old one on the same prefix.
     The saved continuation counts the tokens the receiver generated. The saved solo run counts its input
     tokens too, so the new solo record is compared as input + output.
     """
@@ -138,13 +140,14 @@ def saved(files, dataset, cells, baseline):
         b = gb.branches(dict(c, previous_screened_correct=c.get('previous_screened_correct',
                                                                   old.get('correct') == 'True')), old)
         for kind, key, new_right, new_tokens in (
-                ('continued', (receiver, continued['prefix_sha']), continued['correct'], continued['output_tokens']),
+                ('continued_' + continued['seam'], (receiver, continued['prefix_sha']), continued['correct'],
+                 continued['output_tokens']),
                 ('alone', (receiver, c['item']['id']), alone['correct'],
                  alone['input_tokens'] + alone['output_tokens'])):
             if (kind,) + key in seen:
                 continue
             seen.add((kind,) + key)
-            branch = b['keep' if kind == 'continued' else 'discard']
+            branch = b['discard' if kind == 'alone' else 'keep']
             t[kind] += 1
             t[kind+'_same_answer_correctness'] += bool(new_right) == bool(branch['correct'])
             t[kind+'_same_token_count'] += new_tokens == branch['tokens']
@@ -184,7 +187,7 @@ def look(files, dataset, cells, receiver, item_id, width=240):
         continued = files[receiver].read('continued', keys['continued'])
         asked = {p: files[receiver].read('probe', keys[p]) for p in gr.PROBES}
         out['prefixes'].append(dict(
-            cells=r['cells'], screening=r['cell']['action'], prefix_tokens=r['prefix_tokens'],
+            cells=r['cells'], screening=r['cell']['action'], seam=r['seam'], prefix_tokens=r['prefix_tokens'],
             prefix_ends=r['text'][-width:],
             doubt={p: None if a is None or a['doubt'] is None else round(a['doubt'], 2) for p, a in asked.items()},
             top={p: None if a is None else a.get('top') for p, a in asked.items()},

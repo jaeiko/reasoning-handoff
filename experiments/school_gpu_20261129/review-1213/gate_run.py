@@ -9,7 +9,7 @@ an earlier run. For one receiver model, item by item:
   probe      the four judgement probes of gate_probe.py on every unique received prefix, one forward pass
              each, nothing sampled.
   continued  the receiver continues every unique received prefix in the same open thinking, with no review
-             text: thinking on, budget 'full', seed 17.
+             text: thinking on, budget 'full', seed 17. See "The seam" below.
 
 A cell then gets `continued` when the rule says KEEP and `alone` when it says DISCARD. Both are generated
 for every prefix, so the plain continuation and the receiver alone are measured in the same run as the
@@ -19,6 +19,16 @@ before the run: `think_path` at threshold 0, the reply the receiver finds more l
 Still taken from earlier runs, as in every run since fixed_receiver_on: the provider's reasoning, where it
 is cut, and the provider's time up to the cut. AIME uses the 정답 노출 전 prefixes (review_screened.py),
 MMLU-Pro the original cuts of all 70 items. No saved receiver output is read here.
+
+The seam. The pinned prompt puts a line break after the received reasoning: "<think>\n" + reasoning + "\n".
+In Qwen3's format a finished reasoning is followed by "\n</think>", so after a reasoning that is cut in the
+middle of a sentence the line break puts the receiver where a closing tag usually comes. In the saved
+MMLU-Pro rows of fixed_receiver_on the receiver then wrote no reasoning at all on 267 of the 515 handoffs
+with a cut reasoning (and was right on 157 of them, against 181 of the 237 where it went on); seam_test.py
+repeated it with the same seed: with the line break 7 generated tokens, without it 100 to 900. So here
+(GENERATION 2) a reasoning that is cut partway is continued `direct`ly at the cut, with nothing added; a
+whole reasoning (the provider closed its thinking there) keeps the `newline` of the pinned prompt, which is
+where its own line break was. The saved rows of fixed_receiver_on are the old seam on the same prefixes.
 
 One process serves one receiver model on its own GPU, so the two receivers can run side by side. Each holds
 the GPU lock in shared mode (every other job takes it exclusively, and waits) and its own worker lock.
@@ -57,7 +67,8 @@ ITEM_ID = {AIME: 'aime2025/test/%d', MMLU: 'mmlupro/validation/%d'}
 TASKS = ('alone', 'probe', 'continued')
 PINNED = ('study.py', 'review-1209/calibrate_review.py', 'review-1209/review_continue.py',
           'review-1209/review_screened.py', 'review-1213/gate_branch.py')
-GENERATION = 1  # raise it when `generate` or the choice of prefixes changes what a record means
+GENERATION = 2  # raise it when `generate` or the choice of prefixes changes what a record means
+SEAMS = ('newline', 'direct')
 
 
 def probe_digest(name):
@@ -73,7 +84,9 @@ def plan():
         version=GENERATION, design='the receiver alone, and the plain continuation of every received prefix',
         receiver="thinking on, budget 'full' (what is left of the context), seed 17, sampling of fixed_receiver_on",
         prefixes={AIME: '정답 노출 전 (review_screened.py)', MMLU: 'original cuts of fixed_receiver_on, all items'},
-        requests='one per item for the receiver alone; one continuation per unique (receiver, prefix)', files=pinned)
+        requests='one per item for the receiver alone; one continuation per unique (receiver, prefix)',
+        seam='a reasoning cut partway is continued directly at the cut; a whole reasoning keeps the line break of '
+             'the pinned prompt', files=pinned)
     probe = dict(kind='next-token probe of gate_probe.py; the wording is part of each record key', files=pinned)
     p = json.loads(json.dumps(dict(generation=generation, probe=probe, rule=RULE,
                                    probes={n: probe_digest(n) for n in PROBES})))
@@ -143,15 +156,48 @@ def load(configs, keys):
         raise
 
 
-def generate(models, cfg, item, receiver, prefix, ref=None):
+def whole(cell):
+    """True when the cell hands over the provider's whole reasoning: the provider closed its thinking there."""
+    return bool(cell['action'] == 'keep' and cell['stop'] == 'natural'
+                and (cell['method'] == 'online' or int(cell['level']) == 100))
+
+
+def seam_of(req, cells):
+    """'newline' for a whole reasoning, 'direct' for one that is cut partway; the cells that share it have to agree."""
+    same = [c for c in cells if other(c['provider']) == req['key'][0] and cal.prefix_of(c) == req['text']]
+    kinds = {whole(c) for c in same}
+    require(len(kinds) == 1, 'one prefix is a whole reasoning in one cell and a cut one in another')
+    return 'newline' if kinds.pop() else 'direct'
+
+
+def solve_at(model, item, cfg, prefix, planned):
+    """study.solve with `planned` as the request of this prefix; the pinned prompt is put back afterwards."""
+    pinned = ctl.think_prompt
+    ctl.think_prompt = lambda tokenizer, spec, question, pre='': (
+        planned if pre == prefix else pinned(tokenizer, spec, question, pre))
+    try:
+        return study.solve(model, item, cfg, 'full', prefix)
+    finally:
+        ctl.think_prompt = pinned
+
+
+def generate(models, cfg, item, receiver, prefix, ref=None, seam='newline'):
     """One receiver request with thinking on; `prefix` stands in the open thinking, '' is the receiver alone.
 
-    `ref` is the earlier 정답 노출 전 request of a cut cell: the new request has to be that request.
+    `seam` is what follows the prefix: the line break of the pinned prompt, or nothing ('direct'). `ref` is the
+    earlier 정답 노출 전 request of a cut cell: apart from the seam the new request has to be that request.
     """
+    require(seam in SEAMS and (bool(prefix) or seam == 'newline'), 'unknown seam')
     model = models[receiver]
     where = rc.residency(models)
-    res = study.solve(model, item, cfg[item['dataset']], 'full', prefix)
+    pinned = ctl.think_prompt(model.tokenizer, model.spec, study.question_prompt(item, 3), prefix)
+    require(pinned.count('<think>\n') == 1 and pinned.endswith('<think>\n' + (prefix + '\n' if prefix else '')),
+            'the pinned prompt is not the question with the prefix in the open thinking')
+    planned = pinned[:-1] if seam == 'direct' else pinned
+    res = solve_at(model, item, cfg[item['dataset']], prefix, planned) if seam == 'direct' else \
+        study.solve(model, item, cfg[item['dataset']], 'full', prefix)
     row = dict(dataset=item['dataset'], item=item['id'], receiver=receiver, seed=17, budget='full', gold=item['answer'],
+               seam=seam if prefix else None,
                status=res['status'], seconds=res['seconds'], flags=res.get('flags'),
                observations=res.get('observations'), residency=where, models_in_process=sorted(models))
     if not res['stages']:  # no room is left after the prefix for more reasoning and the answer
@@ -160,14 +206,13 @@ def generate(models, cfg, item, receiver, prefix, ref=None):
                     prompt_sha=None, sampling=None)
     require(len(res['stages']) == 1, 'thinking and answer are one request in the pinned solver')
     st = res['stages'][0]
-    planned = ctl.think_prompt(model.tokenizer, model.spec, study.question_prompt(item, 3), prefix)
-    require(st['prompt'] == planned and st['model'] == receiver and planned.count('<think>\n') == 1
-            and planned.endswith('<think>\n' + (prefix + '\n' if prefix else '')),
+    require(st['prompt'] == planned and st['model'] == receiver
+            and planned.endswith('<think>\n' + prefix + ('\n' if prefix and seam == 'newline' else '')),
             'receiver request is not the question with the prefix in the open thinking')
     require(st['seed'] == study.case_seed(17, item['id'], model.spec.key),
             'receiver seed is not the seed of the reported runs')
     if ref is not None:
-        require(planned == ref['prompt'] and st['seed'] == ref['seed'] and st['sampling'] == ref['sampling']
+        require(pinned == ref['prompt'] and st['seed'] == ref['seed'] and st['sampling'] == ref['sampling']
                 and receiver == ref['model'], 'request differs from the earlier 정답 노출 전 request')
     tr = res.get('additional_trace') or {}
     inp, out = rc.stage_counts(res['stages'])
@@ -199,7 +244,8 @@ def by_item(cells, receiver=None):
     grouped = {}
     for c in cells:
         grouped.setdefault(c['item']['id'], []).append(c)
-    return {i: (cs[0]['item'], [r for r in gb.requests(cs) if receiver is None or r['key'][0] == receiver])
+    return {i: (cs[0]['item'], [dict(r, seam=seam_of(r, cs)) for r in gb.requests(cs)
+                                if receiver is None or r['key'][0] == receiver])
             for i, cs in grouped.items()}
 
 
@@ -250,7 +296,7 @@ def work(store, models, cfg, dataset, cells, receiver, only=None, load_seconds=N
             if 'continued' in tasks:
                 attempt('continued', keys['continued'], lambda: dict(
                     generate(models, cfg, item, receiver, req['text'],
-                             cell['screened_ref'] if cell['action'] == 'cut' else None),
+                             cell['screened_ref'] if cell['action'] == 'cut' else None, req['seam']),
                     provider=cell['provider'], prefix_sha=sha, prefix_tokens=req['prefix_tokens'], cells=req['cells'],
                     screening=cell['action'], prefix_tail=req['text'][-300:]), item_id, 'continued ' + where)
     return dict(items=len(chosen), requests=sum(len(items[i][1]) for i in chosen), generated=dict(made),
@@ -312,7 +358,8 @@ def check(datasets=(AIME, MMLU)):
         reqs = [r for _, found in by_item(cells).values() for r in found]
         out[d] = dict(cells=len(cells), items=len({c['item']['id'] for c in cells}),
                       actions=Counter(c['action'] for c in cells), unique_prefixes=len(reqs),
-                      by_receiver=Counter(r['key'][0] for r in reqs))
+                      by_receiver=Counter(r['key'][0] for r in reqs),
+                      seams=Counter(r['key'][0] + ' ' + r['seam'] for r in reqs))
     print(json.dumps(out, ensure_ascii=False))
 
 
