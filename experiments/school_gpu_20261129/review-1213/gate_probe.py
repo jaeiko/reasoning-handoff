@@ -27,6 +27,16 @@ other model's size) and `judge_keep` (A keep or B discard).
 Limits. `sweep` looks for the threshold on the cells it is scored on; its leave-one-item-out line chooses
 the threshold on the other items. The 7 cells of an item are not independent, and the solo branch is one
 sample (seed 17).
+
+Result on AIME (244 unique prefixes, 420 cells). The doubt separates prefixes whose continuation is wrong
+(AUROC 0.78 to 0.80 with the `judge_path` probes, 0.65 with `think_path`) but hardly those that the receiver
+solves alone (0.55 to 0.62 for 4B->8B): of the 62 4B->8B cells with a wrong continuation, 46 are on items the
+8B does not solve alone either. `think_path` at threshold 0 gives 155 right of 210 for 4B->8B (plain 148, 8B
+alone 161) at 772 s to the answer (plain 658, alone 673), because a DISCARD pays for the provider's time and
+for the whole solo run.
+
+`--dataset mmlupro` runs the same probes on the MMLU-Pro prefixes that fixed_receiver_on delivered (original
+cuts; no 정답 노출 전 screening exists for that set), as a check outside the items the thresholds were read on.
 """
 import argparse
 import fcntl
@@ -141,13 +151,38 @@ def ask(models, cfg, req, probe):
                                   negative=[model.tokenizer.decode([i]) for i in no]))
 
 
-def result_file(probe):
-    return STORE/('probe-'+probe+'.json')
+AIME, MMLU = study.DATA
 
 
-def read_rows(probe):
-    path = result_file(probe)
+def result_file(probe, dataset=AIME):
+    return STORE/('probe-' + ('' if dataset == AIME else dataset + '-') + probe + '.json')
+
+
+def read_rows(probe, dataset=AIME):
+    path = result_file(probe, dataset)
     return study.read_json(path)['rows'] if path.exists() else []
+
+
+def cells_of(dataset=AIME):
+    """(configs, cells). AIME: the 정답 노출 전 cells of the review run. MMLU-Pro: what fixed_receiver_on delivered."""
+    if dataset == AIME:
+        _, cfg, _, _, _, cells = rs.prepare()
+        return cfg, cells
+    require(dataset == MMLU, 'unknown dataset')
+    data, cfg, _, original = base.setup()
+    saved = study.Study(base.HERE, base.ARCHIVE, data, cfg, original, (), {})
+    index = rc.original_index(saved, rc.FIXED)
+    baseline = rs.baseline_rows()
+    cells = []
+    for item in data[dataset]:
+        for provider, method, level in rc.cohort(item):
+            point, _, source_ref, _ = rc.saved_point(saved, item, provider, method, level, index)
+            old = baseline.get((item['id'], provider, method, int(level)))
+            require(old is not None and old['source_ref'] == source_ref, 'fixed_receiver_on row missing')
+            cells.append(dict(item=item, provider=provider, method=method, level=level, point=point,
+                              action='keep' if point.get('text') else 'no_delivery',
+                              previous_screened_correct=old['correct'] == 'True'))
+    return cfg, cells
 
 
 def decided(rows, threshold=0.0):
@@ -240,13 +275,13 @@ def state(label, **fields):
     study.atomic_json(STORE/'status.json', dict(state=label, pid=os.getpid(), at=study.now(), **fields))
 
 
-def run(probes, items=None):
+def run(probes, items=None, dataset=AIME):
     """Probe every unique first-pass prefix; saved rows are not asked again."""
     require(bool(probes) and all(p in PROBES for p in probes), 'unknown probe')
     STORE.mkdir(parents=True, exist_ok=True)
     with (STORE/'worker.lock').open('a') as single:
         fcntl.flock(single, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _, cfg, _, _, _, cells = rs.prepare()
+        cfg, cells = cells_of(dataset)
         todo = [r for r in gb.requests(cells) if items is None or r['cell']['item']['id'] in items]
         require(bool(todo), 'no request is left for these items')
         with (base.BASE/'.controlled-pilot.lock').open('a') as gpu:
@@ -256,17 +291,18 @@ def run(probes, items=None):
             models, seconds = rc.load_models(cfg)
             try:
                 for probe in probes:
-                    rows = read_rows(probe)
+                    rows = read_rows(probe, dataset)
                     done = {(r['receiver'], r['prefix_sha']) for r in rows}
                     for req in todo:
                         if req['key'] in done:
                             continue
-                        state('running', probe=probe, probes=probes, rows=len(rows), of=len(todo),
-                              item=req['cell']['item']['id'])
+                        state('running', probe=probe, probes=probes, dataset=dataset, rows=len(rows),
+                              of=len(todo), item=req['cell']['item']['id'])
                         rows.append(ask(models, cfg, req, probe))
                         spec = PROBES[probe]
-                        study.atomic_json(result_file(probe), dict(
-                            probe=probe, cue=spec.get('cue'), shown=spec.get('shown'), ask=spec.get('ask'),
+                        study.atomic_json(result_file(probe, dataset), dict(
+                            probe=probe, dataset=dataset, cue=spec.get('cue'), shown=spec.get('shown'),
+                            ask=spec.get('ask'),
                             positive=spec['positive'], negative=spec['negative'], load_seconds=seconds,
                             at=study.now(), rows=rows))
                 state('completed', probes=probes)
@@ -284,15 +320,17 @@ if __name__ == '__main__':
     parser.add_argument('probes', nargs='*')
     parser.add_argument('--items', nargs='+', type=int, default=None, help='only these AIME item numbers')
     parser.add_argument('--threshold', type=float, default=0.0)
+    parser.add_argument('--dataset', choices=[AIME, MMLU], default=AIME)
     args = parser.parse_args()
     if args.action == 'run':
-        run(args.probes, ['aime2025/test/%d' % n for n in args.items] if args.items else None)
+        require(not args.items or args.dataset == AIME, '--items names AIME items')
+        run(args.probes, ['aime2025/test/%d' % n for n in args.items] if args.items else None, args.dataset)
     else:
-        _, _, _, _, _, planned = rs.prepare()
+        _, planned = cells_of(args.dataset)
         solo = rs.baseline_rows()
         names = args.probes or sorted(PROBES)
         if args.action == 'score':
-            made = {p: score(planned, solo, read_rows(p), args.threshold) for p in names}
+            made = {p: score(planned, solo, read_rows(p, args.dataset), args.threshold) for p in names}
         else:
-            made = {p: sweep(table(planned, solo, read_rows(p))) for p in names}
+            made = {p: sweep(table(planned, solo, read_rows(p, args.dataset))) for p in names}
         print(json.dumps(made, ensure_ascii=False, indent=1))

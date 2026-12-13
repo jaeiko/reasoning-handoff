@@ -231,3 +231,52 @@ def test_run_saves_each_row_and_resumes(tmp_path, models, replies, monkeypatch):
         gp.run(['think_path'], ['aime2025/test/99'])
     with pytest.raises(RuntimeError, match='unknown probe'):
         gp.run(['nope'])
+
+
+def test_mmlupro_cells_are_what_the_plain_run_delivered(models, monkeypatch):
+    item = dict(id='mmlupro/test/5', dataset='mmlupro', kind='choice', question='Pick one. A. x B. y', answer='B')
+    monkeypatch.setattr(gp.base, 'setup', lambda: ({'aime2025': [t.ITEM], 'mmlupro': [item]}, CFG, None, 'sig'))
+    monkeypatch.setattr(study, 'Study', lambda *a: 'saved')
+    monkeypatch.setattr(rc, 'original_index', lambda saved, phase: dict(saved=saved, phase=phase))
+    seen = []
+
+    def point(saved, it, provider, method, level, index):
+        seen.append((saved, index['phase'], it['id'], provider, method, level))
+        empty = provider == LARGE and method == 'online' and level == 256
+        made = dict(error='no usable prefix') if empty else dict(text='%s %s %s' % (provider, method, level), n=9,
+                                                                  cost=dict(seconds=2.0))
+        return made, None, 'src-%s-%s' % (method, level), None
+    monkeypatch.setattr(rc, 'saved_point', point)
+    rows = {('mmlupro/test/5', who, method, level): dict(source_ref='src-%s-%s' % (method, level),
+                                                         correct=str(who == SMALL and level == 50))
+            for who in (SMALL, LARGE) for method, levels in (('online', (256, 512, 1024)), ('offline', (25, 50, 75, 100)))
+            for level in levels}
+    monkeypatch.setattr(rs, 'baseline_rows', lambda: rows)
+    cfg, cells = gp.cells_of('mmlupro')
+    assert cfg is CFG and len(cells) == 14 and len(seen) == 14 and seen[0][:3] == ('saved', rc.FIXED, 'mmlupro/test/5')
+    assert all(c['item'] is item for c in cells)  # only the items of that dataset
+    assert [c['action'] for c in cells].count('no_delivery') == 1 and cells[7]['action'] == 'no_delivery'
+    assert [c['previous_screened_correct'] for c in cells].count(True) == 1
+    reqs = gb.requests(cells)
+    assert len(reqs) == 13 and reqs[0]['prefix_tokens'] == 9 and reqs[0]['text'] == SMALL + ' online 256'
+    rows[('mmlupro/test/5', SMALL, 'online', 256)]['source_ref'] = 'other'
+    with pytest.raises(RuntimeError, match='fixed_receiver_on row missing'):
+        gp.cells_of('mmlupro')
+    with pytest.raises(RuntimeError, match='unknown dataset'):
+        gp.cells_of('gsm8k')
+
+
+def test_each_dataset_has_its_own_result_file(tmp_path, models, replies, monkeypatch):
+    made = tg.cells(tmp_path, models)
+    monkeypatch.setattr(gp, 'STORE', tmp_path/'probe')
+    monkeypatch.setattr(gp, 'cells_of', lambda dataset: (CFG, made))
+    monkeypatch.setattr(rc, 'load_models', lambda cfg: (models, {SMALL: 1.0, LARGE: 1.0}))
+    monkeypatch.setattr(gp.base, 'BASE', tmp_path)
+    monkeypatch.setattr(MockBackend, 'close', lambda self: None, raising=False)
+    assert gp.result_file('judge_path').name == 'probe-judge_path.json'
+    assert gp.result_file('judge_path', 'mmlupro').name == 'probe-mmlupro-judge_path.json'
+    gp.run(['judge_path'], None, 'mmlupro')
+    assert len(replies) == 4 and len(gp.read_rows('judge_path', 'mmlupro')) == 4 and gp.read_rows('judge_path') == []
+    assert study.read_json(gp.result_file('judge_path', 'mmlupro'))['dataset'] == 'mmlupro'
+    gp.run(['judge_path'])
+    assert len(replies) == 8 and len(gp.read_rows('judge_path')) == 4  # the AIME rows are asked separately
