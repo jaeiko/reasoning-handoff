@@ -124,10 +124,12 @@ def saved(files, dataset, cells, baseline):
     `alone` and `continued_newline` (a whole reasoning) ask what the saved rows asked, so they should repeat
     them. `continued_direct` (a reasoning cut partway) is the new seam against the old one on the same prefix.
     The saved continuation counts the tokens the receiver generated. The saved solo run counts its input
-    tokens too, so the new solo record is compared as input + output.
+    tokens too, so the new solo record is compared as input + output. A prefix that several cells share was
+    saved once per cell, and the row of an online cell counts one token more than the row of the offline cell
+    for the same continuation (AIME Q9 and Q29, both receivers: 406/405, 351/350, 418/417, 81/80); the new
+    record has the saved number of tokens when it has that of any of these rows.
     """
-    out = {}
-    seen = set()
+    found = {}
     for c in cells:
         old = baseline.get((c['item']['id'], c['provider'], c['method'], int(c['level'])))
         got = records(files, dataset, c, gr.RULE['probe']) if old is not None else None
@@ -135,7 +137,6 @@ def saved(files, dataset, cells, baseline):
             continue
         alone, continued, _ = got
         receiver = other(c['provider'])
-        t = out.setdefault(c['provider']+'->'+receiver, Counter())
         # an AIME cell carries what its 정답 노출 전 continuation gave; an MMLU-Pro cell reads it from the saved row
         b = gb.branches(dict(c, previous_screened_correct=c.get('previous_screened_correct',
                                                                   old.get('correct') == 'True')), old)
@@ -144,15 +145,17 @@ def saved(files, dataset, cells, baseline):
                  continued['output_tokens']),
                 ('alone', (receiver, c['item']['id']), alone['correct'],
                  alone['input_tokens'] + alone['output_tokens'])):
-            if (kind,) + key in seen:
-                continue
-            seen.add((kind,) + key)
-            branch = b['discard' if kind == 'alone' else 'keep']
-            t[kind] += 1
-            t[kind+'_same_answer_correctness'] += bool(new_right) == bool(branch['correct'])
-            t[kind+'_same_token_count'] += new_tokens == branch['tokens']
-            t[kind+'_right_now'] += bool(new_right)
-            t[kind+'_right_saved'] += bool(branch['correct'])
+            entry = found.setdefault((kind,) + key, dict(direction=c['provider']+'->'+receiver, kind=kind,
+                                                         right=new_right, tokens=new_tokens, rows=[]))
+            entry['rows'].append(b['discard' if kind == 'alone' else 'keep'])
+    out = {}
+    for e in found.values():
+        t, kind, first = out.setdefault(e['direction'], Counter()), e['kind'], e['rows'][0]
+        t[kind] += 1
+        t[kind+'_same_answer_correctness'] += bool(e['right']) == bool(first['correct'])
+        t[kind+'_same_token_count'] += any(e['tokens'] == row['tokens'] for row in e['rows'])
+        t[kind+'_right_now'] += bool(e['right'])
+        t[kind+'_right_saved'] += bool(first['correct'])
     return {k: dict(v) for k, v in out.items()}
 
 

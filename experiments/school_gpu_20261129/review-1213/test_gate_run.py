@@ -387,3 +387,18 @@ def test_a_whole_reasoning_keeps_the_line_break_and_a_cut_one_is_continued_at_th
         gr.by_item(mixed, LARGE)
     with pytest.raises(RuntimeError, match='unknown seam'):
         gr.generate(bench.models, CFG, item, LARGE, '', None, 'direct')
+
+
+def test_a_prefix_that_two_cells_share_repeats_the_saved_rows_when_it_matches_one_of_them(bench):
+    cells = [tg.keep(SMALL, 'online', 16384, 'A whole reasoning.'), tg.keep(SMALL, 'offline', 100, 'A whole reasoning.')]
+    gr.work(bench.store[LARGE], bench.models, CFG, AIME, cells, LARGE)
+    made = next(s['res'] for s in bench.solved if s['prefix'] == 'A whole reasoning.')['stages'][0]['generation']
+    alone = next(s['res'] for s in bench.solved if s['prefix'] == '')['stages'][0]['generation']
+    whole = alone['input_tokens'] + alone['output_tokens']
+    old = {(t.ITEM['id'], SMALL, 'online', 16384): tg.solo(130.0, 20 + made['output_tokens'] + 1, False, alone_tokens=whole),
+           (t.ITEM['id'], SMALL, 'offline', 100): tg.solo(130.0, 20 + made['output_tokens'], False, alone_tokens=whole)}
+    ab = rep.saved(bench.store, AIME, cells, old)[SMALL+'->'+LARGE]
+    assert ab['continued_newline'] == 1 and ab['continued_newline_same_token_count'] == 1
+    assert ab['alone'] == 1 and ab['alone_same_token_count'] == 1
+    old[(t.ITEM['id'], SMALL, 'offline', 100)] = old[(t.ITEM['id'], SMALL, 'online', 16384)]
+    assert rep.saved(bench.store, AIME, cells, old)[SMALL+'->'+LARGE]['continued_newline_same_token_count'] == 0
