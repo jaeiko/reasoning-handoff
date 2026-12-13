@@ -281,7 +281,7 @@ def run(receiver, datasets=(AIME, MMLU), only=None, folder=None, tasks=TASKS):
         store = records(home, receiver)
         state(root, 'preparing', receiver=receiver, datasets=list(datasets))
         planned = {d: cells_of(d) for d in datasets}
-        with (base.BASE/'.controlled-pilot.lock').open('a') as gpu:
+        with (base.BASE/'.controlled-pilot.lock').open('a+') as gpu:  # a shared lock on NFS needs a readable file
             state(root, 'waiting_for_gpu_lock', receiver=receiver)
             fcntl.flock(gpu, fcntl.LOCK_SH)
             state(root, 'loading_model', receiver=receiver)
