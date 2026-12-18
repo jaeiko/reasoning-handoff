@@ -112,17 +112,25 @@ def measure(run, base, contexts, decode, reps, validate):
     return curve, check
 
 
-def vllm_runner(key, gpu_mem, max_len):
+def vllm_runner(key, gpu_mem, max_len, local_dir=None):
+    import os
+
     import torch
     import vllm
     from vllm import LLM, SamplingParams
     from vllm.inputs import TokensPrompt
 
     repo, revision = MODELS[key]
+    if local_dir:
+        # A cached snapshot directory: its name must be the pinned revision.
+        if os.path.basename(os.path.normpath(local_dir)) != revision:
+            raise ValueError(f'{local_dir} is not the pinned snapshot {revision}')
+        source = {'model': local_dir, 'tokenizer': local_dir}
+    else:
+        source = {'model': repo, 'revision': revision, 'tokenizer_revision': revision}
     started = time.perf_counter()
-    llm = LLM(model=repo, revision=revision, tokenizer_revision=revision, dtype='bfloat16',
-              max_model_len=max_len, gpu_memory_utilization=gpu_mem, max_num_seqs=1,
-              enable_prefix_caching=False, seed=0)
+    llm = LLM(**source, dtype='bfloat16', max_model_len=max_len, gpu_memory_utilization=gpu_mem,
+              max_num_seqs=1, enable_prefix_caching=False, seed=0)
     load = time.perf_counter() - started
     tokenizer = llm.get_tokenizer()
     base = tokenizer.encode(FILLER, add_special_tokens=False)
@@ -138,12 +146,13 @@ def vllm_runner(key, gpu_mem, max_len):
 
     meta = {'engine': 'vllm', 'vllm': vllm.__version__, 'torch': torch.__version__,
             'gpu': torch.cuda.get_device_name(0), 'repo': repo, 'revision': revision,
-            'load_seconds': load, 'gpu_memory_utilization': gpu_mem, 'max_model_len': max_len}
+            'loaded_from': 'snapshot directory' if local_dir else 'hub', 'load_seconds': load,
+            'gpu_memory_utilization': gpu_mem, 'max_model_len': max_len}
     return run, base, meta
 
 
 def bench(args):
-    run, base, meta = vllm_runner(args.model, args.gpu_mem, args.max_model_len)
+    run, base, meta = vllm_runner(args.model, args.gpu_mem, args.max_model_len, args.local_dir)
     started = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     curve, check = measure(run, base, args.contexts, args.decode, args.reps,
                            (args.validate_prompt, args.validate) if args.validate else None)
@@ -171,6 +180,7 @@ def main():
     b.add_argument('--validate-prompt', type=int, default=512)
     b.add_argument('--gpu-mem', type=float, default=0.92)
     b.add_argument('--max-model-len', type=int, default=CONTEXT_LIMIT)
+    b.add_argument('--local-dir', help='cached snapshot directory named by the pinned revision')
     args = parser.parse_args()
     bench(args)
 
