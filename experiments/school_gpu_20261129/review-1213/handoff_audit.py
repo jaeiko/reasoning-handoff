@@ -14,14 +14,16 @@
                     whether it is right. An online cut is a budgeted run of the same request and seed;
                     `same_trace` tells whether its text is the start of that full run.
   what the receiver did
-    receiver        8B->4B: gate_run.py's plain continuation; 4B->8B: careful_run.py's review.
+    kind            continued (gate_run.py's plain continuation, 4B receiver only) or reviewed
+                    (careful_run.py's review with the cue of the provider, both receivers)
+    receiver        what the receiver of that kind wrote:
                     predicted, correct, thinking tokens, seconds, whether it ran to the context limit, how
                     often it writes a doubt word (mistake, error, wrong, ...) and whether it says it starts
                     over (start over, from scratch, solve ... again, ...).
     follows_trace   the receiver's answer is the answer of the provider's full run
     alone           the receiver from the problem statement (gate_run.py's alone record)
 
-`summary` reads such a file and prints, per dataset and direction: the four cases of
+`summary` reads such a file and prints, per dataset, direction and kind: the four cases of
 (provider's full run right or wrong) x (receiver kept its answer or not), the gains and losses against the
 receiver alone, the result per handoff point (out of 30 or 70), and the overlap of the two models' solo
 errors per item.
@@ -106,6 +108,8 @@ def trace_of(saved, cell):
 
 
 def lines(saved, main, reviewed, dataset, cells):
+    """`reviewed`: receiver -> careful_run.py's store of that receiver. The 8B receiver gives one line per
+    experiment (its review); the 4B receiver gives one for its plain continuation and one for its review."""
     out, left = [], Counter()
     for c in cells:
         text = cal.prefix_of(c)
@@ -114,31 +118,30 @@ def lines(saved, main, reviewed, dataset, cells):
             continue
         provider, receiver, item_id = c['provider'], other(c['provider']), c['item']['id']
         sha = rs.sha_text(text)
-        if receiver == 'qwen3_8b':
-            row = reviewed.read(cr.key_of('user', dataset, item_id, receiver, sha))
-            kind = 'reviewed'
-        else:
-            row = main[receiver].read('continued', gr.keys_of(dataset, item_id, receiver, sha)['continued'])
-            kind = 'continued'
-        if row is None:
-            left['not_generated'] += 1
-            continue
-        plain = main[receiver].read('continued', gr.keys_of(dataset, item_id, receiver, sha)['continued']) \
-            if kind == 'reviewed' else None
+        plain = main[receiver].read('continued', gr.keys_of(dataset, item_id, receiver, sha)['continued'])
+        mine = reviewed.get(receiver)
+        kinds = [('reviewed', None if mine is None else mine.read(cr.key_of('user', dataset, item_id, receiver, sha)))]
+        if receiver == 'qwen3_4b':
+            kinds.insert(0, ('continued', plain))
         alone = main[receiver].read('alone', gr.keys_of(dataset, item_id, receiver)['alone'])
         provider_alone = main[provider].read('alone', gr.keys_of(dataset, item_id, provider)['alone'])
         trace, whole_text = trace_of(saved, c)
         point = c['screened_point'] if c['action'] == 'cut' else c['point']
-        mine = part(row, dataset, full=True)
-        out.append(dict(
-            dataset=dataset, direction=provider + '->' + receiver, item=int(item_id.rsplit('/', 1)[1]),
-            cell=c['method'] + ':' + str(c['level']), kind=kind, whole=gr.whole(c), screening=c['action'],
-            received=row.get('received') or row.get('seam'), prefix_tokens=point.get('n'),
-            donor_seconds=round(point['cost']['seconds'], 1), prefix_states=stated(dataset, text),
-            same_trace=whole_text.startswith(text) if whole_text else None, trace=trace,
-            receiver=mine, plain=part(plain), alone=part(alone), provider_alone=part(provider_alone),
-            follows_trace=same(dataset, mine['predicted'], (trace or {}).get('predicted')),
-            follows_prefix=same(dataset, mine['predicted'], stated(dataset, text)), gold=row['gold']))
+        for kind, row in kinds:
+            if row is None:
+                left['not_generated ' + receiver + ' ' + kind] += 1
+                continue
+            got = part(row, dataset, full=True)
+            out.append(dict(
+                dataset=dataset, direction=provider + '->' + receiver, item=int(item_id.rsplit('/', 1)[1]),
+                cell=c['method'] + ':' + str(c['level']), kind=kind, whole=gr.whole(c), screening=c['action'],
+                received=row.get('received') or row.get('seam'), prefix_tokens=point.get('n'),
+                donor_seconds=round(point['cost']['seconds'], 1), prefix_states=stated(dataset, text),
+                same_trace=whole_text.startswith(text) if whole_text else None, trace=trace,
+                receiver=got, plain=part(plain) if kind == 'reviewed' else None, alone=part(alone),
+                provider_alone=part(provider_alone),
+                follows_trace=same(dataset, got['predicted'], (trace or {}).get('predicted')),
+                follows_prefix=same(dataset, got['predicted'], stated(dataset, text)), gold=row['gold']))
     return out, dict(left)
 
 
@@ -158,8 +161,8 @@ def case_of(line):
 
 def summary(made):
     out = {}
-    for (dataset, direction) in sorted({(l['dataset'], l['direction']) for l in made}):
-        mine = [l for l in made if l['dataset'] == dataset and l['direction'] == direction]
+    for (dataset, direction, kind) in sorted({(l['dataset'], l['direction'], l['kind']) for l in made}):
+        mine = [l for l in made if (l['dataset'], l['direction'], l['kind']) == (dataset, direction, kind)]
         cases = Counter(case_of(l) for l in mine)
         gain_loss = Counter()
         behaviour_by = defaultdict(Counter)
@@ -193,7 +196,7 @@ def summary(made):
             p['kept'] += l['follows_trace']
             p['tokens'] += l['receiver']['tokens']
             p['seconds'] += l['donor_seconds'] + l['receiver']['seconds']
-        out[dataset + ' ' + direction] = dict(
+        out[dataset + ' ' + direction + ' ' + kind] = dict(
             experiments=len(mine), cases=dict(cases), against_alone=dict(gain_loss),
             behaviour={k: dict(v) for k, v in behaviour_by.items()},
             points={k: dict(v, tokens=round(v['tokens']/v['n']), seconds=round(v['seconds']/v['n'], 1))
@@ -230,7 +233,7 @@ def main(datasets, main_store, careful_store):
     data, cfg, _, original = base.setup()
     saved = study.Study(base.HERE, base.ARCHIVE, data, cfg, original, (), {})
     main_ = {m: gr.records(HERE/main_store, m) for m in study.MODEL_KEYS}
-    reviewed = cr.records(HERE/careful_store, 'qwen3_8b', 'user')
+    reviewed = {m: cr.records(HERE/careful_store, m, 'user') for m in study.MODEL_KEYS}
     for d in datasets:
         _, cells = gr.cells_of(d)
         got, left = lines(saved, main_, reviewed, d, cells)

@@ -5,7 +5,8 @@
 provider  the saved request the received reasoning comes from: the provider's thinking is on (the request
           ends in an open <think> and holds no </think>), and the received text is the start of what the
           provider thought there (for a 정답 노출 전 cell, the start of the original cut).
-receiver  each receiver record (alone and continued of gate_run.py, reviewed of careful_run.py): the request is
+receiver  each receiver record (alone and continued of gate_run.py, reviewed of careful_run.py for either
+          receiver, with the cue of its provider): the request is
           built again from the item and the received text with the receiver's own tokenizer, and has to be
           the request the record names (prompt_sha); it ends in an open <think> with no </think> in it, so the
           receiver thinks on. What the receiver wrote is counted: thinking tokens, and whether it closed its
@@ -114,7 +115,7 @@ def main(datasets, main_store, careful_store):
     saved = study.Study(base.HERE, base.ARCHIVE, data, cfg, original, (), {})
     tokenizers = tokenizers_of(study.MODEL_KEYS)
     main = {m: gr.records(HERE/main_store, m) for m in study.MODEL_KEYS}
-    reviewed = cr.records(HERE/careful_store, 'qwen3_8b', 'user')
+    reviewed = {m: cr.records(HERE/careful_store, m, 'user') for m in study.MODEL_KEYS}
     for d in datasets:
         _, cells = gr.cells_of(d)
         made, example = provider_side(saved, cells)
@@ -124,8 +125,9 @@ def main(datasets, main_store, careful_store):
             kinds[m + ' alone'] = (m, lambda i, s, m=m: main[m].read('alone', gr.keys_of(d, i, m)['alone']), '')
             kinds[m + ' continued'] = (m, lambda i, s, m=m: main[m].read('continued', gr.keys_of(d, i, m, s)['continued']),
                                        '')
-        kinds['qwen3_8b reviewed'] = ('qwen3_8b', lambda i, s: reviewed.read(cr.key_of('user', d, i, 'qwen3_8b', s)),
-                                      cr.CUES['user']['qwen3_4b'])
+        for m in study.MODEL_KEYS:  # the review cue is the one of the provider, the other model
+            kinds[m + ' reviewed'] = (m, lambda i, s, m=m: reviewed[m].read(cr.key_of('user', d, i, m, s)),
+                                      cr.CUES['user'][other(m)])
         for name, spec in kinds.items():
             got, examples = receiver_side(tokenizers, {name.split(' ')[1]: spec}, cells, d)
             print(json.dumps(dict(dataset=d, side='receiver', kind=name, counts=next(iter(got.values())),
