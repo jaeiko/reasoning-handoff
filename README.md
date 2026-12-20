@@ -125,7 +125,7 @@ The passed reasoning held the four values but not the number 259. The hard part 
 | [`feat/ten-step-handoff`](https://github.com/jaeiko/reasoning-handoff/tree/feat/ten-step-handoff) | The LogiQA pipeline plus an offline ten-step handoff for LogiQA and ZebraLogic | Follow-up in progress |
 | [`experiment/colab-a100-4b-8b`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/colab-a100-4b-8b) | Colab A100 notebook for the Qwen3-4B/8B LogiQA pilot | LogiQA pilot |
 
-Each branch has its own README with its files and commands. The LogiQA demo clips on slides 15 and 18 were recorded with a separate demo script that is not in this repository.
+Each branch has its own README with its files and commands. The experiments behind every slide ran on the code in these branches. The two LogiQA demo clips (slide 15, a live Qwen3-1.7B → Qwen3-4B run on an RTX 5070, and slide 18, a replay of the 600 saved A100 handoffs) also use a small display wrapper in a local `demo/` folder that has not been pushed yet. The local 1.7B/4B setup for a 12 GB RTX 5070 is on [`experiment/colab-a100-4b-8b`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/colab-a100-4b-8b) ([`configs/finishable_local_1_7b_4b.json`](https://github.com/jaeiko/reasoning-handoff/blob/experiment/colab-a100-4b-8b/configs/finishable_local_1_7b_4b.json)).
 
 ## 🛠 Run the local check
 
