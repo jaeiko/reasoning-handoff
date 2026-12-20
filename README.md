@@ -37,7 +37,7 @@ $env:PYTHONUTF8='1'
 .venv\Scripts\python.exe -m handoff.finishable_study run runs/<name>
 ```
 
-Config: [`configs/finishable_local_1_7b_4b.json`](configs/finishable_local_1_7b_4b.json). Details (Korean): [docs/finishable-free-generation.md](docs/finishable-free-generation.md). The live demo view and the replay on slide 18 use a small display wrapper in a local `demo/` folder that has not been pushed yet.
+Config: [`configs/finishable_local_1_7b_4b.json`](configs/finishable_local_1_7b_4b.json). Details (Korean): [docs/finishable-free-generation.md](docs/finishable-free-generation.md). The demo programs of slides 15 and 18 are on [`feat/logiqa-online-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/feat/logiqa-online-continuation).
 
 ## 🗂 What is here
 
@@ -55,6 +55,7 @@ Config: [`configs/finishable_local_1_7b_4b.json`](configs/finishable_local_1_7b_
 | [`claude/project-thread-hbytot`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-hbytot) | School GPU study for AIME 2025 and MMLU-Pro |
 | [`experiment/online-same-cap-control`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/online-same-cap-control) | AIME online own-trace control |
 | [`experiment/aime-review-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/aime-review-continuation) | Follow-up: the receiver checks the draft before continuing |
+| [`feat/logiqa-online-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/feat/logiqa-online-continuation) | Complete LogiQA code: online keep reasoning, slide numbers, demo |
 | [`feat/offline-exposure-judgment`](https://github.com/jaeiko/reasoning-handoff/tree/feat/offline-exposure-judgment) | LogiQA pipeline and answer-exposure judgment |
 | [`feat/ten-step-handoff`](https://github.com/jaeiko/reasoning-handoff/tree/feat/ten-step-handoff) | Offline ten-step handoff for LogiQA and ZebraLogic |
 | [`experiment/colab-a100-4b-8b`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/colab-a100-4b-8b) | LogiQA pilot on a Colab A100 |
