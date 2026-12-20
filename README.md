@@ -4,7 +4,7 @@
 
 A **provider** model starts solving a problem. We cut its reasoning and give the original question plus the cut reasoning to a **receiver** model. The receiver either answers right away or keeps reasoning from the last token. Every run saves the text that was passed, the cut position, the answer, and the time and tokens it cost.
 
-[Research questions](#-research-questions) · [Results](#-results) · [A real handoff](#-a-real-handoff) · [Branches](#-branches) · [Run it](#-run-the-local-check)
+[Research questions](#-research-questions) · [Results](#-results) · [A real handoff](#-a-real-handoff) · [Run it](#-run-the-local-check)
 
 ## 👥 Team
 
@@ -112,20 +112,6 @@ Considering the limited time by the user, I have to give the solution based on t
 ```
 
 The passed reasoning held the four values but not the number 259. The hard part was finding them. With them in hand, only the last addition was left for 4B.
-
-## 🌿 Branches
-
-| Branch | What it holds | In the presentation |
-|---|---|---|
-| [`main`](https://github.com/jaeiko/reasoning-handoff/tree/main) | Shared CLI, model registry, solo and handoff pilot, controlled v4 protocol, tests | Method (slides 4–5) |
-| [`claude/project-thread-hbytot`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-hbytot) | **School GPU study for AIME 2025 and MMLU-Pro**: fixed cuts, answer screening, one-clock timing, reports, receiver-continuation follow-up | Slides 6–12 |
-| [`experiment/online-same-cap-control`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/online-same-cap-control) | AIME online control: the receiver's own reasoning at the same cap, with the same closing sentence | "Own trace" numbers on slides 10 and 12 |
-| [`experiment/aime-review-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/aime-review-continuation) | Follow-up: the receiver is asked to check the received AIME draft before continuing | Follow-up in progress |
-| [`feat/offline-exposure-judgment`](https://github.com/jaeiko/reasoning-handoff/tree/feat/offline-exposure-judgment) | **LogiQA pipeline**: online and offline handoffs, answer right away vs keep reasoning, answer-exposure judgment, Vast.ai scripts | Slides 13–14, 16–17, 19–20 |
-| [`feat/ten-step-handoff`](https://github.com/jaeiko/reasoning-handoff/tree/feat/ten-step-handoff) | The LogiQA pipeline plus an offline ten-step handoff for LogiQA and ZebraLogic | Follow-up in progress |
-| [`experiment/colab-a100-4b-8b`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/colab-a100-4b-8b) | Colab A100 notebook for the Qwen3-4B/8B LogiQA pilot | LogiQA pilot |
-
-Each branch has its own README with its files and commands. The experiments behind every slide ran on the code in these branches. The two LogiQA demo clips (slide 15, a live Qwen3-1.7B → Qwen3-4B run on an RTX 5070, and slide 18, a replay of the 600 saved A100 handoffs) also use a small display wrapper in a local `demo/` folder that has not been pushed yet. The local 1.7B/4B setup for a 12 GB RTX 5070 is on [`experiment/colab-a100-4b-8b`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/colab-a100-4b-8b) ([`configs/finishable_local_1_7b_4b.json`](https://github.com/jaeiko/reasoning-handoff/blob/experiment/colab-a100-4b-8b/configs/finishable_local_1_7b_4b.json)).
 
 ## 🛠 Run the local check
 
