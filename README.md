@@ -16,7 +16,7 @@ This branch holds the **LogiQA pipeline** behind slides 13–14, 16–17 and 19�
 | Wrong finished drafts that the receiver corrected | 0 of 41 |
 | Rule "keep reasoning only when options are left", 597 online handoffs | 472 correct, same as always continuing, 9.5% fewer tokens |
 
-One seed, one model pair, 100 questions, and the rule was found in this same data. The LogiQA demo clips on slides 15 and 18 were recorded with a separate demo script that is not in this repository.
+One seed, one model pair, 100 questions, and the rule was found in this same data. The saved records replayed on slide 18 come from this pipeline. The demo clips on slides 15 and 18 also use a small display wrapper in a local `demo/` folder that has not been pushed yet. The local Qwen3-1.7B/4B setup for an RTX 5070 is on [`experiment/colab-a100-4b-8b`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/colab-a100-4b-8b).
 
 ## ⚙️ Setup
 
