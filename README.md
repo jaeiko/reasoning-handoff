@@ -16,7 +16,7 @@ This branch holds the **LogiQA pipeline** behind slides 13–14, 16–17 and 19�
 | Wrong finished drafts that the receiver corrected | 0 of 41 |
 | Rule "keep reasoning only when options are left", 597 online handoffs | 472 correct, same as always continuing, 9.5% fewer tokens |
 
-One seed, one model pair, 100 questions, and the rule was found in this same data. The saved records replayed on slide 18 come from this pipeline. The demo clips on slides 15 and 18 also use a small display wrapper in a local `demo/` folder that has not been pushed yet. The local Qwen3-1.7B/4B setup for an RTX 5070 is on [`experiment/colab-a100-4b-8b`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/colab-a100-4b-8b).
+One seed, one model pair, 100 questions, and the rule was found in this same data. Online handoffs where the receiver keeps reasoning, the scripts that recompute these numbers and the demo programs of slides 15 and 18 are on [`feat/logiqa-online-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/feat/logiqa-online-continuation), which builds on this branch. The local Qwen3-1.7B/4B setup for an RTX 5070 is on [`experiment/colab-a100-4b-8b`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/colab-a100-4b-8b).
 
 ## ⚙️ Setup
 
@@ -69,6 +69,7 @@ Details: [docs/offline-exposure-judgment.md](docs/offline-exposure-judgment.md).
 | [`claude/project-thread-hbytot`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-hbytot) | School GPU study for AIME 2025 and MMLU-Pro |
 | [`experiment/online-same-cap-control`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/online-same-cap-control) | AIME online own-trace control |
 | [`experiment/aime-review-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/aime-review-continuation) | Follow-up: the receiver checks the draft before continuing |
+| [`feat/logiqa-online-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/feat/logiqa-online-continuation) | Complete LogiQA code: online keep reasoning, slide numbers, demo |
 | [`feat/offline-exposure-judgment`](https://github.com/jaeiko/reasoning-handoff/tree/feat/offline-exposure-judgment) | LogiQA pipeline and answer-exposure judgment |
 | [`feat/ten-step-handoff`](https://github.com/jaeiko/reasoning-handoff/tree/feat/ten-step-handoff) | Offline ten-step handoff for LogiQA and ZebraLogic |
 | [`experiment/colab-a100-4b-8b`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/colab-a100-4b-8b) | LogiQA pilot on a Colab A100 |
