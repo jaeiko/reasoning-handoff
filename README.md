@@ -115,17 +115,31 @@ The passed reasoning held the four values but not the number 259. The hard part 
 
 ## 🌿 Branches
 
-| Branch | What it holds | In the presentation |
-|---|---|---|
-| [`main`](https://github.com/jaeiko/reasoning-handoff/tree/main) | Shared CLI, model registry, solo and handoff pilot, controlled v4 protocol, tests | Method (slides 4–5) |
-| [`claude/project-thread-hbytot`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-hbytot) | **School GPU study for AIME 2025 and MMLU-Pro**: fixed cuts, answer screening, one-clock timing, reports, receiver-continuation follow-up | Slides 6–12 |
-| [`experiment/online-same-cap-control`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/online-same-cap-control) | AIME online control: the receiver's own reasoning at the same cap, with the same closing sentence | "Own trace" numbers on slides 10 and 12 |
-| [`experiment/aime-review-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/aime-review-continuation) | Follow-up: the receiver is asked to check the received AIME draft before continuing | Follow-up in progress |
-| [`feat/offline-exposure-judgment`](https://github.com/jaeiko/reasoning-handoff/tree/feat/offline-exposure-judgment) | **LogiQA pipeline**: online and offline handoffs, answer right away vs keep reasoning, answer-exposure judgment, Vast.ai scripts | Slides 13–14, 16–17, 19–20 |
-| [`feat/ten-step-handoff`](https://github.com/jaeiko/reasoning-handoff/tree/feat/ten-step-handoff) | The LogiQA pipeline plus an offline ten-step handoff for LogiQA and ZebraLogic | Follow-up in progress |
-| [`experiment/colab-a100-4b-8b`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/colab-a100-4b-8b) | Colab A100 notebook for the Qwen3-4B/8B LogiQA pilot | LogiQA pilot |
+`main` holds this overview and the shared code. Each experiment has its own branch, with its own README, files and commands. These branches are not merged into `main`.
 
-Each branch has its own README with its files and commands. The experiments behind every slide ran on the code in these branches. The two LogiQA demo clips (slide 15, a live Qwen3-1.7B → Qwen3-4B run on an RTX 5070, and slide 18, a replay of the 600 saved A100 handoffs) also use a small display wrapper in a local `demo/` folder that has not been pushed yet. The local 1.7B/4B setup for a 12 GB RTX 5070 is on [`experiment/colab-a100-4b-8b`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/colab-a100-4b-8b) ([`configs/finishable_local_1_7b_4b.json`](https://github.com/jaeiko/reasoning-handoff/blob/experiment/colab-a100-4b-8b/configs/finishable_local_1_7b_4b.json)).
+**AIME 2025 and MMLU-Pro, on the school GPUs**
+
+| Branch | What it is for | Start with | In the presentation |
+|---|---|---|---|
+| [`claude/project-thread-hbytot`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-hbytot) | **Main study.** Fixed cuts in both directions, answer screening, one-clock timing and reports. Also the follow-up runs where the receiver keeps reasoning | [`scripts/run_fixed_cut_continuation.py`](https://github.com/jaeiko/reasoning-handoff/blob/claude/project-thread-hbytot/scripts/run_fixed_cut_continuation.py) | Slides 6–12 |
+| [`experiment/online-same-cap-control`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/online-same-cap-control) | **Control.** The receiver answers from its own AIME reasoning, cut at the same token cap and closed with the same sentence | [`online_self_cap.py`](https://github.com/jaeiko/reasoning-handoff/blob/experiment/online-same-cap-control/experiments/school_gpu_20261129/continuous_time/online_self_cap.py) | "Own trace" numbers on slides 10 and 12 |
+| [`experiment/aime-review-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/aime-review-continuation) | **Follow-up.** The receiver is asked to check the AIME draft before continuing | [`review_continue.py`](https://github.com/jaeiko/reasoning-handoff/blob/experiment/aime-review-continuation/experiments/school_gpu_20261129/review-1209/review_continue.py) | Not in the results, in progress |
+
+**LogiQA**
+
+| Branch | What it is for | Start with | In the presentation |
+|---|---|---|---|
+| [`feat/logiqa-online-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/feat/logiqa-online-continuation) | **Complete LogiQA code.** The pipeline below, plus online handoffs where the receiver keeps reasoning, the scripts that recompute the slide numbers, and the two demo programs | [`demo/`](https://github.com/jaeiko/reasoning-handoff/tree/feat/logiqa-online-continuation/demo), [`experiments/logiqa_option_coverage/`](https://github.com/jaeiko/reasoning-handoff/tree/feat/logiqa-online-continuation/experiments/logiqa_option_coverage) | Slides 13–20 |
+| [`feat/offline-exposure-judgment`](https://github.com/jaeiko/reasoning-handoff/tree/feat/offline-exposure-judgment) | **Base pipeline.** Offline handoffs (answer right away and keep reasoning), online handoffs that answer right away, answer-exposure judgment, Vast.ai scripts | [`scripts/run_logiqa_pipeline.sh`](https://github.com/jaeiko/reasoning-handoff/blob/feat/offline-exposure-judgment/scripts/run_logiqa_pipeline.sh) | Included in the branch above |
+| [`feat/ten-step-handoff`](https://github.com/jaeiko/reasoning-handoff/tree/feat/ten-step-handoff) | **Ten steps.** The provider writes its reasoning in ten marked steps and is cut after each one. LogiQA and ZebraLogic | [`experiments/ten_step_offline/`](https://github.com/jaeiko/reasoning-handoff/tree/feat/ten-step-handoff/experiments/ten_step_offline) | Not in the results, in progress |
+| [`experiment/colab-a100-4b-8b`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/colab-a100-4b-8b) | **Pilot.** The first 4B/8B LogiQA run in a Colab A100 notebook, and the 1.7B/4B setup for one 12 GB RTX 5070 | [`a100_logiqa_qwen3_4b_8b.ipynb`](https://github.com/jaeiko/reasoning-handoff/blob/experiment/colab-a100-4b-8b/colab/a100_logiqa_qwen3_4b_8b.ipynb), [`finishable_local_1_7b_4b.json`](https://github.com/jaeiko/reasoning-handoff/blob/experiment/colab-a100-4b-8b/configs/finishable_local_1_7b_4b.json) | LogiQA pilot |
+
+**How they build on each other**
+
+- The LogiQA branches `feat/logiqa-online-continuation` and `feat/ten-step-handoff` both start from `feat/offline-exposure-judgment`.
+- `experiment/online-same-cap-control` and `experiment/aime-review-continuation` start from earlier versions of `claude/project-thread-hbytot`, which also holds the later versions of the review follow-up.
+
+The two LogiQA demo clips are a live Qwen3-1.7B → Qwen3-4B run on an RTX 5070 (slide 15) and a replay of the 600 saved A100 handoffs (slide 18). Both programs are in [`demo/`](https://github.com/jaeiko/reasoning-handoff/tree/feat/logiqa-online-continuation/demo).
 
 ## 🛠 Run the local check
 
