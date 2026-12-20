@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Trace 정답 노출 마킹</title>
+<style>
+:root{--bg:#fafaf8;--fg:#1d1d1b;--mut:#6b6b66;--line:#e4e3de;--T:#f2c14e;--I:#f08a4b;--E:#d64545;--ok:#2e7d4f;--bad:#c0392b;--acc:#2f5fb3}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.5 -apple-system,"Segoe UI","Malgun Gothic",sans-serif;background:var(--bg);color:var(--fg);display:grid;grid-template-columns:300px 1fr;height:100vh}
+aside{border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0;background:#fff}
+aside .ctl{padding:10px;border-bottom:1px solid var(--line);display:grid;gap:6px}
+aside select,aside input{font:inherit;padding:3px 6px;width:100%}
+#list{overflow:auto;flex:1}
+.it{padding:6px 10px;border-bottom:1px solid #f0efea;cursor:pointer;font-size:12.5px}
+.it.on{background:#eef3fc}
+.it .r{color:var(--mut);font-family:ui-monospace,Consolas,monospace}
+.it .done{color:var(--ok);font-weight:600}
+main{overflow:auto;min-height:0}
+header{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:8px 18px;z-index:2;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+header button,.tabs button{font:inherit;padding:3px 10px;border:1px solid var(--line);background:#fff;border-radius:5px;cursor:pointer}
+.tabs button.on{background:var(--fg);color:#fff;border-color:var(--fg)}
+#saved{color:var(--mut);font-size:12px}
+.wrap{padding:14px 18px 80px;max-width:1100px}
+details.q{background:#fff;border:1px solid var(--line);border-radius:6px;padding:8px 12px;margin-bottom:10px}
+details.q pre{white-space:pre-wrap;font:inherit;margin:6px 0 0}
+.meta{display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px;font-size:13px}
+.meta b{font-family:ui-monospace,Consolas,monospace}
+.ok{color:var(--ok)}.bad{color:var(--bad)}
+.ln{display:grid;grid-template-columns:38px 1fr 150px;gap:8px;padding:3px 6px;border-left:4px solid transparent;border-radius:3px}
+.ln:hover{background:#f3f2ee}
+.ln.focus{outline:2px solid var(--acc);outline-offset:-2px}
+.ln.T{border-left-color:var(--T);background:#fdf6e2}.ln.I{border-left-color:var(--I);background:#fdeee4}.ln.E{border-left-color:var(--E);background:#fbe5e5}
+.ln.other{background-image:repeating-linear-gradient(135deg,transparent 0 8px,#00000008 8px 10px)}
+.why{display:block;font-size:11.5px;color:#8a6d1f}.cbadge{font:10px ui-monospace,Consolas,monospace;background:#6b5bd6;color:#fff;border-radius:3px;padding:0 3px;margin-right:4px}
+.ln .no{color:var(--mut);font:12px ui-monospace,Consolas,monospace;text-align:right;padding-top:2px}
+.ln .tx{white-space:pre-wrap;word-break:break-word}
+.ln .bt{display:flex;gap:3px;align-items:flex-start;flex-wrap:wrap;opacity:.35}
+.ln:hover .bt,.ln.focus .bt,.ln.T .bt,.ln.I .bt,.ln.E .bt{opacity:1}
+.bt button{font:11px ui-monospace,Consolas,monospace;padding:1px 5px;border:1px solid var(--line);background:#fff;border-radius:3px;cursor:pointer}
+.bt button.T.on{background:var(--T)}.bt button.I.on{background:var(--I);color:#fff}.bt button.E.on{background:var(--E);color:#fff}
+.bt .opt{display:none}.ln.T .opt,.ln.I .opt,.ln.E .opt{display:inline-block}
+.bt .opt.on{background:var(--fg);color:#fff}
+.bt .opt.gold{border-color:var(--ok)}
+mark{background:none;border-bottom:2px dotted #8a8a84;padding:0}
+mark.g{border-bottom-color:var(--ok)}
+mark.strong{border-bottom-style:solid;font-weight:600}
+.nohl mark{border:0;font-weight:inherit}
+.cut{margin:8px 0 8px 44px;padding:5px 10px;border-top:2px dashed var(--acc);color:var(--acc);font-size:12.5px;display:flex;gap:12px;flex-wrap:wrap}
+.cut .lv{font-weight:600}
+.pill{display:inline-block;padding:0 6px;border-radius:9px;font-size:11.5px;color:#fff}
+.pill.N{background:#9a9a94}.pill.T{background:var(--T);color:#000}.pill.I{background:var(--I)}.pill.E{background:var(--E)}.pill.U{background:#ddd;color:#555}
+textarea{width:100%;font:inherit;min-height:44px;margin-top:10px}
+.help{font-size:12px;color:var(--mut);line-height:1.7}
+kbd{font:11px ui-monospace,Consolas,monospace;border:1px solid #ccc;border-bottom-width:2px;border-radius:3px;padding:0 4px;background:#fff}
+table{border-collapse:collapse;margin:6px 0 22px;font-size:13px}
+th,td{border:1px solid var(--line);padding:3px 9px;text-align:right}
+th:first-child,td:first-child{text-align:left}
+th{background:#f1f0eb}
+h3{margin:18px 0 4px;font-size:15px}
+</style>
+</head>
+<body>
+<aside>
+  <div class="ctl">
+    <div class="tabs"><button data-mode="offline" class="on">오프라인(비율)</button> <button data-mode="online">온라인(토큰)</button></div>
+    <select id="fProv"></select>
+    <select id="fStat"><option value="">전체</option><option value="todo">미검수만</option><option value="done">판별 완료만</option><option value="flip">receiver 정오답 바뀐 것만</option><option value="cand">자동 후보(정답 선택형) 있는 것만</option><option value="claude">Claude 판별만 (사람 미확인)</option><option value="codex">Codex 판별만 (사람 미확인)</option><option value="human">사람 확인 완료</option></select>
+    <input id="fq" placeholder="문항 ID 검색 (예: 3211)">
+    <div id="cnt" class="help"></div>
+  </div>
+  <div id="list"></div>
+</aside>
+<main>
+  <header>
+    <div class="tabs"><button id="vMark" class="on">마킹</button> <button id="vSum">요약표</button></div>
+    <button id="bReset">1차 판별로 되돌리기</button>
+    <button id="bDone">검수 완료 <kbd>Enter</kbd></button>
+    <label class="help"><input type="checkbox" id="hl" checked> 자동 후보 밑줄</label>
+    <span style="flex:1"></span>
+    <button id="bExp">마킹 JSON 내보내기</button>
+    <button id="bCsv">분석 CSV</button>
+    <label><button id="bImp" onclick="document.getElementById('fImp').click()">불러오기</button><input type="file" id="fImp" accept=".json" hidden></label>
+    <span id="saved"></span>
+  </header>
+  <div class="wrap" id="view"></div>
+</main>
+<script>
+const DATA = /*__DATA__*/null;
+const LV = {T:1, I:2, E:3}, LVNAME = ['없음','Tentative','Implicit','Explicit'], LVKEY = ['N','T','I','E'];
+const KEY = 'trace-marks:' + DATA.fingerprint;
+let marks = JSON.parse(localStorage.getItem(KEY) || '{}');
+const PRESET = DATA.preset || {};
+const blank = m => !m || (!m.done && !m.note && !Object.keys(m.lines || {}).length);
+for (const [id, m] of Object.entries(PRESET)) if (blank(marks[id])) marks[id] = JSON.parse(JSON.stringify(m));
+let mode = DATA.units.length ? DATA.units[0].mode : 'offline', view = 'mark', cur = null, focus = 0;
+const units = DATA.units, byId = Object.fromEntries(units.map(u => [u.id, u]));
+const $ = s => document.querySelector(s), esc = s => s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const judgeName = by => by === 'claude' ? 'Claude' : by === 'codex' ? 'Codex' : null;
+const judgeBadge = by => {
+  const name = judgeName(by);
+  return name ? `<span class="cbadge" title="${name} 판별">${name}</span>` : '';
+};
+const lineMarks = mark => mark ? [mark, ...(mark.additional || [])] : [];
+
+function M(u){ return marks[u.id] || (marks[u.id] = {done:false, note:'', lines:{}}); }
+function save(){ localStorage.setItem(KEY, JSON.stringify(marks)); $('#saved').textContent = '자동 저장됨 ' + new Date().toLocaleTimeString(); }
+
+// exposure level of the text up to `end` chars: gold vs other options
+function level(u, end){
+  const m = marks[u.id]; let g = 0, o = 0, oo = new Set();
+  if (m) u.lines.forEach((ln, i) => { if (ln[1] > end) return;
+    for (const k of lineMarks(m.lines[i])){
+      if (k.o === u.gold) g = Math.max(g, LV[k.l]); else { o = Math.max(o, LV[k.l]); oo.add(k.o); }
+    }
+  });
+  return {g, o, oo:[...oo], known: !!(m && m.done) || g > 0};
+}
+function base(u, r){ const b = u.baseline[r.receiver]; return b && b.solo_off ? b.solo_off.correct : null; }
+function trans(u, r){ const b = base(u, r); if (b == null || r.correct == null) return '?';
+  return !b && r.correct ? 'Gained' : b && !r.correct ? 'Lost' : r.correct ? 'Stay✓' : 'Stay✗'; }
+const cname = c => ({handoff:'', online_handoff:'', self:'self ', handoff_fg:'fg ', self_fg:'self fg '}[c] ?? c + ' ');
+const mk = (c) => c == null ? '?' : c ? '✓' : '✗';
+
+function filtered(){
+  const p = $('#fProv').value, st = $('#fStat').value, q = $('#fq').value.trim();
+  return units.filter(u => u.mode === mode && (!p || u.provider === p) && (!q || u.item_id.includes(q)) && (
+    !st || (st === 'done' ? M(u).done : st === 'todo' ? !M(u).done :
+    judgeName(st) ? M(u).by === st : st === 'human' ? M(u).done && !judgeName(M(u).by) :
+    st === 'flip' ? u.cuts.some(c => c.results.some(r => ['Gained','Lost'].includes(trans(u, r)))) :
+    u.evidence.some(e => e.g && e.strong))));
+}
+function renderList(){
+  const L = filtered(); const done = L.filter(u => M(u).done).length;
+  $('#cnt').textContent = `${L.length}개 trace · 판별 완료 ${done}`;
+  $('#list').innerHTML = L.map(u => {
+    const lv = level(u, Infinity), rs = u.cuts.map(c => c.results.filter(r => r.condition === 'handoff' || r.condition === 'online_handoff').map(r => mk(r.correct)).join('')).join(' ');
+    const pill = M(u).done || lv.g ? `<span class="pill ${LVKEY[lv.g]}">${LVNAME[lv.g]}</span>` : '';
+    const badge = judgeBadge(M(u).by) || (M(u).done ? '<span class="done">✔</span> ' : '');
+    return `<div class="it ${cur && cur.id === u.id ? 'on' : ''}" data-id="${esc(u.id)}">${badge}<b>${esc(u.item_id.split('/').pop())}</b> ${u.provider}→ <span class="r">${rs}</span> ${pill}</div>`;
+  }).join('');
+}
+function hlText(u, a, b){
+  let out = '', p = a;
+  for (const e of u.evidence){ if (e.e <= a || e.s >= b) continue;
+    const s = Math.max(e.s, a), t = Math.min(e.e, b); if (s < p) continue;
+    out += esc(u.text.slice(p, s)) + `<mark class="${e.g ? 'g' : ''} ${e.strong ? 'strong' : ''}" title="${e.p} → ${e.v}${e.g ? ' (정답)' : ''}">${esc(u.text.slice(s, t))}</mark>`; p = t; }
+  return out + esc(u.text.slice(p, b));
+}
+function cutHtml(u, c){
+  const lv = level(u, c.end);
+  const res = c.results.map(r => { const t = trans(u, r);
+    return `${cname(r.condition)}${u.provider}→${r.receiver}: <b>${r.answer ?? '-'}</b> <span class="${r.correct ? 'ok' : 'bad'}">${mk(r.correct)}</span> <span class="help">(${t})</span>`; }).join(' · ');
+  const tag = lv.known ? `<span class="pill ${LVKEY[lv.g]}">정답노출 ${LVNAME[lv.g]}</span>${lv.o ? ` <span class="help">타선지 ${lv.oo.join(',')} ${LVNAME[lv.o]}</span>` : ''}` : '<span class="pill U">미검수</span>';
+  return `<div class="cut"><span class="lv">✂ ${c.label}${c.tokens ? ` (${c.tokens} tok)` : ''}</span> ${res} ${tag}</div>`;
+}
+function renderMark(){
+  const u = cur; if (!u){ $('#view').innerHTML = '<p class="help">왼쪽에서 trace를 고르세요.</p>'; return; }
+  const m = M(u), bl = Object.entries(u.baseline).map(([k, v]) => `${k} 단독: off <b>${v.solo_off?.answer ?? '-'}</b>${mk(v.solo_off?.correct)} / on <b>${v.solo_on?.answer ?? '-'}</b>${mk(v.solo_on?.correct)}`).join(' &nbsp; ');
+  let h = `<div class="meta"><span><b>${esc(u.item_id)}</b></span><span>provider <b>${u.provider}</b></span><span>정답 <b class="ok">${u.gold}</b></span>
+    ${u.provider_answer ? `<span>provider 최종답 <b>${u.provider_answer.answer ?? '-'}</b>${mk(u.provider_answer.correct)}</span>` : ''}<span class="help">${bl}</span></div>
+    <details class="q"><summary>문제 보기</summary><pre>${esc(u.question)}</pre></details>
+    <div class="help"><kbd>J</kbd>/<kbd>K</kbd> 줄 이동 · <kbd>1</kbd> Tentative <kbd>2</kbd> Implicit <kbd>3</kbd> Explicit (기본 선지=정답) · <kbd>0</kbd> 지우기 · ${u.options.filter(o => !'JK'.includes(o)).map(o => `<kbd>${o}</kbd>`).join('')} 선지 변경 · <kbd>N</kbd>/<kbd>P</kbd> 다음/이전 trace · <kbd>Enter</kbd> 검수 완료(마킹 없는 줄 = 노출 없음)</div><div id="lines" class="${$('#hl').checked ? '' : 'nohl'}">`;
+  const cuts = [...u.cuts]; let ci = 0;
+  u.lines.forEach(([a, b], i) => {
+    while (ci < cuts.length && cuts[ci].end <= a) h += cutHtml(u, cuts[ci++]);
+    const k = m.lines[i], all = lineMarks(k), cls = k ? k.l + (all.some(mark => mark.o === u.gold) ? '' : ' other') : '';
+    const reasons = all.filter(mark => mark.why).map(mark => `<span class="why">↳ ${esc(mark.o)} (${esc(mark.l)}) ${esc(mark.why)}</span>`).join('');
+    h += `<div class="ln ${cls} ${i === focus ? 'focus' : ''}" data-i="${i}"><span class="no">${i + 1}</span><span class="tx">${judgeBadge(k?.by)}${hlText(u, a, b)}${reasons}</span><span class="bt">`
+      + ['T','I','E'].map(l => `<button class="${l} ${all.some(mark => mark.l === l) ? 'on' : ''}" data-l="${l}">${l}</button>`).join('')
+      + u.options.map(o => `<button class="opt ${all.some(mark => mark.o === o) ? 'on' : ''} ${o === u.gold ? 'gold' : ''}" data-o="${o}">${o}</button>`).join('') + '</span></div>';
+  });
+  while (ci < cuts.length) h += cutHtml(u, cuts[ci++]);
+  h += `</div><textarea id="note" placeholder="메모 (예: 선택지 검토 중 단순 언급, 번역 오류 등)">${esc(m.note || '')}</textarea>`;
+  $('#view').innerHTML = h;
+  const judge = judgeName(m.by);
+  $('#bDone').textContent = judge ? `${judge} 판별 확인 (Enter)` : m.done ? '✔ 검수 완료됨 (Enter로 해제)' : '검수 완료 (Enter)';
+  $('#bReset').style.display = PRESET[u.id] ? '' : 'none';
+  $('#note').oninput = e => { m.note = e.target.value; save(); };
+}
+function setMark(i, l, o){
+  const m = M(cur), k = m.lines[i];
+  if (!l) delete m.lines[i]; else m.lines[i] = {l, o: o || (k && k.o) || cur.gold};
+  save(); renderMark(); renderList();
+}
+function open(u){ cur = u; focus = 0; view = 'mark'; tabs(); renderMark(); renderList(); $('main').scrollTop = 0; }
+function step(d){ const L = filtered(), i = L.findIndex(u => cur && u.id === cur.id); const n = L[Math.min(L.length - 1, Math.max(0, i + d))]; if (n) open(n); }
+function moveFocus(d){ if (!cur) return; focus = Math.min(cur.lines.length - 1, Math.max(0, focus + d)); renderMark();
+  const el = document.querySelector('.ln.focus'); el && el.scrollIntoView({block:'nearest'}); }
+
+// ---------- summary ----------
+function rowsAll(){
+  const out = [];
+  for (const u of units) for (const c of u.cuts) for (const r of c.results){
+    const lv = level(u, c.end);
+    out.push({unit:u.id, mode:u.mode, item_id:u.item_id, provider:u.provider, receiver:r.receiver, condition:r.condition, cut:c.label, cut_key:c.key,
+      tokens:c.tokens, gold:u.gold, answer:r.answer, correct:r.correct, baseline_correct:base(u, r), transition:trans(u, r),
+      gold_exposure: lv.known ? LVNAME[lv.g] : '미검수', other_exposure: lv.o ? LVNAME[lv.o] + ':' + lv.oo.join('/') : '', done: !!marks[u.id]?.done,
+      judge: judgeName(PRESET[u.id]?.by) || '', human_reviewed: !!marks[u.id]?.done && !judgeName(marks[u.id]?.by)});
+  }
+  return out;
+}
+function renderSum(){
+  const R = rowsAll().filter(r => r.mode === mode), groups = {};
+  for (const r of R) (groups[`${cname(r.condition)}${r.provider}→${r.receiver} · ${r.cut}`] ||= []).push(r);
+  const cats = ['미검수', ...LVNAME], T = ['Gained','Lost','Stay✓','Stay✗'];
+  const pct = (a, b) => b ? (100 * a / b).toFixed(1) + '%' : '-';
+  let h = `<p class="help">전이는 receiver 단독(solo_off, 같은 비사고 모드) 대비입니다. 정답 노출은 넘겨준 부분에서 정답 선지에 붙인 가장 강한 표시입니다. 요약에는 Claude와 Codex의 1차 판별이 모두 포함됩니다. ✔는 사람이 검수를 완료한 trace를 뜻합니다.</p>`;
+  for (const [g, rs] of Object.entries(groups).sort()){
+    const acc = rs.filter(r => r.correct).length, clean = rs.filter(r => r.gold_exposure === '없음' || r.gold_exposure === 'Tentative');
+    h += `<h3>${g}</h3><table><tr><th>정답 노출</th><th>n</th><th>정확도</th>${T.map(t => `<th>${t}</th>`).join('')}</tr>`;
+    for (const c of cats){ const s = rs.filter(r => r.gold_exposure === c); if (!s.length) continue;
+      h += `<tr><td><span class="pill ${c === '미검수' ? 'U' : LVKEY[LVNAME.indexOf(c)]}">${c}</span></td><td>${s.length}</td><td>${pct(s.filter(r => r.correct).length, s.length)}</td>${T.map(t => `<td>${s.filter(r => r.transition === t).length}</td>`).join('')}</tr>`; }
+    h += `<tr><th>전체</th><th>${rs.length}</th><th>${pct(acc, rs.length)}</th>${T.map(t => `<th>${rs.filter(r => r.transition === t).length}</th>`).join('')}</tr></table>`;
+    h += `<div class="help">판별 완료 중 Implicit·Explicit 제외 시: n=${clean.length}, 정확도 ${pct(clean.filter(r => r.correct).length, clean.length)}</div>`;
+  }
+  $('#view').innerHTML = h;
+}
+function tabs(){ $('#vMark').classList.toggle('on', view === 'mark'); $('#vSum').classList.toggle('on', view === 'sum'); }
+function render(){ tabs(); renderList(); view === 'mark' ? renderMark() : renderSum(); }
+
+// ---------- io ----------
+function download(name, text, type){ const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], {type})); a.download = name; a.click(); }
+$('#bExp').onclick = () => {
+  const out = {fingerprint: DATA.fingerprint, sources: DATA.sources, exported_at: new Date().toISOString(), units: {}};
+  for (const [id, m] of Object.entries(marks)){ const u = byId[id]; if (!u || (!m.done && !Object.keys(m.lines).length && !m.note)) continue;
+    out.units[id] = {...m, item_id: u.item_id, provider: u.provider, gold: u.gold,
+      marked_lines: Object.entries(m.lines).flatMap(([i, mark]) => lineMarks(mark).map(k => ({line: +i + 1, start_char: u.lines[i][0], end_char: u.lines[i][1], label: LVNAME[LV[k.l]], option: k.o, is_gold: k.o === u.gold, text: u.text.slice(...u.lines[i]).trim()})))}; }
+  download('trace_marks.json', JSON.stringify(out, null, 1), 'application/json');
+};
+$('#bCsv').onclick = () => { const R = rowsAll(), cols = Object.keys(R[0]);
+  download('trace_marks_analysis.csv', '﻿' + [cols.join(','), ...R.map(r => cols.map(c => JSON.stringify(r[c] ?? '')).join(','))].join('\n'), 'text/csv'); };
+$('#fImp').onchange = async e => { const f = e.target.files[0]; if (!f) return; const d = JSON.parse(await f.text());
+  if (d.fingerprint !== DATA.fingerprint && !confirm('다른 run의 마킹입니다. 그래도 불러올까요?')) return;
+  for (const [id, m] of Object.entries(d.units || {})) marks[id] = {done: m.done, note: m.note || '', lines: m.lines || {}, ...(m.by ? {by: m.by} : {})};
+  save(); render(); };
+
+// ---------- events ----------
+document.querySelectorAll('aside .tabs button').forEach(b => b.onclick = () => { mode = b.dataset.mode;
+  document.querySelectorAll('aside .tabs button').forEach(x => x.classList.toggle('on', x === b)); cur = null; render(); });
+if (new Set(units.map(u => u.mode)).size < 2) document.querySelector('aside .tabs').style.display = 'none';
+const provs = [...new Set(units.map(u => u.provider))];
+$('#fProv').innerHTML = '<option value="">provider 전체</option>' + provs.map(p => `<option value="${p}">provider ${p}</option>`).join('');
+['#fProv', '#fStat', '#fq'].forEach(s => $(s).oninput = renderList);
+$('#list').onclick = e => { const it = e.target.closest('.it'); if (it) open(byId[it.dataset.id]); };
+$('#vMark').onclick = () => { view = 'mark'; render(); };
+$('#vSum').onclick = () => { view = 'sum'; render(); };
+$('#hl').onchange = () => view === 'mark' && renderMark();
+function toggleDone(){ const m = M(cur); if (judgeName(m.by)) m.by = 'human'; else m.done = !m.done; save(); render(); }
+$('#bDone').onclick = () => cur && toggleDone();
+$('#bReset').onclick = () => { if (cur && PRESET[cur.id] && confirm('이 trace의 수정 내용을 지우고 1차 판별로 되돌릴까요?')){ marks[cur.id] = JSON.parse(JSON.stringify(PRESET[cur.id])); save(); render(); } };
+$('#view').onclick = e => { const ln = e.target.closest('.ln'); if (!ln || !cur) return; const i = +ln.dataset.i; focus = i;
+  const b = e.target.closest('button'); if (!b) return renderMark();
+  const k = M(cur).lines[i];
+  if (b.dataset.l) setMark(i, k && k.l === b.dataset.l ? null : b.dataset.l); else if (b.dataset.o) setMark(i, k ? k.l : 'T', b.dataset.o); };
+document.onkeydown = e => {
+  if (e.target.matches('input,textarea,select') || e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === 'n') return step(1); if (k === 'p') return step(-1);
+  if (!cur || view !== 'mark') return;
+  if (k === 'j' || k === 'arrowdown'){ e.preventDefault(); return moveFocus(1); }
+  if (k === 'k' || k === 'arrowup'){ e.preventDefault(); return moveFocus(-1); }
+  if (k === 'enter'){ e.preventDefault(); return toggleDone(); }
+  if ('123'.includes(k)) return setMark(focus, 'TIE'[+k - 1]);
+  if (k === '0' || k === 'backspace' || k === 'delete') return setMark(focus, null);
+  const o = e.key.toUpperCase(); if (cur.options.includes(o)) { const m = M(cur).lines[focus]; setMark(focus, m ? m.l : 'T', o); }
+};
+render();
+</script>
+</body>
+</html>

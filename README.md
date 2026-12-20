@@ -35,7 +35,8 @@ One seed, one model pair, 100 questions, and the rule was found in this same dat
 |---|---|
 | [`scripts/run_logiqa_pipeline.sh`](scripts/run_logiqa_pipeline.sh) | Whole pipeline: fixed questions → solo → handoff → handoff_fg → online → audit, summary, exposure candidates |
 | [`src/handoff/runner.py`](src/handoff/runner.py) | Offline and online handoffs, answer right away and keep reasoning |
-| [`experiments/logiqa_option_coverage/`](experiments/logiqa_option_coverage/README.md) | Recomputes the numbers on slides 13, 16, 17, 19 and 20 from the saved records |
+| [`experiments/logiqa_option_coverage/`](experiments/logiqa_option_coverage/README.md) | Recomputes the numbers on slides 13, 16, 17, 19 and 20, and the ten-step numbers in the paper, from the saved records |
+| [`scripts/claude_mark_traces.py`](scripts/claude_mark_traces.py), [`scripts/codex_mark_traces.py`](scripts/codex_mark_traces.py) | Label which lines of a solution already point to an option ([details](experiments/logiqa_option_coverage/README.md#line-by-line-judgments)) |
 | [`demo/`](demo/README.md) | Live one-question demo and fast replay of the 600 saved handoffs |
 | [`src/handoff/judgment.py`](src/handoff/judgment.py) | Exports exposure candidates and computes accuracy after judging |
 | [`scripts/vast_*.sh`](scripts) | Setup, run, status and result packing on rented Vast.ai GPUs |
