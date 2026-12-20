@@ -15,13 +15,13 @@ from pathlib import Path
 
 from .core import atomic_json, digest, read_json
 from .exposure import DETECTOR_VERSION, exposure_audit
-from .plan import FREE_GENERATION
+from .plan import FREE_GENERATION, FREE_GENERATION_CONDITIONS
 from .report import group_key
 
 CANDIDATE_SCHEMA_VERSION = 1
 JUDGMENTS = ("exposed", "not_exposed", "ambiguous")
 # Conditions whose receiver saw a transferred (closed) trace prefix.
-TRANSFER_CONDITIONS = ("handoff", "self", "online_handoff", *FREE_GENERATION)
+TRANSFER_CONDITIONS = ("handoff", "self", "online_handoff", *FREE_GENERATION, "online_handoff_fg")
 SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
 CONTEXT_CAP = 800
 
@@ -101,11 +101,41 @@ def record_exposure(row, items):
 def candidate_id(row):
     """Free-generation records reuse the candidate of their force-answer pair.
 
-    Both consume the very same saved donor cut, so one human judgment of that
-    prefix applies to both receivers.
+    Offline pairs consume the very same saved donor cut, so one human judgment
+    of that prefix applies to both receivers. Online FG regenerates its donor
+    live, so its prefix is NOT guaranteed to equal the paired force record's:
+    online_handoff_fg rows therefore keep their own candidate, and
+    conditional_accuracy inherits the force verdict only when the two
+    delivered prefix token ids are identical (see _force_prefix_index).
     """
     paired = FREE_GENERATION.get(row["condition"])
     return digest([paired, *row["key"][1:]] if paired else row["key"])
+
+
+def _prefix_ids_digest(row):
+    prefix = row.get("prefix")
+    if isinstance(prefix, dict):
+        ids = prefix.get("token_ids")
+        if ids:
+            return digest(ids)
+    return None
+
+
+def _force_prefix_index(rows):
+    """Map (item, provider, receiver, seed, budget) -> (candidate_id, prefix
+    digest) for online force rows, so an online FG row can inherit the force
+    verdict when both receivers were handed the identical prefix."""
+    index = {}
+    for row in rows:
+        if row["condition"] != "online_handoff":
+            continue
+        digest_value = _prefix_ids_digest(row)
+        if digest_value is None:
+            continue
+        key = (row["item_id"], row["provider"], row["receiver"],
+               row["seed"], row.get("budget"))
+        index[key] = (candidate_id(row), digest_value)
+    return index
 
 
 def candidate_row(directory, row, items):
@@ -159,7 +189,7 @@ def export_candidates(directory, output=None):
     # Force-answer rows first, so a free-generation row only adds a candidate when
     # its paired prefix has none (e.g. the force-answer request failed).
     for r in sorted((r for r in rows if r["condition"] in TRANSFER_CONDITIONS),
-                    key=lambda r: r["condition"] in FREE_GENERATION):
+                    key=lambda r: r["condition"] in FREE_GENERATION_CONDITIONS):
         c = candidate_row(directory, r, items)
         if c is not None and c["candidate_id"] not in seen:
             seen.add(c["candidate_id"])
@@ -211,6 +241,7 @@ def conditional_accuracy(directory, judgments_path=None, output=None):
     manifest, rows = load_records(directory)
     items = _items(directory)
     judgments = load_judgments(judgments_path) if judgments_path else {}
+    force_prefix = _force_prefix_index(rows)
     groups = defaultdict(list)
     for row in rows:
         groups[group_key(row)].append(row)
@@ -241,6 +272,14 @@ def conditional_accuracy(directory, judgments_path=None, output=None):
             candidate_ids.add(cid)
             counts["selection_candidates" if exposure["gold_selection_candidate"] else "mention_only"] += 1
             verdict = judgments.get(cid)
+            if verdict is None and condition == "online_handoff_fg":
+                # No judgment of this FG prefix itself: inherit the paired
+                # force verdict only when the delivered prefixes are the
+                # identical token sequence.
+                paired = force_prefix.get(
+                    (row["item_id"], provider, receiver, row["seed"], budget))
+                if paired is not None and paired[1] == _prefix_ids_digest(row):
+                    verdict = judgments.get(paired[0])
             if verdict is None:
                 pending.append(cid)
             elif verdict["judgment"] == "exposed":

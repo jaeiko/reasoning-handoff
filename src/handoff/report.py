@@ -10,7 +10,9 @@ from pathlib import Path
 
 from .audit import audit_run, trace_from_raw
 from .core import ModelSpec, atomic_json, digest, read_json
-from .plan import FREE_GENERATION, OFFLINE_TRANSFER, planned_cases, solo_conditions
+from .plan import FREE_GENERATION, OFFLINE_TRANSFER, ONLINE_FREE_GENERATION, planned_cases, solo_conditions
+
+FG_PAIR_CONDITIONS = {**FREE_GENERATION, **ONLINE_FREE_GENERATION}
 
 
 def paired_bootstrap(differences, repetitions=5000, seed=1729):
@@ -64,6 +66,15 @@ def free_generation_summary(records):
         "fg_median_additional_thought_tokens": statistics.median(tokens) if tokens else None,
         "fg_max_additional_thought_tokens": max(tokens) if tokens else None,
     }
+
+
+def _prefix_ids_digest(row):
+    prefix = row.get("prefix")
+    if isinstance(prefix, dict):
+        ids = prefix.get("token_ids")
+        if ids:
+            return digest(ids)
+    return None
 
 
 def paired_comparison(records, baselines, seeds, excluded_item_ids=frozenset(), item_groups=None):
@@ -263,7 +274,7 @@ def summarize(directory, allow_synthetic=False):
             "accuracy": accuracy_unfiltered,
             "accuracy_unfiltered": accuracy_unfiltered,
             "accuracy_excluding_gold_surface_match": (accuracy_filtered if condition in (
-                *OFFLINE_TRANSFER, "online_handoff") else None),
+                *OFFLINE_TRANSFER, "online_handoff", "online_handoff_fg") else None),
             # 완료 기록만 집계. invalid_source 기록은 생성이 없으므로 율 계산에서 제외한다.
             "strict_answer_only_rate": statistics.mean(
                 r["evaluation"].get("strict_answer_only", False)
@@ -440,7 +451,7 @@ def summarize(directory, allow_synthetic=False):
             for r in prefixes
         )
         row["prefix_budget_ok"] = row["prefix_budget_exceeded"] == 0 if prefixes else None
-        if condition in (*OFFLINE_TRANSFER, "online_handoff") and not ungraded and complete_group:
+        if condition in (*OFFLINE_TRANSFER, "online_handoff", "online_handoff_fg") and not ungraded and complete_group:
             for solo in solo_conditions(manifest["config"]):
                 baseline_key = (
                     dataset,
@@ -460,20 +471,41 @@ def summarize(directory, allow_synthetic=False):
                 row["paired_excluding_gold_surface_match_vs_" + solo] = paired_comparison(
                     records, baselines, seeds, exposed_item_ids, item_groups=item_groups or None
                 )
-        if condition in FREE_GENERATION:
+        if condition in FG_PAIR_CONDITIONS:
             row.update(free_generation_summary(records))
-            pair_key = (dataset, FREE_GENERATION[condition], provider, receiver, ratio, budget)
+            pair_key = (dataset, FG_PAIR_CONDITIONS[condition], provider, receiver, ratio, budget)
             pairs = {(r["item_id"], r["seed"]): r for r in groups.get(pair_key, [])}
             if (not ungraded and complete_group
                     and {digest(r["key"]) for r in pairs.values()} == expected_groups.get(pair_key, set())):
                 # Same item, seed, receiver and donor cut; only the receiver policy differs.
+                pair_records, pair_baselines = records, pairs
+                if condition == "online_handoff_fg":
+                    # Online FG regenerates its donor live, so a pair counts
+                    # only when both receivers were handed the identical
+                    # prefix token sequence; mismatches are reported, not
+                    # silently paired.
+                    pair_records, pair_baselines = [], {}
+                    matched = mismatched = 0
+                    for r in records:
+                        counterpart = pairs.get((r["item_id"], r["seed"]))
+                        if counterpart is None:
+                            continue
+                        own = _prefix_ids_digest(r)
+                        if own is not None and own == _prefix_ids_digest(counterpart):
+                            pair_records.append(r)
+                            pair_baselines[(r["item_id"], r["seed"])] = counterpart
+                            matched += 1
+                        else:
+                            mismatched += 1
+                    row["paired_prefix_matched"] = matched
+                    row["paired_prefix_mismatched"] = mismatched
                 row["paired_vs_force_answer"] = paired_comparison(
-                    records, pairs, seeds, item_groups=item_groups or None)
-                delivered = {k for k, r in pairs.items() if r["status"] == "completed"}
+                    pair_records, pair_baselines, seeds, item_groups=item_groups or None)
+                delivered = {k for k, r in pair_baselines.items() if r["status"] == "completed"}
                 row["paired_vs_force_answer_delivered"] = paired_comparison(
-                    [r for r in records if r["status"] == "completed"
+                    [r for r in pair_records if r["status"] == "completed"
                      and (r["item_id"], r["seed"]) in delivered],
-                    {k: pairs[k] for k in delivered}, seeds, item_groups=item_groups or None)
+                    {k: pair_baselines[k] for k in delivered}, seeds, item_groups=item_groups or None)
         output.append(row)
     result = {
         "summary_schema_version": 3 if manifest.get("record_schema_version", 1) >= 3 else 2,

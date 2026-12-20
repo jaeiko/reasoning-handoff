@@ -7,6 +7,11 @@ from .core import digest
 # that consumes the same saved donor cut.
 FREE_GENERATION = {"handoff_fg": "handoff", "self_fg": "self"}
 OFFLINE_TRANSFER = ("handoff", "self", *FREE_GENERATION)
+# Online counterpart: the budget-cut donor prefix is generated live, then the
+# receiver continues it inside an open thinking block (condition
+# online_handoff_fg, paired with the force-answer online_handoff).
+ONLINE_FREE_GENERATION = {"online_handoff_fg": "online_handoff"}
+FREE_GENERATION_CONDITIONS = frozenset(FREE_GENERATION) | frozenset(ONLINE_FREE_GENERATION)
 # Answer positions reserved inside a free-generation request after the receiver
 # closes thinking (the finishable study's FG arm reserves the same 64).
 FG_ANSWER_TOKENS = 64
@@ -18,15 +23,29 @@ def solo_conditions(config):
     return ("solo_on", "solo_off")
 
 
-def planned_cases(config, items, provider=None, receiver=None):
+def planned_cases(config, items, provider=None, receiver=None, *, online_free_generation=False,
+                  online_fg_only=False):
     cases = []
     for item in items:
         for seed in config["seeds"]:
             base = {"item_id": item["id"], "dataset": item["dataset"], "seed": seed}
             if provider is not None:
-                for condition, budget in [(kind, None) for kind in solo_conditions(config)] + [
-                    ("handoff", n) for n in config["online_provider_budgets"]
-                ]:
+                if online_fg_only:
+                    # The online_fg stage owns only its FG jobs: planning solo
+                    # or force cases here would leave them forever incomplete
+                    # in an FG-only run folder and silently disable the
+                    # report's complete-group metrics for the FG condition.
+                    jobs = (
+                        [("handoff_fg", n) for n in config["online_provider_budgets"]]
+                        if config.get("receiver_free_generation") else []
+                    )
+                else:
+                    jobs = [(kind, None) for kind in solo_conditions(config)] + [
+                        ("handoff", n) for n in config["online_provider_budgets"]
+                    ]
+                    if online_free_generation and config.get("receiver_free_generation"):
+                        jobs += [("handoff_fg", n) for n in config["online_provider_budgets"]]
+                for condition, budget in jobs:
                     cases.append(
                         {
                             **base,

@@ -311,7 +311,7 @@ class Store:
         )
         self.event("case_saved", key=key, status=value["status"])
 
-    def register_plan(self, pairs=()):
+    def register_plan(self, pairs=(), *, online_free_generation=False, online_fg_only=False):
         path = self.path / "plan.json"
         previous = (
             read_json(path) if path.exists() else {"fingerprint": self.fingerprint, "cases": {}}
@@ -319,7 +319,11 @@ class Store:
         if previous["fingerprint"] != self.fingerprint:
             raise ValueError("실행 계획의 해시가 일치하지 않습니다")
         for provider, receiver in pairs or [(None, None)]:
-            previous["cases"].update(planned_cases(self.config, self.items, provider, receiver))
+            previous["cases"].update(planned_cases(
+                self.config, self.items, provider, receiver,
+                online_free_generation=online_free_generation,
+                online_fg_only=online_fg_only,
+            ))
         atomic_json(path, previous)
 
 
@@ -939,7 +943,228 @@ def online_pair(store, provider, receiver, source, target):
                 )
 
 
-STAGES = ("all", "solo", "handoff", "handoff_fg", "online")
+def _run_online_fg_pairs(store, pairs):
+    pending = [
+        (provider, receiver) for provider, receiver in pairs
+        if any(
+            store.get(row["key"]) is None
+            for row in planned_cases(
+                store.config, store.items, provider, receiver, online_free_generation=True
+            ).values()
+            if row["condition"] == "online_handoff_fg"
+        )
+    ]
+    if not pending:
+        return
+    keys = list(dict.fromkeys(key for pair in pending for key in pair))
+    with contextlib.ExitStack() as stack:
+        models = {}
+        for key in keys:
+            models[key] = initialize_model(store, key, warmup=False)
+            stack.callback(models[key].close)
+        devices = [store.config["devices"][key] for key in keys]
+        memory = None
+        if store.backend != "mock":
+            name = "bidirectional" if len(pairs) > 1 else "__".join(pairs[0])
+            memory_path = store.path / "environment" / f"online-fg-memory-{name}.json"
+            memory = {"models": keys, "after_load": cuda_memory_snapshot(devices), "warmups": []}
+            atomic_json(memory_path, memory)
+        for key, model in models.items():
+            warm_backend(model, key, store.config)
+            store.event("model_ready", model=key)
+            if memory is not None:
+                memory["warmups"].append({"model": key, "devices": cuda_memory_snapshot(devices)})
+                atomic_json(memory_path, memory)
+        for provider, receiver in pending:
+            store.event("online_direction_started", provider=provider, receiver=receiver)
+            online_pair_fg(store, provider, receiver, models[provider], models[receiver])
+
+
+def online_pair_fg(store, provider, receiver, source, target):
+    """Online free generation: the donor is generated live under a token budget
+    (identical to online force), then the receiver continues the delivered
+    prefix inside an open thinking block instead of answering at once."""
+    for item in store.items:
+        for seed in store.config["seeds"]:
+            for budget in store.config["online_provider_budgets"]:
+                identity = ["online", "handoff_fg", item["id"], provider, receiver, seed, budget]
+                if store.get(identity):
+                    continue
+                # Durable logging stays outside the measured request interval.
+                store.event("request_started", key=identity)
+                started = time.perf_counter()
+                common = {
+                    "item_id": item["id"],
+                    "dataset": item["dataset"],
+                    "condition": "online_handoff_fg",
+                    "provider": provider,
+                    "receiver": receiver,
+                    "seed": seed,
+                    "budget": budget,
+                    **judgment_fields(item, provider, receiver),
+                    "timing_regime": "two_models_resident_warm",
+                    "initial_load_included": False,
+                }
+                prompt_source = make_prompt(
+                    source.tokenizer, MODELS[provider], store.question(item), True
+                )
+                donor = source.generate(
+                    prompt_source,
+                    budget,
+                    case_seed(seed, item["id"], provider),
+                    store.config["sampling"]["on"],
+                    stop_think=True,
+                )
+                donor_finished = time.perf_counter()
+                trace = parse_trace(
+                    donor["ids"],
+                    source.tokenizer,
+                    MODELS[provider],
+                    prompt_source,
+                    allow_partial=True,
+                )
+                try:
+                    if trace["status"] == "partial" and donor["finish_reason"] != "length":
+                        raise ValueError("donor_early_stop")
+                    prefix = cut_trace(trace["ids"], source.tokenizer, 1.0, "token")
+                except PrefixIntegrityError:
+                    raise
+                except ValueError as error:
+                    failed_at = time.perf_counter()
+                    store.save(
+                        identity,
+                        {
+                            **common,
+                            "status": "invalid_source",
+                            "donor_generation": donor,
+                            "donor_trace_status": trace["status"],
+                            "evaluation": {
+                                "correct": None if item["kind"] == "olympiad" else False
+                            },
+                            "donor_prompt": prompt_source,
+                            "reason": str(error),
+                            "online_end_to_end_seconds": None
+                            if store.backend == "mock"
+                            else failed_at - started,
+                            "online_timing": None if store.backend == "mock" else {
+                                "donor_request_seconds": donor_finished - started,
+                                "handoff_processing_seconds": failed_at - donor_finished,
+                                "receiver_request_seconds": None,
+                                "solo_prompt_seconds": None,
+                            },
+                        },
+                    )
+                    continue
+                prompt = make_free_generation_prompt(
+                    target.tokenizer, MODELS[receiver], store.question(item), prefix["text"],
+                )
+                fg_budget = free_generation_budget(
+                    target, MODELS[receiver], prompt,
+                    store.config["provider_max_new_tokens"],
+                )
+                options = store.answer_kwargs(item, True)
+                options.pop("fit_context", None)
+                options["thinking_budget"] = fg_budget["effective_thought_tokens"]
+                max_new_tokens = (fg_budget["effective_thought_tokens"]
+                                  + fg_budget["closing_tokens"] + FG_ANSWER_TOKENS)
+                receiver_started = time.perf_counter()
+                try:
+                    if fg_budget["effective_thought_tokens"] < 1:
+                        raise ContextBudgetError(
+                            "추가 풀이와 최종 답변 예약 공간을 함께 확보할 수 없습니다"
+                        )
+                    output = target.generate(
+                        prompt,
+                        max_new_tokens,
+                        case_seed(seed, item["id"], receiver),
+                        store.config["sampling"]["on"],
+                        **options,
+                    )
+                except ContextBudgetError as error:
+                    failed_at = time.perf_counter()
+                    store.save(
+                        identity,
+                        {
+                            **common,
+                            "status": "invalid_source",
+                            "donor_generation": donor,
+                            "donor_trace_status": trace["status"],
+                            "donor_prompt": prompt_source,
+                            "prefix": prefix,
+                            "free_generation_budget": fg_budget,
+                            "evaluation": {
+                                "correct": None if item["kind"] == "olympiad" else False
+                            },
+                            "reason": "receiver_context_limit",
+                            "detail": str(error),
+                            "online_end_to_end_seconds": None
+                            if store.backend == "mock"
+                            else failed_at - started,
+                            "online_timing": None if store.backend == "mock" else {
+                                "donor_request_seconds": donor_finished - started,
+                                "handoff_processing_seconds": receiver_started - donor_finished,
+                                "receiver_request_seconds": failed_at - receiver_started,
+                                "solo_prompt_seconds": None,
+                            },
+                        },
+                    )
+                    continue
+                finished = time.perf_counter()
+                continuation = parse_continuation(
+                    output["ids"], target.tokenizer, MODELS[receiver]
+                )
+                scored = {**output, "text": continuation["answer_text"],
+                          "answer_raw_text": continuation.get("answer_raw_text", "")}
+                bounded = output.get("bounded_thinking") or {}
+                natural = bounded.get("termination") == "natural"
+                extra = {
+                    "free_generation_budget": fg_budget,
+                    "continuation": {
+                        "status": continuation["status"],
+                        "tokens": len(continuation["ids"]),
+                        "text": continuation["text"],
+                        "termination": bounded.get("termination"),
+                        "natural_close": natural,
+                        # A cap is not a minimum: closing at once is valid.
+                        "zero_additional_thought": not continuation["text"].strip(),
+                    },
+                }
+                store.save(
+                    identity,
+                    {
+                        **common,
+                        **extra,
+                        "status": "completed",
+                        "receiver_thinking": True,
+                        "prompt": prompt,
+                        "prefix": prefix,
+                        "donor_generation": donor,
+                        "donor_prompt": prompt_source,
+                        "donor_trace_status": trace["status"],
+                        "generation": output,
+                        "evaluation": fg_evaluation(scored, item, extra, store.strict),
+                        "online_end_to_end_seconds": None
+                        if store.backend == "mock"
+                        else finished - started,
+                        "online_timing": None if store.backend == "mock" else {
+                            "donor_request_seconds": donor_finished - started,
+                            "handoff_processing_seconds": receiver_started - donor_finished,
+                            "receiver_request_seconds": finished - receiver_started,
+                            "solo_prompt_seconds": None,
+                        },
+                        "gold_surface_match": exposure_flag(
+                            prefix["text"], item["answer"], item["kind"]
+                        ),
+                        "exposure": exposure_audit(
+                            prefix["text"], item["answer"], item["kind"]
+                        ),
+                        "human_trace_error": None,
+                        "human_answer_exposure": None,
+                    },
+                )
+
+
+STAGES = ("all", "solo", "handoff", "handoff_fg", "online", "online_fg")
 
 
 def run(config_path, data_path, output, backend, stage, model=None, provider=None, receiver=None,
@@ -948,14 +1173,17 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
     if backend not in ("mock", "transformers") or stage not in STAGES:
         raise ValueError("지원하지 않는 backend 또는 stage")
     policy = prefix_budget_policy(
-        config, online=stage == "online", allow_legacy_boundary=allow_legacy_boundary,
+        config, online=stage in ("online", "online_fg"),
+        allow_legacy_boundary=allow_legacy_boundary,
     )
     if not policy["ready"]:
         raise ValueError(LEGACY_MESSAGE)
     if stage == "handoff_fg" and not config.get("receiver_free_generation"):
         raise ValueError("handoff_fg 단계에는 receiver_free_generation: true 설정이 필요합니다")
+    if stage == "online_fg" and not config.get("receiver_free_generation"):
+        raise ValueError("online_fg 단계에는 receiver_free_generation: true 설정이 필요합니다")
     pairs = ()
-    if stage == "online":
+    if stage in ("online", "online_fg"):
         if both_directions:
             if model or provider or receiver or len(config["models"]) != 2:
                 raise ValueError("--both-directions에는 설정에 두 모델만 필요합니다")
@@ -1008,7 +1236,8 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
         store.event("stage_started", stage=stage, model=model, provider=provider, receiver=receiver,
                     prefix_budget_policy=policy)
         try:
-            store.register_plan(pairs)
+            store.register_plan(pairs, online_free_generation=stage == "online_fg",
+                                online_fg_only=stage == "online_fg")
             if stage in ("solo", "all"):
                 offline_solos(store, [model] if model else None)
             if store.strict and stage in ("solo", "handoff", "handoff_fg", "all"):
@@ -1023,6 +1252,8 @@ def run(config_path, data_path, output, backend, stage, model=None, provider=Non
                 offline_handoffs(store, [model] if model else None, free_generation=True)
             if stage == "online":
                 _run_online_pairs(store, pairs)
+            if stage == "online_fg":
+                _run_online_fg_pairs(store, pairs)
             from .audit import audit_run
 
             audit = audit_run(output, require_complete=False)

@@ -21,7 +21,7 @@ from .core import (
 from .contracts import answer_domain, constraint_metadata
 from .data import load_items
 from .exposure import exposure_audit
-from .plan import FG_ANSWER_TOKENS, FREE_GENERATION, OFFLINE_TRANSFER
+from .plan import FG_ANSWER_TOKENS, FREE_GENERATION_CONDITIONS, OFFLINE_TRANSFER
 from .prefix_budget import BOUNDED_BOUNDARIES, LEGACY_MESSAGE, summarize_prefix_budgets
 from .reuse import audit_solo_reuse
 
@@ -212,7 +212,7 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
             if item["dataset"] != row["dataset"]:
                 issue("dataset", "원본 문항과 기록의 dataset이 다릅니다", path)
             spec = ModelSpec(**manifest["models"][row["receiver"]])
-            free = row["condition"] in FREE_GENERATION
+            free = row["condition"] in FREE_GENERATION_CONDITIONS
             on = row["condition"] in ("solo_on", "online_solo_on") or free
             if row["status"] == "invalid_source":
                 counts["invalid_source_records"] += 1
@@ -402,11 +402,12 @@ def audit_run(directory, *, data_path=None, output=None, require_complete=True):
             if row["status"] == "completed" and row["condition"] in (
                 *OFFLINE_TRANSFER,
                 "online_handoff",
+                "online_handoff_fg",
             ):
                 prefix = row["prefix"]
                 if not prefix["text"].strip() or any(m in prefix["text"] for m in CONTROL_MARKERS):
                     issue("prefix_text", "전달 prefix가 비어 있거나 제어 토큰이 있습니다", path)
-                if row["condition"] == "online_handoff":
+                if row["condition"] in ("online_handoff", "online_handoff_fg"):
                     donor_spec = ModelSpec(**manifest["models"][row["provider"]])
                     donor = row["donor_generation"]
                     if len(donor["ids"]) != donor["output_tokens"]:
