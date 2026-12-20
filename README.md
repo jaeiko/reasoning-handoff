@@ -27,6 +27,18 @@ This branch runs the **Qwen3-4B ↔ Qwen3-8B LogiQA pilot** from a single Colab 
 
 The notebook still asks for a `GITHUB_TOKEN` secret, from when the repository was private. Any GitHub token with read access works. `HF_TOKEN` is optional.
 
+## 💻 Local run on one 12 GB GPU (RTX 5070)
+
+The same branch runs the study on a single consumer GPU with the smaller pair **Qwen3-1.7B → Qwen3-4B**, one model resident at a time. The local demo on slide 15 uses the same pair on this card. Timing on this card is for reference only.
+
+```powershell
+$env:PYTHONUTF8='1'
+.venv\Scripts\python.exe -m handoff.finishable_study prepare-local runs/<name> --inputs runs/finishable_inputs --config configs/finishable_local_1_7b_4b.json
+.venv\Scripts\python.exe -m handoff.finishable_study run runs/<name>
+```
+
+Config: [`configs/finishable_local_1_7b_4b.json`](configs/finishable_local_1_7b_4b.json). Details (Korean): [docs/finishable-free-generation.md](docs/finishable-free-generation.md). The live demo view and the replay on slide 18 use a small display wrapper in a local `demo/` folder that has not been pushed yet.
+
 ## 🗂 What is here
 
 | Path | What it does |
