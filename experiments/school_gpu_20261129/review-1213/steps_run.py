@@ -22,6 +22,14 @@ and 10 and 14 of 30 AIME answers were right against 21 and 23 alone. The steps w
 version 3 keeps the form of version 2 and asks, in the system message, that every step be a real stage of the
 solution, thought through at length, with its calculations written out and checked before the step closes.
 
+Version 4 (12/21). Version 3 brought the thinking close to the solo length (AIME median 8,080 tokens for 4B
+and 13,052 for 8B against 16,244 and 15,375 alone on the same 10 items) and 4 and 7 of 10 AIME answers were
+right (2 and 4 in version 2, 8 and 9 alone). But on AIME 3 of 10 (4B) and 6 of 10 (8B) runs wrote only the
+line 'Step 1:' and solved the whole item inside it (two 4B runs reached the token limit there), so they held
+no step to hand over; MMLU-Pro wrote the ten steps in 10 of 10 runs. So version 4 keeps careful work inside a
+step and asks to spread the solution over all ten steps, to close a step once its stage is done, and to take
+any second look in a later step.
+
 What is generated, for one model, item by item (AIME 2025 30 items, MMLU-Pro 70 items):
 
   provider  the model solves the item with the ten-step request SYSTEM as the system message, the question
@@ -48,7 +56,7 @@ runs are saved, its reviewed requests. The records live in their own folder, bou
 names the plan, the cue and the pinned files.
 
     python -u review-1213/steps_run.py check
-    python -u review-1213/steps_run.py run qwen3_8b [--datasets aime2025 mmlupro] [--items 8 10] [--store steps-v3]
+    python -u review-1213/steps_run.py run qwen3_8b [--datasets aime2025 mmlupro] [--items 8 10] [--store steps-v4]
                                                     [--tasks provider reviewed immediate]
 """
 import argparse
@@ -72,20 +80,22 @@ require, other = gr.require, gr.other
 AIME, MMLU = gr.AIME, gr.MMLU
 import boundaries  # pinned; on the path through study.py
 
-STORE = HERE/'steps-v3'
+STORE = HERE/'steps-v4'
 TASKS = ('provider', 'reviewed', 'immediate')
 CUE = 'user'
 STEPS = range(1, 11)
 PINNED = cr.PINNED + ('boundaries.py', 'measurement/exposure.py', 'review-1213/careful_run.py')
-VERSION = 3  # raise it when a request or the screening changes what a record means
+VERSION = 4  # raise it when a request or the screening changes what a record means
 SYSTEM = (  # the ten-step request, as the system message (study.py's request, with every step to be real work)
     "Inside your reasoning, solve this problem in exactly ten numbered steps. Each step is one real stage of "
-    "the solution, not a plan, an outline or a summary. Within each step, think it through for as long as it "
-    "needs: explore the idea, write out every calculation, check it, and correct any mistake before you close "
-    "the step. A step may take many paragraphs. Start each step on a new line with 'Step N:' and finish its "
-    "work on a new line with '[END STEP N]', using the actual number from 1 to 10 in both places. Then proceed "
-    "to the next step. Give your final answer after finishing the reasoning. Keep the final answer or option "
-    "label out of the numbered steps."
+    "the solution, not a plan, an outline or a summary. Within each step, think it through carefully: explore "
+    "the idea, write out every calculation, check it, and correct any mistake before you close the step. A step "
+    "may take many paragraphs, but it covers only its own stage: spread the work of the whole solution over all "
+    "ten steps and never carry out the whole solution inside one step. As soon as the stage of a step is done, "
+    "close it and begin the next step; if earlier work needs another look, do that in a later step. Start each "
+    "step on a new line with 'Step N:' and finish its work on a new line with '[END STEP N]', using the actual "
+    "number from 1 to 10 in both places. Give your final answer after finishing the reasoning. Keep the final "
+    "answer or option label out of the numbered steps."
 )
 START = 'Step 1:'  # the provider's thinking starts here
 WAIT_SECONDS = 60
