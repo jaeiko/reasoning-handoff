@@ -8,14 +8,23 @@ a flag after delivery. It also stopped the provider at its tenth step, so the pr
 the ten-step request was never scored. This file runs the stage again with the current handoff and leaves
 study.py, boundaries.py and every earlier record as they are.
 
+Version 2 (12/21). Version 1 put the ten-step request after the question, as study.py did. Its first 18
+provider runs (12/21, both models) held no 'Step N:' line and no '[END STEP N]' line in the thinking, so no
+step could be handed over, and the run was stopped. A short pilot (steps_pilot.py, 2 models x 3 items, 2,500
+tokens) found the same for the request in a system message (0 of 12 runs wrote a marker), while a thinking
+that starts with 'Step 1:' wrote the 'Step N:' lines in every run but often left out '[END STEP N]'. So
+version 2 asks in the system message, starts the thinking with 'Step 1:', and ends step n where the line of
+step n+1 begins, whether or not '[END STEP n]' was written. Version 1 records stay in their own folder.
+
 What is generated, for one model, item by item (AIME 2025 30 items, MMLU-Pro 70 items):
 
-  provider  the model solves the item with study.py's ten-step request after the question (the prompt of
-            study.py's step stage), thinking on, budget 'full', seed 17, sampling of the runs. It is not
-            stopped at a step: it finishes and its answer is scored. A token clock records the time of every
-            token. The closed steps are found with boundaries.StepBoundaries at every token that holds ']',
-            exactly as boundaries.TokenClock did live, so step n is the provider's exact token prefix up to
-            its '[END STEP n]'.
+  provider  the model solves the item with study.py's ten-step request as the system message, the question
+            as the user message (the prompt of every solver), and a thinking that starts with 'Step 1:'.
+            Thinking on, budget 'full', seed 17, sampling of the runs. It is not stopped at a step: it
+            finishes and its answer is scored. A token clock records the time of every token. Step n (1 to 9)
+            is the provider's exact token prefix, 'Step 1:' included, up to the line break before the line
+            'Step n+1:'; step 10 is the whole thinking once 'Step 10:' was written. A line 'Step k:' with
+            another number than the next one is listed as a format error and the search goes on.
   reviewed  the other model's closed steps: the question (without the step request, as in every receiver
             request), the provider's reasoning up to step n in the open thinking, then the review cue of
             careful_run.py for that provider, and nothing after it. Thinking on, budget 'full', seed 17.
@@ -33,13 +42,14 @@ runs are saved, its reviewed requests. The records live in their own folder, bou
 names the plan, the cue and the pinned files.
 
     python -u review-1213/steps_run.py check
-    python -u review-1213/steps_run.py run qwen3_8b [--datasets aime2025 mmlupro] [--items 8 10] [--store steps]
+    python -u review-1213/steps_run.py run qwen3_8b [--datasets aime2025 mmlupro] [--items 8 10] [--store steps-v2]
                                                     [--tasks provider reviewed immediate]
 """
 import argparse
 import fcntl
 import itertools
 import json
+import re
 import sys
 import time
 import traceback
@@ -56,23 +66,26 @@ require, other = gr.require, gr.other
 AIME, MMLU = gr.AIME, gr.MMLU
 import boundaries  # pinned; on the path through study.py
 
-STORE = HERE/'steps'
+STORE = HERE/'steps-v2'
 TASKS = ('provider', 'reviewed', 'immediate')
 CUE = 'user'
 STEPS = range(1, 11)
 PINNED = cr.PINNED + ('boundaries.py', 'measurement/exposure.py', 'review-1213/careful_run.py')
-VERSION = 1  # raise it when a request or the screening changes what a record means
+VERSION = 2  # raise it when a request or the screening changes what a record means
+SYSTEM = boundaries.STEP_REQUEST.strip()  # study.py's ten-step request, as the system message
+START = 'Step 1:'  # the provider's thinking starts here
 WAIT_SECONDS = 60
 
 
 def plan():
     """(plan, fingerprint) of the records of this stage."""
     p = dict(version=VERSION, cue=CUE, wording=cr.CUES[CUE], wording_digest=cr.cue_digest(CUE),
-             step_request=boundaries.STEP_REQUEST,
-             provider="the question with study.py's ten-step request, thinking on, budget 'full', seed 17, "
-                      'not stopped at a step; its answer is scored; every token is timed',
-             steps='boundaries.StepBoundaries at every generated token that holds ]; step n is the exact token '
-                   'prefix up to [END STEP n]',
+             step_request=boundaries.STEP_REQUEST, system=SYSTEM, start=START,
+             provider="study.py's ten-step request as the system message, the question, a thinking started "
+                      "with 'Step 1:'; thinking on, budget 'full', seed 17, not stopped at a step; its answer "
+                      'is scored; every token is timed',
+             steps="step n < 10 is the exact token prefix, 'Step 1:' included, up to the line break before the "
+                   "line 'Step n+1:'; step 10 is the whole thinking once 'Step 10:' was written",
              reviewed='the question without the step request, step n of the other model in the open thinking, '
                       "then careful_run.py's cue of that provider; thinking on, budget 'full', seed 17",
              immediate="step n in a closed thinking with study.py's stop instruction, budget 0 (the off_B arm)",
@@ -123,22 +136,51 @@ def immediate_key(dataset, item_id, receiver, step, prefix_sha):
     return ('immediate', 'stop_instruction', dataset, item_id, receiver, step, prefix_sha, 17)
 
 
-def close_ids(tokenizer):
-    """Token ids whose piece holds ']' (fused pieces such as ']\\n' included), as boundaries.TokenClock."""
-    return {n for piece, n in tokenizer.get_vocab().items() if ']' in piece}
+def provider_prompt(tokenizer, spec, question):
+    """The solver's prompt (ctl.think_prompt) with SYSTEM as a system message and the thinking started by START."""
+    base = tokenizer.apply_chat_template([{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': question}],
+                                         tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    suffix = '<think>\n\n</think>\n\n'
+    require(spec.family == 'qwen3' and base.endswith(suffix), 'not the verified Qwen3 template')
+    return base[:-len(suffix)] + '<think>\n' + START
+
+
+def text_of(ids, k, tokenizer):
+    """What the provider had written after k thinking tokens: START and the decoded tokens."""
+    return START + tokenizer.decode(ids[:k], skip_special_tokens=False)
 
 
 def find_steps(ids, tokenizer):
-    """[(step, tokens)] of every closed step, and the format errors: boundaries.TokenClock's detection, replayed."""
-    closing, detector, found = close_ids(tokenizer), boundaries.StepBoundaries(), []
-    for k, token in enumerate(ids, 1):
-        if token in closing:
-            step = detector.check(tokenizer.decode(ids[:k], skip_special_tokens=False))
-            if step is not None:
-                found.append((step, k))
-                if step == 10:
-                    break
-    return found, [list(e) for e in detector.errors]
+    """[(step, tokens)] of the provider's steps, and the format errors [(number, tokens)].
+
+    Step n < 10 ends at a token after which the text ends with a line break and the rest of the thinking starts
+    with the line 'Step n+1:' (boundaries.OPEN). Step 10 ends with the thinking, once 'Step 10:' was found.
+    """
+    whole = text_of(ids, len(ids), tokenizer)
+    found, errors, begins = [], [], 0  # begins: where the line of the open step starts in the text
+
+    def worked(text):  # the open step has some work after its 'Step n:'
+        return bool(re.search(r'\w', text[boundaries.OPEN.match(text, begins).end():]))
+
+    for k in range(1, len(ids) + 1):
+        if len(found) == 9:
+            break
+        if '\n' not in tokenizer.decode(ids[k - 1:k], skip_special_tokens=False):
+            continue
+        text = text_of(ids, k, tokenizer)
+        if not (text.endswith('\n') and whole.startswith(text)):
+            continue
+        opening = boundaries.OPEN.match(whole, len(text))
+        if opening is None:
+            continue
+        if int(opening[1]) != len(found) + 2 or not worked(text):
+            errors.append((int(opening[1]), k))
+            continue
+        found.append((len(found) + 1, k))
+        begins = len(text)
+    if len(found) == 9 and worked(whole):
+        found.append((10, len(ids)))
+    return found, [list(e) for e in errors]
 
 
 def make_clock(model):
@@ -149,9 +191,10 @@ def provider_run(models, cfg, item, provider):
     """The provider solves the item with the ten-step request; the solver's prompt is put back afterwards."""
     model = models[provider]
     question = study.question_prompt(item, 3)
-    planned = ctl.think_prompt(model.tokenizer, model.spec, question + boundaries.STEP_REQUEST)
-    require(planned.endswith('<think>\n') and planned.count(boundaries.STEP_REQUEST) == 1,
-            'the ten-step request is not the question with the request in an open thinking')
+    planned = provider_prompt(model.tokenizer, model.spec, question)
+    usual = ctl.think_prompt(model.tokenizer, model.spec, question)
+    require(planned.endswith(usual[usual.index('<|im_start|>user'):] + START) and planned.count(SYSTEM) == 1,
+            "the ten-step request is not the solver's prompt with the system message and the started step")
     pinned = ctl.think_prompt
     ctl.think_prompt = lambda tokenizer, spec, q, pre='': (
         planned if q == question and pre == '' else pinned(tokenizer, spec, q, pre))
@@ -192,7 +235,7 @@ def points(row, tokenizer, item):
     """Step n of a provider run: its exact text, the provider's time to it and the screening decision."""
     out = []
     for s in row['steps']:
-        text = tokenizer.decode(row['ids'][:s['tokens']], skip_special_tokens=False)
+        text = text_of(row['ids'], s['tokens'], tokenizer)
         audit = study.exposure_audit(text, item['answer'], item['kind'])
         exposed = any(e['matches_gold'] for e in audit['evidence'])
         action = 'exposed' if exposed and item['dataset'] == AIME else 'keep'

@@ -22,13 +22,14 @@ CFG = tr.CFG
 MOCK_TRACE = 'First compare the stated facts.\n\nThen check the alternatives.\n\nConclude.'
 
 
-def steps(answer_at=None, broken_at=None):
+def steps(answer_at=None, broken_at=None, ends=True):
+    """A ten-step thinking as the provider writes it after the prompt's 'Step 1:'."""
     out = []
     for n in range(1, 11):
         body = 'so x = 81' if n == answer_at else f'work on part {chr(96 + n)}'
         opening = f'Step {n}: ' if n != broken_at else f'Step {n}: a first try\nStep {n}: '
-        out.append(f'{opening}{body}\n[END STEP {n}]\n')
-    return ''.join(out) + 'Done.'
+        out.append(f'{opening}{body}\n' + (f'[END STEP {n}]\n' if ends else '\n'))
+    return ''.join(out)[len(sr.START):] + 'Done.'
 
 
 class Clock:
@@ -40,14 +41,19 @@ class Clock:
 def desk(tmp_path, models, monkeypatch):  # noqa: F811
     """Mock models whose ten-step requests write `texts[model]`; every solved request is listed."""
     monkeypatch.setattr(gr.rc, 'residency', lambda m: dict(models=sorted(m)))
-    monkeypatch.setattr(sr, 'close_ids', lambda tokenizer: {ord(']')})
+
+    def template(self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=True):
+        # The mock renders only the first message; render every one the way the Qwen3 template does.
+        body = ''.join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
+        return body + '<|im_start|>assistant\n' + ('<think>\n' if enable_thinking else '<think>\n\n</think>\n\n')
+    monkeypatch.setattr(type(models[SMALL].tokenizer), 'apply_chat_template', template)
     monkeypatch.setattr(sr, 'make_clock', lambda model: Clock())
     texts = {SMALL: steps(), LARGE: steps()}
     real_generate, real_solve = MockBackend.generate, study.solve
 
     def generate(self, prompt, *args, **kwargs):
         out = real_generate(self, prompt, *args, **kwargs)
-        if boundaries.STEP_REQUEST not in prompt:
+        if sr.SYSTEM not in prompt:
             return out
         raw = out['raw_text'].replace(MOCK_TRACE, texts[self.spec.key])
         ids = self.tokenizer.encode(raw)
@@ -82,44 +88,52 @@ def go(desk, model, tasks, items=(ITEM,), only=None):
                    only, None, tasks)
 
 
-def test_find_steps_is_the_live_detector_replayed(models):  # noqa: F811
+def test_a_step_ends_where_the_line_of_the_next_step_begins(models):  # noqa: F811
     tok = models[SMALL].tokenizer
     ids = tok.encode(steps())
-    closing = {ord(']')}
-    detector, live = boundaries.StepBoundaries(), []
-    for k in range(1, len(ids) + 1):  # what boundaries.TokenClock does after each token
-        if ids[k - 1] in closing:
-            s = detector.check(tok.decode(ids[:k]))
-            if s is not None:
-                live.append((s, k))
-                if s == 10:
-                    break
-    sr_close = sr.close_ids
-    try:
-        sr.close_ids = lambda t: closing
-        found, errors = sr.find_steps(ids, tok)
-    finally:
-        sr.close_ids = sr_close
-    assert found == live and [s for s, _ in found] == list(range(1, 11)) and errors == []
-    for s, k in found:
-        assert tok.decode(ids[:k]).endswith(f'[END STEP {s}]')
+    found, errors = sr.find_steps(ids, tok)
+    assert [s for s, _ in found] == list(range(1, 11)) and errors == [] and found[-1][1] == len(ids)
+    whole = sr.text_of(ids, len(ids), tok)
+    for s, k in found[:-1]:
+        text = sr.text_of(ids, k, tok)
+        assert text.startswith('Step 1: work') and text.endswith(f'[END STEP {s}]\n')
+        assert whole[len(text):].startswith(f'Step {s + 1}:')
 
 
-def test_a_broken_step_stops_the_handover_of_later_steps(desk, models):  # noqa: F811
+def test_steps_are_found_without_the_end_lines(models):  # noqa: F811
     tok = models[SMALL].tokenizer
-    found, errors = sr.find_steps(tok.encode(steps(broken_at=4)), tok)
-    assert [s for s, _ in found] == [1, 2, 3] and errors and errors[0][0] == 4
+    ids = tok.encode(steps(ends=False))
+    found, errors = sr.find_steps(ids, tok)
+    assert [s for s, _ in found] == list(range(1, 11)) and errors == []
+    assert sr.text_of(ids, found[2][1], tok).endswith('work on part c\n\n')
+
+
+def test_a_repeated_step_line_is_an_error_and_the_search_goes_on(models):  # noqa: F811
+    tok = models[SMALL].tokenizer
+    ids = tok.encode(steps(broken_at=4))
+    found, errors = sr.find_steps(ids, tok)
+    assert [s for s, _ in found] == list(range(1, 11)) and [e[0] for e in errors] == [4]
+    assert 'a first try\nStep 4: work on part d' in sr.text_of(ids, found[3][1], tok)
+
+
+def test_a_skipped_step_ends_the_steps(models):  # noqa: F811
+    tok = models[SMALL].tokenizer
+    text = steps().replace('Step 5: work on part e\n[END STEP 5]\n', '')
+    found, errors = sr.find_steps(tok.encode(text), tok)
+    assert [s for s, _ in found] == [1, 2, 3] and [e[0] for e in errors] == [6, 7, 8, 9, 10]
 
 
 def test_the_provider_finishes_its_answer_and_every_token_is_timed(desk):
     pinned = gr.ctl.think_prompt
     done = go(desk, SMALL, ('provider',))
-    assert done['generated'] == dict(provider=1) and done['failures'] == []
+    assert done["failures"] == [], done["failures"]
+    assert done["generated"] == dict(provider=1)
     assert gr.ctl.think_prompt is pinned  # the solver's prompt is put back
     run = desk.solved[0]
     prompt = run['res']['stages'][0]['prompt']
-    assert run['timed'] and run['prefix'] == '' and prompt.endswith(boundaries.STEP_REQUEST + '<|im_end|>\n'
-                                                                    '<|im_start|>assistant\n<think>\n')
+    assert run['timed'] and run['prefix'] == '' and prompt.endswith('<|im_start|>assistant\n<think>\nStep 1:')
+    assert prompt.count(sr.SYSTEM) == 1 and boundaries.STEP_REQUEST not in prompt
+    assert prompt.index(sr.SYSTEM) < prompt.index(study.question_prompt(ITEM, 3))
     row = desk.store[SMALL].read('provider', sr.provider_key(AIME, ITEM['id'], SMALL))
     gen = run['res']['stages'][0]['generation']
     assert row['sent'] and row['predicted'] is not None and row['status'] == run['res']['status']
@@ -139,12 +153,13 @@ def test_each_step_of_the_other_model_is_reviewed_with_its_cue(desk):
     received = desk.solved[1:]
     assert [r['model'] for r in received] == [LARGE] * 10
     for n, r in enumerate(received, 1):
-        text = desk.models[SMALL].tokenizer.decode(source['ids'][:source['steps'][n - 1]['tokens']])
-        assert text.endswith(f'[END STEP {n}]') and r['prefix'] == text + cue
+        text = sr.text_of(source['ids'], source['steps'][n - 1]['tokens'], desk.models[SMALL].tokenizer)
+        assert text.startswith('Step 1:') and (n == 10 or text.endswith(f'[END STEP {n}]\n'))
+        assert r['prefix'] == text + cue
         prompt = r['res']['stages'][0]['prompt']
-        assert boundaries.STEP_REQUEST not in prompt and prompt.endswith('<think>\n' + text + cue)
+        assert sr.SYSTEM not in prompt and prompt.endswith('<think>\n' + text + cue)
     row = desk.store[LARGE].read('reviewed', sr.reviewed_key(AIME, ITEM['id'], LARGE, 3, gr.rs.sha_text(
-        desk.models[SMALL].tokenizer.decode(source['ids'][:source['steps'][2]['tokens']]))))
+        sr.text_of(source['ids'], source['steps'][2]['tokens'], desk.models[SMALL].tokenizer))))
     assert row['provider'] == SMALL and row['step'] == 3 and row['seam'] == 'direct' and row['cue'] == 'user'
     assert row['provider_seconds'] == source['steps'][2]['seconds'] and row['provider_record'] == source['record_digest']
     assert go(desk, LARGE, ('reviewed',))['generated'] == {}
@@ -163,12 +178,12 @@ def test_mmlu_hands_over_every_step_and_keeps_the_flags(models):  # noqa: F811
     tok = models[SMALL].tokenizer
     item = dict(id='mmlupro/validation/3', dataset='mmlupro', kind='choice', question='Pick.\n(A) one\n(B) two',
                 answer='B')
-    text = ''.join(f'Step {n}: the answer is (B)\n[END STEP {n}]\n' for n in range(1, 3))
+    text = ''.join(f'Step {n}: the answer is (B)\n[END STEP {n}]\n' for n in range(1, 3))[len(sr.START):]
     ids = tok.encode(text)
-    row = dict(ids=ids, steps=[dict(step=1, tokens=len(tok.encode(text.split('\n[END STEP 1]')[0] + '\n[END STEP 1]')),
-                                    seconds=0.5)])
+    (first,), _ = sr.find_steps(ids, tok)  # step 2 is still open: no line of a step 3
+    row = dict(ids=ids, steps=[dict(step=1, tokens=first[1], seconds=0.5)])
     (p,) = sr.points(row, tok, item)
-    assert p['action'] == 'keep' and p['gold_selection'] and p['text'].endswith('[END STEP 1]')
+    assert p['action'] == 'keep' and p['gold_selection'] and p['text'] == 'Step 1: the answer is (B)\n[END STEP 1]\n'
 
 
 def test_reviewed_waits_for_the_other_provider(desk):
@@ -191,6 +206,7 @@ def test_unknown_task_or_item(desk):
 def test_the_plan_names_the_cue_the_step_request_and_the_pinned_files(monkeypatch):
     p, fingerprint = sr.plan()
     assert p['step_request'] == boundaries.STEP_REQUEST and p['wording'] == cr.CUES['user']
+    assert p['system'] == boundaries.STEP_REQUEST.strip() == sr.SYSTEM and p['start'] == 'Step 1:' and p['version'] == 2
     assert {'boundaries.py', 'measurement/exposure.py', 'review-1213/careful_run.py', 'study.py'} <= set(p['files'])
     monkeypatch.setattr(sr, 'VERSION', sr.VERSION + 1)
     assert sr.plan()[1] != fingerprint
@@ -204,7 +220,7 @@ def test_each_step_is_also_answered_at_once_in_a_closed_thinking(desk):
     assert all(r['model'] == LARGE and r['res']['stages'][0]['prompt'].endswith('\n</think>\n\n') for r in received)
     assert all(cr.CUES['user'][SMALL] not in r['prefix'] for r in received)
     source = desk.store[SMALL].read('provider', sr.provider_key(AIME, ITEM['id'], SMALL))
-    text = desk.models[SMALL].tokenizer.decode(source['ids'][:source['steps'][0]['tokens']])
+    text = sr.text_of(source['ids'], source['steps'][0]['tokens'], desk.models[SMALL].tokenizer)
     row = desk.store[LARGE].read('immediate', sr.immediate_key(AIME, ITEM['id'], LARGE, 1, gr.rs.sha_text(text)))
     assert row['sent'] and row['budget'] == 0 and row['step'] == 1 and text in received[0]['prefix']
     both = go(desk, LARGE, ('reviewed', 'immediate'))
