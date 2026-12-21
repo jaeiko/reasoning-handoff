@@ -206,7 +206,8 @@ def test_unknown_task_or_item(desk):
 def test_the_plan_names_the_cue_the_step_request_and_the_pinned_files(monkeypatch):
     p, fingerprint = sr.plan()
     assert p['step_request'] == boundaries.STEP_REQUEST and p['wording'] == cr.CUES['user']
-    assert p['system'] == boundaries.STEP_REQUEST.strip() == sr.SYSTEM and p['start'] == 'Step 1:' and p['version'] == 2
+    assert p['system'] == sr.SYSTEM and p['start'] == 'Step 1:' and p['version'] == 3
+    assert "think it through" in sr.SYSTEM and "'[END STEP N]'" in sr.SYSTEM and "'Step N:'" in sr.SYSTEM
     assert {'boundaries.py', 'measurement/exposure.py', 'review-1213/careful_run.py', 'study.py'} <= set(p['files'])
     monkeypatch.setattr(sr, 'VERSION', sr.VERSION + 1)
     assert sr.plan()[1] != fingerprint

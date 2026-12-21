@@ -16,9 +16,15 @@ that starts with 'Step 1:' wrote the 'Step N:' lines in every run but often left
 version 2 asks in the system message, starts the thinking with 'Step 1:', and ends step n where the line of
 step n+1 begins, whether or not '[END STEP n]' was written. Version 1 records stay in their own folder.
 
+Version 3 (12/21). Version 2 wrote the ten steps in about 80% of the AIME runs, but as a short outline: the
+median thinking was 1,317 (4B) and 3,075 (8B) tokens against about 12,500 for the same items solved alone,
+and 10 and 14 of 30 AIME answers were right against 21 and 23 alone. The steps were summaries, not work. So
+version 3 keeps the form of version 2 and asks, in the system message, that every step be a real stage of the
+solution, thought through at length, with its calculations written out and checked before the step closes.
+
 What is generated, for one model, item by item (AIME 2025 30 items, MMLU-Pro 70 items):
 
-  provider  the model solves the item with study.py's ten-step request as the system message, the question
+  provider  the model solves the item with the ten-step request SYSTEM as the system message, the question
             as the user message (the prompt of every solver), and a thinking that starts with 'Step 1:'.
             Thinking on, budget 'full', seed 17, sampling of the runs. It is not stopped at a step: it
             finishes and its answer is scored. A token clock records the time of every token. Step n (1 to 9)
@@ -42,7 +48,7 @@ runs are saved, its reviewed requests. The records live in their own folder, bou
 names the plan, the cue and the pinned files.
 
     python -u review-1213/steps_run.py check
-    python -u review-1213/steps_run.py run qwen3_8b [--datasets aime2025 mmlupro] [--items 8 10] [--store steps-v2]
+    python -u review-1213/steps_run.py run qwen3_8b [--datasets aime2025 mmlupro] [--items 8 10] [--store steps-v3]
                                                     [--tasks provider reviewed immediate]
 """
 import argparse
@@ -66,13 +72,21 @@ require, other = gr.require, gr.other
 AIME, MMLU = gr.AIME, gr.MMLU
 import boundaries  # pinned; on the path through study.py
 
-STORE = HERE/'steps-v2'
+STORE = HERE/'steps-v3'
 TASKS = ('provider', 'reviewed', 'immediate')
 CUE = 'user'
 STEPS = range(1, 11)
 PINNED = cr.PINNED + ('boundaries.py', 'measurement/exposure.py', 'review-1213/careful_run.py')
-VERSION = 2  # raise it when a request or the screening changes what a record means
-SYSTEM = boundaries.STEP_REQUEST.strip()  # study.py's ten-step request, as the system message
+VERSION = 3  # raise it when a request or the screening changes what a record means
+SYSTEM = (  # the ten-step request, as the system message (study.py's request, with every step to be real work)
+    "Inside your reasoning, solve this problem in exactly ten numbered steps. Each step is one real stage of "
+    "the solution, not a plan, an outline or a summary. Within each step, think it through for as long as it "
+    "needs: explore the idea, write out every calculation, check it, and correct any mistake before you close "
+    "the step. A step may take many paragraphs. Start each step on a new line with 'Step N:' and finish its "
+    "work on a new line with '[END STEP N]', using the actual number from 1 to 10 in both places. Then proceed "
+    "to the next step. Give your final answer after finishing the reasoning. Keep the final answer or option "
+    "label out of the numbered steps."
+)
 START = 'Step 1:'  # the provider's thinking starts here
 WAIT_SECONDS = 60
 
@@ -81,7 +95,7 @@ def plan():
     """(plan, fingerprint) of the records of this stage."""
     p = dict(version=VERSION, cue=CUE, wording=cr.CUES[CUE], wording_digest=cr.cue_digest(CUE),
              step_request=boundaries.STEP_REQUEST, system=SYSTEM, start=START,
-             provider="study.py's ten-step request as the system message, the question, a thinking started "
+             provider="the ten-step request SYSTEM as the system message, the question, a thinking started "
                       "with 'Step 1:'; thinking on, budget 'full', seed 17, not stopped at a step; its answer "
                       'is scored; every token is timed',
              steps="step n < 10 is the exact token prefix, 'Step 1:' included, up to the line break before the "
