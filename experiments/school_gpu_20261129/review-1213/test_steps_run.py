@@ -2,8 +2,10 @@
 
     URP_FOLLOWUP_LIBRARY=<8fbd2d07 checkout>/src python -m pytest -q -p no:cacheprovider review-1213/test_steps_run.py
 """
+import contextlib
 import os
 
+import numpy as np
 import pytest
 
 if not os.environ.get('URP_FOLLOWUP_LIBRARY'):
@@ -48,6 +50,17 @@ def desk(tmp_path, models, monkeypatch):  # noqa: F811
         return body + '<|im_start|>assistant\n' + ('<think>\n' if enable_thinking else '<think>\n\n</think>\n\n')
     monkeypatch.setattr(type(models[SMALL].tokenizer), 'apply_chat_template', template)
     monkeypatch.setattr(sr, 'make_clock', lambda model: Clock())
+
+    class Unforced:  # the mock backend has no HF generate; StepForcer is tested on its own below
+        def __init__(self, tokenizer):
+            self.prefix_size, self.events, self.forced_tokens, self.step = None, [], 0, 1
+
+    @contextlib.contextmanager
+    def no_forcing(model, forcer):
+        forcer.prefix_size = 0
+        yield
+    monkeypatch.setattr(sr, 'StepForcer', Unforced)
+    monkeypatch.setattr(sr, 'force_steps', no_forcing)
     texts = {SMALL: steps(), LARGE: steps()}
     real_generate, real_solve = MockBackend.generate, study.solve
 
@@ -206,8 +219,9 @@ def test_unknown_task_or_item(desk):
 def test_the_plan_names_the_cue_the_step_request_and_the_pinned_files(monkeypatch):
     p, fingerprint = sr.plan()
     assert p['step_request'] == boundaries.STEP_REQUEST and p['wording'] == cr.CUES['user']
-    assert p['system'] == sr.SYSTEM and p['start'] == 'Step 1:' and p['version'] == 4
-    assert "think it through" in sr.SYSTEM and "spread the work" in sr.SYSTEM
+    assert p['system'] == sr.SYSTEM and p['start'] == 'Step 1:' and p['version'] == 5
+    assert "think it through" in sr.SYSTEM and "you must write all ten" in sr.SYSTEM
+    assert p['forcing']['cap'] == sr.STEP_CAP and p['forcing']['rules'] == sr.StepForcer.__doc__
     assert "'[END STEP N]'" in sr.SYSTEM and "'Step N:'" in sr.SYSTEM
     assert {'boundaries.py', 'measurement/exposure.py', 'review-1213/careful_run.py', 'study.py'} <= set(p['files'])
     monkeypatch.setattr(sr, 'VERSION', sr.VERSION + 1)
@@ -227,3 +241,109 @@ def test_each_step_is_also_answered_at_once_in_a_closed_thinking(desk):
     assert row['sent'] and row['budget'] == 0 and row['step'] == 1 and text in received[0]['prefix']
     both = go(desk, LARGE, ('reviewed', 'immediate'))
     assert both['generated'] == dict(reviewed=10)  # the immediate records are kept
+
+
+class Chars:
+    """One token per character; the end of thinking and the end of the message are single tokens."""
+    END, EOS, SIZE = 1000, 1001, 1002
+    eos_token_id = 1001
+
+    def encode(self, text, add_special_tokens=False):
+        return [self.END] if text == sr.THINK_END else [ord(c) for c in text]
+
+    def decode(self, ids, skip_special_tokens=False):
+        return ''.join({self.END: sr.THINK_END, self.EOS: '<|im_end|>'}.get(i, chr(i)) for i in ids)
+
+
+def write(script, cap=10_000, grace=10, wants=Chars.END, forced_at=None, limit=5000):
+    """Greedy generation of a model that writes `script` and then wants to stop (`wants`), else writes 'x'.
+    A forced token moves the model on in its script only if it is the token the model wanted.
+    Returns the thinking (ids before the end of thinking), the forcer, and the positions of forced tokens."""
+    tok, prompt = Chars(), 5
+    f = sr.StepForcer(tok, cap=cap, grace=grace)
+    f.prefix_size = prompt
+    ids, pos = [0] * prompt, 0
+    while len(ids) - prompt < limit:
+        scores = np.full((1, Chars.SIZE), -1.0)
+        if pos < len(script):
+            scores[0, ord(script[pos])] = 5.0
+        else:
+            scores[0, wants], scores[0, ord('x')] = 5.0, 4.0
+        if forced_at is not None and len(ids) - prompt >= forced_at:  # BoundedThought closes the thinking
+            scores[:] = -np.inf
+            scores[0, Chars.END] = 0.0
+        token = int(f(np.array([ids]), scores)[0].argmax())
+        pos += pos < len(script) and token == ord(script[pos])
+        ids.append(token)
+        if token in (Chars.END, Chars.EOS):
+            break
+    out = ids[prompt:]
+    forced = {e['at'] + i for e in f.events for i in range(e['tokens'])}
+    return out[:-1] if out[-1] in (Chars.END, Chars.EOS) else out, f, forced
+
+
+def test_a_model_that_writes_its_ten_steps_is_left_as_it_wrote_them():
+    script = steps()
+    trace, f, _ = write(script)
+    assert Chars().decode(trace) == script
+    found, errors = sr.find_steps(trace, Chars())
+    assert [s for s, _ in found] == list(range(1, 11)) and errors == []
+    assert [e['kind'] for e in f.events] == ['number'] * 9 and all(e['model_agreed'] for e in f.events)
+
+
+def test_a_whole_solution_inside_step_1_is_closed_at_line_breaks_into_ten_steps():
+    script = ' ' + ''.join(f'line {i} of the work.\n' for i in range(40))
+    trace, f, forced = write(script, cap=40)
+    found, errors = sr.find_steps(trace, Chars())
+    assert [s for s, _ in found] == list(range(1, 11)) and errors == []
+    assert [e['kind'] for e in f.events] == ['cap'] * 9 and [e['step'] for e in f.events] == list(range(2, 11))
+    own = [t for i, t in enumerate(trace) if i not in forced]
+    assert Chars().decode(own) == script  # every token the model wrote is kept, in order
+    text = sr.text_of(trace, len(trace), Chars())
+    assert all(f'[END STEP {n}]\n\nStep {n + 1}:' in text for n in range(1, 10))
+    for s, k in found[:-1]:  # each closed step ends at a line break, after at least `cap` tokens of the step
+        assert sr.text_of(trace, k, Chars()).endswith(f'[END STEP {s}]\n\n')
+
+
+def test_a_step_without_a_line_break_is_closed_where_it_stands_after_the_grace():
+    trace, f, _ = write(' ' + 'word ' * 200, cap=40, grace=10)
+    found, errors = sr.find_steps(trace, Chars())
+    assert len(found) == 10 and errors == [] and f.events[0]['at'] == 50
+    assert sr.text_of(trace, found[0][1], Chars()).endswith('word\n[END STEP 1]\n\n')
+
+
+@pytest.mark.parametrize('wants', [Chars.END, Chars.EOS])
+def test_the_thinking_cannot_end_before_step_10_holds_work(wants):
+    trace, f, _ = write(' solve it.\n', wants=wants)
+    found, errors = sr.find_steps(trace, Chars())
+    assert [s for s, _ in found] == list(range(1, 11)) and errors == []
+    assert [e['kind'] for e in f.events] == ['end'] * 9 and all(e['model_agreed'] is False for e in f.events)
+    assert sr.text_of(trace, len(trace), Chars()).endswith('Step 10:x')  # step 10 got work, then it ended
+
+
+def test_a_wrong_step_number_is_replaced_by_the_next_one():
+    script = ' a\n[END STEP 1]\nStep 3: b\n'
+    trace, f, _ = write(script)
+    assert f.events[0] == dict(kind='number', step=2, at=len(' a\n[END STEP 1]\nStep '), tokens=2,
+                               model_agreed=False)
+    assert sr.text_of(trace, len(trace), Chars()).startswith('Step 1: a\n[END STEP 1]\nStep 2:')
+
+
+def test_a_token_forced_by_another_processor_is_left_alone():
+    trace, f, _ = write(' ' + 'word ' * 200, forced_at=30)
+    assert len(trace) == 30 and f.events == [] and f.step == 1
+
+
+def test_the_forcer_joins_the_logits_processors_of_one_generation_and_is_taken_away_after():
+    class Inner:
+        def generate(self, **kwargs):
+            return kwargs['logits_processor']
+
+    class Model:
+        model = Inner()
+    forcer = sr.StepForcer(Chars())
+    with sr.force_steps(Model, forcer):
+        assert Model.model.generate(input_ids=np.zeros((1, 7)), logits_processor=['pinned']) == ['pinned', forcer]
+        with pytest.raises(RuntimeError, match='one generation per step forcer'):
+            Model.model.generate(input_ids=np.zeros((1, 7)), logits_processor=[])
+    assert forcer.prefix_size == 7 and 'generate' not in vars(Model.model)

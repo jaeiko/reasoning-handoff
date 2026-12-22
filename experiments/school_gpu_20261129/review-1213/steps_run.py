@@ -30,10 +30,20 @@ no step to hand over; MMLU-Pro wrote the ten steps in 10 of 10 runs. So version 
 step and asks to spread the solution over all ten steps, to close a step once its stage is done, and to take
 any second look in a later step.
 
+Version 5 (12/22). Version 4 wrote fewer complete runs on AIME (4 of 10 for 4B and 2 of 10 for 8B, against 6
+and 3 in version 3), again mostly a lone 'Step 1:' holding the whole solution, and 4 and 5 of 10 answers were
+right. A request alone does not keep Qwen3's thinking in ten steps. So version 5 keeps the request of version 3
+(every step thought through at length), says more firmly that all ten steps must be written, and holds the
+form while the thinking is generated (StepForcer): the number of every step line is the next one, a step 1 to 9
+that has taken STEP_CAP tokens is closed at its next line break, and the thinking cannot end before step 10
+holds some work; when the model would end it, the open step is closed and the next one opened instead. Every
+token that the model wrote itself is kept as it was sampled, and every intervention is recorded with the run.
+
 What is generated, for one model, item by item (AIME 2025 30 items, MMLU-Pro 70 items):
 
   provider  the model solves the item with the ten-step request SYSTEM as the system message, the question
             as the user message (the prompt of every solver), and a thinking that starts with 'Step 1:'.
+            StepForcer holds the thinking in ten steps while it is generated (version 5).
             Thinking on, budget 'full', seed 17, sampling of the runs. It is not stopped at a step: it
             finishes and its answer is scored. A token clock records the time of every token. Step n (1 to 9)
             is the provider's exact token prefix, 'Step 1:' included, up to the line break before the line
@@ -56,10 +66,11 @@ runs are saved, its reviewed requests. The records live in their own folder, bou
 names the plan, the cue and the pinned files.
 
     python -u review-1213/steps_run.py check
-    python -u review-1213/steps_run.py run qwen3_8b [--datasets aime2025 mmlupro] [--items 8 10] [--store steps-v4]
+    python -u review-1213/steps_run.py run qwen3_8b [--datasets aime2025 mmlupro] [--items 8 10] [--store steps-v5]
                                                     [--tasks provider reviewed immediate]
 """
 import argparse
+import contextlib
 import fcntl
 import itertools
 import json
@@ -80,24 +91,28 @@ require, other = gr.require, gr.other
 AIME, MMLU = gr.AIME, gr.MMLU
 import boundaries  # pinned; on the path through study.py
 
-STORE = HERE/'steps-v4'
+STORE = HERE/'steps-v5'
 TASKS = ('provider', 'reviewed', 'immediate')
 CUE = 'user'
 STEPS = range(1, 11)
 PINNED = cr.PINNED + ('boundaries.py', 'measurement/exposure.py', 'review-1213/careful_run.py')
-VERSION = 4  # raise it when a request or the screening changes what a record means
+VERSION = 5  # raise it when a request or the screening changes what a record means
 SYSTEM = (  # the ten-step request, as the system message (study.py's request, with every step to be real work)
-    "Inside your reasoning, solve this problem in exactly ten numbered steps. Each step is one real stage of "
-    "the solution, not a plan, an outline or a summary. Within each step, think it through carefully: explore "
-    "the idea, write out every calculation, check it, and correct any mistake before you close the step. A step "
-    "may take many paragraphs, but it covers only its own stage: spread the work of the whole solution over all "
-    "ten steps and never carry out the whole solution inside one step. As soon as the stage of a step is done, "
-    "close it and begin the next step; if earlier work needs another look, do that in a later step. Start each "
-    "step on a new line with 'Step N:' and finish its work on a new line with '[END STEP N]', using the actual "
-    "number from 1 to 10 in both places. Give your final answer after finishing the reasoning. Keep the final "
-    "answer or option label out of the numbered steps."
+    "Inside your reasoning, you must solve this problem in exactly ten numbered steps, Step 1 to Step 10, in "
+    "this order, and you must write all ten. Each step is one real stage of the solution, not a plan, an outline "
+    "or a summary. Within each step, think it through for as long as it needs: explore the idea, write out every "
+    "calculation, check it, and correct any mistake before you close the step. A step may take many paragraphs. "
+    "Start each step on a new line with 'Step N:' and finish its work on a new line with '[END STEP N]', using "
+    "the actual number from 1 to 10 in both places, then go on to the next step. Do not end your reasoning "
+    "before Step 10 is written: pace the work so that the solution unfolds over all ten steps. A step that runs "
+    "very long is closed for you and the next step is opened; carry on with the work there. Give your final "
+    "answer after finishing the reasoning. Keep the final answer or option label out of the numbered steps."
 )
 START = 'Step 1:'  # the provider's thinking starts here
+STEP_CAP = 3000  # tokens of a step 1..9 after which it is closed at its next line break
+GRACE = 300  # tokens more without a line break, after which it is closed where it stands
+THINK_END = '</think>'
+LABEL = re.compile(r'(?i)[ \t]*(?:\*\*)?step[ \t]+')  # a line that is opening a step (boundaries.OPEN)
 WAIT_SECONDS = 60
 
 
@@ -106,8 +121,9 @@ def plan():
     p = dict(version=VERSION, cue=CUE, wording=cr.CUES[CUE], wording_digest=cr.cue_digest(CUE),
              step_request=boundaries.STEP_REQUEST, system=SYSTEM, start=START,
              provider="the ten-step request SYSTEM as the system message, the question, a thinking started "
-                      "with 'Step 1:'; thinking on, budget 'full', seed 17, not stopped at a step; its answer "
-                      'is scored; every token is timed',
+                      "with 'Step 1:' and held in ten steps by StepForcer; thinking on, budget 'full', seed 17, "
+                      'not stopped at a step; its answer is scored; every token is timed',
+             forcing=dict(cap=STEP_CAP, grace=GRACE, rules=StepForcer.__doc__),
              steps="step n < 10 is the exact token prefix, 'Step 1:' included, up to the line break before the "
                    "line 'Step n+1:'; step 10 is the whole thinking once 'Step 10:' was written",
              reviewed='the question without the step request, step n of the other model in the open thinking, '
@@ -211,6 +227,110 @@ def make_clock(model):
     return boundaries.TokenClock(model)
 
 
+class StepForcer:
+    """Holds the provider's thinking in ten steps while it is generated (a logits processor, version 5).
+
+    Before each token, in this order: (1) tokens queued by a rule below are forced one by one; (2) when the
+    last line of the text is a step label without its number ('Step '), the number of the next step and ':'
+    are forced, once the open step holds some work; (3) a step 1 to 9 that has taken STEP_CAP tokens is closed at its next line break, or where it
+    stands once GRACE more tokens came without one: '[END STEP n]' (unless the model wrote it), a blank line and
+    'Step n+1:' are forced; (4) the end of thinking and the end of the message are masked until step 10 holds
+    some work; when one of them is the most likely token and the open step holds some work, the step is closed
+    and the next one opened as in (3) instead. Once step 10 holds some work, once the thinking is closed, or when
+    another processor forces the token (the pinned BoundedThought at the thinking budget), nothing is changed.
+    Every other token is the model's own sample. Every intervention is listed in `events`.
+    """
+
+    def __init__(self, tokenizer, cap=STEP_CAP, grace=GRACE):
+        self.tokenizer, self.cap, self.grace = tokenizer, cap, grace
+        end = tokenizer.encode(THINK_END, add_special_tokens=False)
+        require(len(end) == 1, 'the end of thinking is not one token')
+        self.end_id = end[0]
+        eos = tokenizer.eos_token_id
+        self.blocked = sorted({end[0]} | ({eos} if isinstance(eos, int) else set()))
+        self.prefix_size, self.seen, self.text, self.closed = None, 0, START, False
+        self.step, self.step_start, self.label_end, self.worked = 1, 0, len(START), False
+        self.queue, self.events, self.forced_tokens = [], [], 0
+
+    def __call__(self, input_ids, scores):
+        n = input_ids.shape[-1] - self.prefix_size
+        require(n in (self.seen, self.seen + 1), 'the step forcer missed a generated token')
+        if n == self.seen + 1:
+            token = int(input_ids[0, -1])
+            self.seen = n
+            self.text += self.tokenizer.decode([token], skip_special_tokens=False)
+            self.closed = self.closed or token == self.end_id
+            if not self.worked and len(self.text) > self.label_end:
+                self.worked = bool(re.search(r'\w', self.text[self.label_end:]))
+        if self.closed:
+            return scores
+        if int((scores[0] > float('-inf')).sum()) <= 1:  # another processor forces this token
+            self.queue.clear()
+            return scores
+        if self.queue:
+            return self.force(scores)
+        if self.step == 10 and self.worked:
+            return scores
+        top = int(scores[0].argmax())
+        line = self.text[self.text.rfind('\n') + 1:]
+        if self.step < 10 and self.worked and LABEL.fullmatch(line):
+            return self.open(scores, n, 'number', f'{self.step + 1}:', top)
+        length = n - self.step_start
+        if (self.step < 10 and self.worked and length >= self.cap
+                and (self.text.endswith('\n') or length >= self.cap + self.grace)):
+            return self.open(scores, n, 'cap', self.closing() + f'Step {self.step + 1}:', top)
+        if self.step < 10 and self.worked and top in self.blocked:
+            return self.open(scores, n, 'end', self.closing() + f'Step {self.step + 1}:', top)
+        scores[:, self.blocked] = float('-inf')
+        return scores
+
+    def closing(self):
+        """The text that closes the open step before the next line 'Step n+1:'."""
+        lead = '' if self.text.endswith('\n') else '\n'
+        if self.text.rstrip().endswith(f'[END STEP {self.step}]'):
+            return lead + ('' if self.text.endswith('\n\n') else '\n')
+        return lead + f'[END STEP {self.step}]\n\n'
+
+    def open(self, scores, n, kind, text, top):
+        ids = self.tokenizer.encode(text, add_special_tokens=False)
+        require(bool(ids) and self.tokenizer.decode(ids, skip_special_tokens=False) == text,
+                'forced text does not round-trip')
+        self.events.append(dict(kind=kind, step=self.step + 1, at=n, tokens=len(ids), model_agreed=top == ids[0]))
+        self.step += 1
+        self.step_start, self.label_end, self.worked = n + len(ids), len(self.text) + len(text), False
+        self.queue = list(ids)
+        return self.force(scores)
+
+    def force(self, scores):
+        token = self.queue.pop(0)
+        scores[:] = float('-inf')
+        scores[:, token] = 0.0
+        self.forced_tokens += 1
+        return scores
+
+
+@contextlib.contextmanager
+def force_steps(model, forcer):
+    """Adds the forcer to the logits processors of the one generation made inside (as boundaries.observe adds
+    its clock to the stopping criteria)."""
+    inner = model.model
+    original, had = inner.generate, 'generate' in vars(inner)
+
+    def generate(*args, **kwargs):
+        require(forcer.prefix_size is None, 'one generation per step forcer')
+        forcer.prefix_size = kwargs['input_ids'].shape[-1]
+        kwargs['logits_processor'].append(forcer)
+        return original(*args, **kwargs)
+    inner.generate = generate
+    try:
+        yield
+    finally:
+        if had:
+            inner.generate = original
+        else:
+            del inner.generate
+
+
 def provider_run(models, cfg, item, provider):
     """The provider solves the item with the ten-step request; the solver's prompt is put back afterwards."""
     model = models[provider]
@@ -223,13 +343,17 @@ def provider_run(models, cfg, item, provider):
     ctl.think_prompt = lambda tokenizer, spec, q, pre='': (
         planned if q == question and pre == '' else pinned(tokenizer, spec, q, pre))
     clock = make_clock(model)
+    forcer = StepForcer(model.tokenizer)
     try:
-        res = study.solve(model, item, cfg[item['dataset']], 'full', '', clock=clock)
+        with force_steps(model, forcer):
+            res = study.solve(model, item, cfg[item['dataset']], 'full', '', clock=clock)
     finally:
         ctl.think_prompt = pinned
+    require(forcer.prefix_size is not None, 'the step forcer did not see the provider generation')
     row = dict(dataset=item['dataset'], item=item['id'], provider=provider, seed=17, budget='full',
                gold=item['answer'], status=res['status'], seconds=res['seconds'], flags=res.get('flags'),
-               observations=res.get('observations'), prompt_sha=rs.sha_text(planned))
+               observations=res.get('observations'), prompt_sha=rs.sha_text(planned),
+               forced=forcer.events, forced_tokens=forcer.forced_tokens, forced_steps=forcer.step)
     if not res['stages']:
         return dict(row, sent=False, cause=res.get('cause'), predicted=None, correct=False, steps=[],
                     format_errors=[], ids=[], token_us=[])
