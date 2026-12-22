@@ -219,7 +219,7 @@ def test_unknown_task_or_item(desk):
 def test_the_plan_names_the_cue_the_step_request_and_the_pinned_files(monkeypatch):
     p, fingerprint = sr.plan()
     assert p['step_request'] == boundaries.STEP_REQUEST and p['wording'] == cr.CUES['user']
-    assert p['system'] == sr.SYSTEM and p['start'] == 'Step 1:' and p['version'] == 5
+    assert p['system'] == sr.SYSTEM and p['start'] == 'Step 1:' and p['version'] == 6
     assert "think it through" in sr.SYSTEM and "you must write all ten" in sr.SYSTEM
     assert p['forcing']['cap'] == sr.STEP_CAP and p['forcing']['rules'] == sr.StepForcer.__doc__
     assert "'[END STEP N]'" in sr.SYSTEM and "'Step N:'" in sr.SYSTEM
@@ -247,6 +247,7 @@ class Chars:
     """One token per character; the end of thinking and the end of the message are single tokens."""
     END, EOS, SIZE = 1000, 1001, 1002
     eos_token_id = 1001
+    all_special_ids = (1001,)
 
     def encode(self, text, add_special_tokens=False):
         return [self.END] if text == sr.THINK_END else [ord(c) for c in text]
@@ -286,6 +287,8 @@ def test_a_model_that_writes_its_ten_steps_is_left_as_it_wrote_them():
     script = steps()
     trace, f, _ = write(script)
     assert Chars().decode(trace) == script
+    assert write(script, wants=Chars.EOS)[1].events[-1] == dict(kind='close', step=10, at=len(trace), tokens=1,
+                                                                model_agreed=False)
     found, errors = sr.find_steps(trace, Chars())
     assert [s for s, _ in found] == list(range(1, 11)) and errors == []
     assert [e['kind'] for e in f.events] == ['number'] * 9 and all(e['model_agreed'] for e in f.events)
@@ -317,7 +320,9 @@ def test_the_thinking_cannot_end_before_step_10_holds_work(wants):
     trace, f, _ = write(' solve it.\n', wants=wants)
     found, errors = sr.find_steps(trace, Chars())
     assert [s for s, _ in found] == list(range(1, 11)) and errors == []
-    assert [e['kind'] for e in f.events] == ['end'] * 9 and all(e['model_agreed'] is False for e in f.events)
+    closed = ['close'] if wants == Chars.EOS else []  # the end of the message becomes the end of thinking
+    assert [e['kind'] for e in f.events] == ['end'] * 9 + closed
+    assert all(e['model_agreed'] is False for e in f.events)
     assert sr.text_of(trace, len(trace), Chars()).endswith('Step 10:x')  # step 10 got work, then it ended
 
 

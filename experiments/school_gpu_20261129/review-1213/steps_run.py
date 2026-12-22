@@ -39,11 +39,18 @@ that has taken STEP_CAP tokens is closed at its next line break, and the thinkin
 holds some work; when the model would end it, the open step is closed and the next one opened instead. Every
 token that the model wrote itself is kept as it was sampled, and every intervention is recorded with the run.
 
+Version 6 (12/22). In the first version 5 runs, two 4B runs reached step 10 and then ended the whole message
+inside the thinking (3,501 and 9,551 tokens, far below the budget): the thinking was never closed, so the
+pinned solver kept no trace and no step. So version 6 masks every special token of the tokenizer inside the
+thinking, the ends of the message among them, and when one of them is the most likely token after step 10
+holds some work, it closes the thinking ('</think>') as the model meant to end. Version 5 records stay in
+their own folder.
+
 What is generated, for one model, item by item (AIME 2025 30 items, MMLU-Pro 70 items):
 
   provider  the model solves the item with the ten-step request SYSTEM as the system message, the question
             as the user message (the prompt of every solver), and a thinking that starts with 'Step 1:'.
-            StepForcer holds the thinking in ten steps while it is generated (version 5).
+            StepForcer holds the thinking in ten steps while it is generated (version 5 on).
             Thinking on, budget 'full', seed 17, sampling of the runs. It is not stopped at a step: it
             finishes and its answer is scored. A token clock records the time of every token. Step n (1 to 9)
             is the provider's exact token prefix, 'Step 1:' included, up to the line break before the line
@@ -66,7 +73,7 @@ runs are saved, its reviewed requests. The records live in their own folder, bou
 names the plan, the cue and the pinned files.
 
     python -u review-1213/steps_run.py check
-    python -u review-1213/steps_run.py run qwen3_8b [--datasets aime2025 mmlupro] [--items 8 10] [--store steps-v5]
+    python -u review-1213/steps_run.py run qwen3_8b [--datasets aime2025 mmlupro] [--items 8 10] [--store steps-v6]
                                                     [--tasks provider reviewed immediate]
 """
 import argparse
@@ -91,12 +98,12 @@ require, other = gr.require, gr.other
 AIME, MMLU = gr.AIME, gr.MMLU
 import boundaries  # pinned; on the path through study.py
 
-STORE = HERE/'steps-v5'
+STORE = HERE/'steps-v6'
 TASKS = ('provider', 'reviewed', 'immediate')
 CUE = 'user'
 STEPS = range(1, 11)
 PINNED = cr.PINNED + ('boundaries.py', 'measurement/exposure.py', 'review-1213/careful_run.py')
-VERSION = 5  # raise it when a request or the screening changes what a record means
+VERSION = 6  # raise it when a request or the screening changes what a record means
 SYSTEM = (  # the ten-step request, as the system message (study.py's request, with every step to be real work)
     "Inside your reasoning, you must solve this problem in exactly ten numbered steps, Step 1 to Step 10, in "
     "this order, and you must write all ten. Each step is one real stage of the solution, not a plan, an outline "
@@ -234,11 +241,13 @@ class StepForcer:
     last line of the text is a step label without its number ('Step '), the number of the next step and ':'
     are forced, once the open step holds some work; (3) a step 1 to 9 that has taken STEP_CAP tokens is closed at its next line break, or where it
     stands once GRACE more tokens came without one: '[END STEP n]' (unless the model wrote it), a blank line and
-    'Step n+1:' are forced; (4) the end of thinking and the end of the message are masked until step 10 holds
-    some work; when one of them is the most likely token and the open step holds some work, the step is closed
-    and the next one opened as in (3) instead. Once step 10 holds some work, once the thinking is closed, or when
-    another processor forces the token (the pinned BoundedThought at the thinking budget), nothing is changed.
-    Every other token is the model's own sample. Every intervention is listed in `events`.
+    'Step n+1:' are forced; (4) the end of thinking and every special token (the ends of the message among
+    them) are masked until step 10 holds some work; when one of them is the most likely token and the open step
+    holds some work, the step is closed and the next one opened as in (3) instead; (5) once step 10 holds some
+    work, the end of thinking is free, the special tokens stay masked, and when one of them is the most likely
+    token the thinking is closed ('</think>' forced), as the model meant to end. Once the thinking is closed, or
+    when another processor forces the token (the pinned BoundedThought at the thinking budget), nothing is
+    changed. Every other token is the model's own sample. Every intervention is listed in `events`.
     """
 
     def __init__(self, tokenizer, cap=STEP_CAP, grace=GRACE):
@@ -247,7 +256,10 @@ class StepForcer:
         require(len(end) == 1, 'the end of thinking is not one token')
         self.end_id = end[0]
         eos = tokenizer.eos_token_id
-        self.blocked = sorted({end[0]} | ({eos} if isinstance(eos, int) else set()))
+        specials = {i for i in list(getattr(tokenizer, 'all_special_ids', [])) + [eos] if isinstance(i, int)}
+        self.stops = sorted(specials - {end[0]})  # ends of the message and other special tokens
+        require(bool(self.stops), 'no end of message is known')
+        self.blocked = sorted({end[0], *self.stops})
         self.prefix_size, self.seen, self.text, self.closed = None, 0, START, False
         self.step, self.step_start, self.label_end, self.worked = 1, 0, len(START), False
         self.queue, self.events, self.forced_tokens = [], [], 0
@@ -269,9 +281,14 @@ class StepForcer:
             return scores
         if self.queue:
             return self.force(scores)
-        if self.step == 10 and self.worked:
-            return scores
         top = int(scores[0].argmax())
+        if self.step == 10 and self.worked:
+            if top in self.stops:
+                self.events.append(dict(kind='close', step=10, at=n, tokens=1, model_agreed=False))
+                self.queue = [self.end_id]
+                return self.force(scores)
+            scores[:, self.stops] = float('-inf')
+            return scores
         line = self.text[self.text.rfind('\n') + 1:]
         if self.step < 10 and self.worked and LABEL.fullmatch(line):
             return self.open(scores, n, 'number', f'{self.step + 1}:', top)
