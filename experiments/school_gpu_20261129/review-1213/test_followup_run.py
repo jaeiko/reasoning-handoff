@@ -133,3 +133,28 @@ def test_a_marker_covers_the_items_it_names(tmp_path):
     assert not fr.ready(tmp_path, 'gpqa', 'alone', ['a'])
     study.atomic_json(fr.marker(tmp_path, 'gpqa', 'alone'), dict(items=['a']))
     assert fr.ready(tmp_path, 'gpqa', 'alone', ['a']) and not fr.ready(tmp_path, 'gpqa', 'alone', ['a', 'b'])
+
+
+def test_more_questions_run_every_stage_with_the_caps_of_their_dataset(lab, monkeypatch):
+    import followup_more as fm
+    monkeypatch.setattr(fm, 'CAPS', {fm.MMLU: (10, 20, 30), fm.GPQA: (40, 50, 60)})
+    monkeypatch.setattr(fr, 'WAIT_SECONDS', 0)
+    data = {fm.MMLU: [dict(ITEM, id='mmlupro/test/1', dataset='mmlupro')], fm.GPQA: [ITEM]}
+    cfg = dict(CFG, mmlupro=CFG['gpqa'])
+    sources = {t for t in fr.NEEDS.values()}
+    for d, items in data.items():  # the other model has finished its sources
+        for t in sources:
+            assert fr.work(lab.mine[LARGE], lab.mine[SMALL], lab.models, cfg, items, LARGE, t)['failures'] == []
+            study.atomic_json(fr.marker(lab.mine[LARGE].root, d, t), dict(items=[items[0]['id']]))
+    done = fm.stages(lab.mine[SMALL], lab.mine[LARGE], lab.models, cfg, data, SMALL)
+    assert list(done) == [d + ' ' + t for d, tasks in fm.STAGES for t in tasks]
+    assert all(v['failures'] == [] and sum(v['generated'].values()) > 0 for v in done.values())
+    assert done['mmlupro steps']['generated'] == done['gpqa self']['generated'] == dict(reviewed=10, immediate=10)
+    assert fr.CAPS == (40, 50, 60)
+
+
+def test_only_new_and_readable_questions_are_added():
+    import followup_more as fm
+    torn = dict(ITEM, question='Which?\n(B) in the text\n' + ITEM['question'])
+    new = dict(ITEM, question='New? ' + ITEM['question'])
+    assert fm.usable([ITEM, torn, new, dict(new)], {ITEM['question']}) == [new]
