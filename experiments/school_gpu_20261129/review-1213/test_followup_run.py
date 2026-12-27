@@ -125,6 +125,7 @@ def test_the_items_keep_the_right_option_and_the_order_is_fixed(tmp_path):
     for i in items:
         n = i['id'].split('/')[-1]
         assert f"({i['answer']}) right{n}" in i['question'].split('\n')
+    assert len(items) == 29 and 'gpqa/diamond/25' not in {i['id'] for i in items}
     assert [i['id'] for i in items] != sorted(i['id'] for i in items)
 
 

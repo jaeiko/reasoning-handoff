@@ -32,8 +32,8 @@ prompt, seed and sampling, so its tokens are the first tokens of the solo run. `
 request itself on named items and compares the tokens.
 
 Questions. The public file of OpenAI's simple-evals, its option order (random.Random(0) over the rows), then
-random.Random(17) shuffles the questions and the first 70 are taken (as handoff.data.prepare does), before any
-model saw one. GPQA asks not to post its questions in plain text: the item file stays on the server.
+random.Random(17) shuffles the 197 questions that the pinned code can read (see UNREADABLE) and the first 70 are
+taken (as handoff.data.prepare does), before any model saw one. GPQA asks not to post its questions in plain text: the item file stays on the server.
 
     python -u review-1213/followup_run.py prepare gpqa_diamond.csv
     python -u review-1213/followup_run.py check
@@ -65,6 +65,7 @@ STORE = HERE/'followup-1227'
 ITEMS = HERE/'gpqa-1227'/'gpqa.jsonl'
 CSV_MD5 = '6a723db56f8c474964f105e77b6f18b1'  # Content-MD5 of the public file on 12/27
 COUNT, SEED = 70, 17
+UNREADABLE = (25,)  # its text has a line '(B) ...' of its own, so the pinned code cannot tell the option labels apart
 CAPS = (1024, 2048, 4096)
 CUE = 'user'
 TASKS = ('alone', 'direct', 'provider', 'self', 'steps', 'reviewed', 'immediate', 'judge')
@@ -76,7 +77,7 @@ WAIT_SECONDS = 60
 
 
 def items_of(path):
-    """The 198 questions as items, in the option order of simple-evals, then the fixed random order of ours."""
+    """The questions as items (all 198 but UNREADABLE), in the option order of simple-evals, then the fixed random order of ours."""
     rows, order, out = list(csv.DictReader(Path(path).open(encoding='utf-8', newline=''))), random.Random(0), []
     for i, row in enumerate(rows):
         options = [row[k].strip() for k in ('Correct Answer', 'Incorrect Answer 1', 'Incorrect Answer 2',
@@ -86,6 +87,8 @@ def items_of(path):
             f'({"ABCD"[k]}) {options[p]}' for k, p in enumerate(permutation))
         item = dict(id=f'gpqa/diamond/{i}', dataset=GPQA, question=question, answer='ABCD'[permutation.index(0)],
                     kind='choice', category=row.get('High-level domain'))
+        if i in UNREADABLE:
+            continue
         require(study.answer_domain(item)['labels'] == list('ABCD'), 'options cannot be read: ' + item['id'])
         study.question_prompt(item, 3)
         out.append(item)
@@ -96,7 +99,7 @@ def items_of(path):
 def prepare(path):
     require(hashlib.md5(Path(path).read_bytes()).hexdigest() == CSV_MD5, 'not the GPQA-Diamond file of simple-evals')
     items = items_of(path)
-    require(len(items) == 198 and len({i['id'] for i in items}) == 198, 'GPQA-Diamond has 198 questions')
+    require(len({i['id'] for i in items}) == len(items) == 198 - len(UNREADABLE), 'GPQA-Diamond has 198 questions')
     require(not ITEMS.exists(), 'the questions are prepared already')
     ITEMS.parent.mkdir(parents=True, exist_ok=True)
     ITEMS.write_text(''.join(json.dumps(i, ensure_ascii=False) + '\n' for i in items[:COUNT]), encoding='utf-8')
