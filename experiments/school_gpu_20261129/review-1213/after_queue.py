@@ -5,7 +5,7 @@ last job of the current queue) has ended on both cards and the cards are empty, 
 
   1. close_replay.py run qwen3_4b | qwen3_8b  the 137 steps-v6 requests that ended inside the thinking
   2. close_followup.py run followup-1227 <model>, then followup-more-1227 <model>  the same for those stores;
-     followup-more-1227 only once both of its models say completed
+     followup-more-1227 only once both of its models ended (completed, or completed_with_failures)
   3. reports, each on its own, so a failing one stops nothing: close_replay.py report, close_followup.py report
      for each store, small_receivers.py report, followup_more_report.py <store> for each store (it scores with
      the closed answers, so it comes after close_followup)
@@ -262,7 +262,8 @@ def judge(chain, poll=POLL):
 
 
 def followup_more_done():
-    return all(state_of(HERE/'followup-more-1227'/m) == 'completed' for m in MODELS)
+    """Both models of followup-more-1227 ended; close_followup reads only saved records, so failures may remain."""
+    return all(state_of(HERE/'followup-more-1227'/m) in ('completed', 'completed_with_failures') for m in MODELS)
 
 
 def run(chain, watched):
@@ -272,7 +273,7 @@ def run(chain, watched):
     per_card(chain, 'close-replay', 'close_replay.py', ['run'], {m: HERE/'steps-v6-close'/m for m in MODELS})
     stores = [s for s in STORES if s != 'followup-more-1227' or followup_more_done()]
     if 'followup-more-1227' not in stores:
-        chain.step('close-followup-more-1227', state='skipped', reason='followup-more-1227 is not completed')
+        chain.step('close-followup-more-1227', state='skipped', reason='followup-more-1227 did not end')
     for store in stores:
         per_card(chain, f'close-{store}', 'close_followup.py', ['run', store],
                  {m: HERE/f'{store}-close'/m for m in MODELS})

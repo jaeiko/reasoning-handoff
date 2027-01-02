@@ -50,10 +50,10 @@ def desk(tmp_path, monkeypatch):
     return dict(here=here, v7=v7, out=out, calls=calls, plan=plan, hr=hr)
 
 
-def completed_followup_more(here):
-    for m in aq.MODELS:
+def completed_followup_more(here, states=('completed', 'completed_with_failures')):
+    for m, state in zip(aq.MODELS, states):
         (here/'followup-more-1227'/m).mkdir(parents=True, exist_ok=True)
-        (here/'followup-more-1227'/m/'status.json').write_text(json.dumps({'state': 'completed'}))
+        (here/'followup-more-1227'/m/'status.json').write_text(json.dumps({'state': state}))
 
 
 def test_per_card_runs_both_models_then_only_the_unfinished_one(desk):
@@ -213,7 +213,10 @@ def test_chain_order_and_isolated_reports(desk, monkeypatch):
     assert chain.status['steps']['report-small-receivers']['state'] == 'failed'
 
 
-def test_followup_more_is_left_alone_until_both_models_completed(desk, monkeypatch):
+@pytest.mark.parametrize('states', [None, ('completed', 'running'), ('failed', 'completed')])
+def test_followup_more_is_left_alone_until_both_models_ended(desk, monkeypatch, states):
+    if states:
+        completed_followup_more(desk['here'], states)
     monkeypatch.setattr(aq, 'wait_for_cards', lambda chain, watched: True)
     monkeypatch.setattr(aq, 'judge', lambda chain: True)
     chain = aq.Chain(desk['out'])
