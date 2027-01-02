@@ -28,7 +28,8 @@ STORE = HERE/'followup-more-1227'
 FILES = {MMLU: HERE/'gpqa-1227'/'mmlupro-more.jsonl', GPQA: HERE/'gpqa-1227'/'gpqa-more.jsonl'}
 COUNTS = {MMLU: 230, GPQA: 127}
 CAPS = {MMLU: study.CAPS[MMLU], GPQA: fr.CAPS}
-STEPS, CUTS, JUDGE = ('alone', 'direct', 'provider', 'steps', 'self'), ('reviewed', 'immediate'), ('judge',)
+# `self` needs no run of the other model, so it comes before `steps`: a model that is ahead works instead of waiting.
+STEPS, CUTS, JUDGE = ('alone', 'direct', 'provider', 'self', 'steps'), ('reviewed', 'immediate'), ('judge',)
 STAGES = tuple((d, tasks) for tasks in (STEPS, CUTS, JUDGE) for d in (MMLU, GPQA))
 VERSION = 1
 
