@@ -5,6 +5,8 @@
 
 This branch holds the code behind the **AIME 2025 and MMLU-Pro results** of the final presentation (slides 6–12). Both directions, 4B → 8B and 8B → 4B, ran on the school GPUs with seed 17.
 
+> **Newer code is on [`claude/project-thread-d6tygy`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-d6tygy).** It has everything on this branch plus the December 27 – January 2 runs (self-handoff control, GPQA-Diamond, small receivers, `close_followup.py`). The runs since December 13 are explained in its [`review-1213` README](https://github.com/jaeiko/reasoning-handoff/blob/claude/project-thread-d6tygy/experiments/school_gpu_20261129/review-1213/README.md). Do not edit the `.py` or `.sh` files in `review-1213/`: the school server checks their SHA-256.
+
 | Dataset | Questions | Online token caps | Offline cuts |
 |---|---|---|---|
 | AIME 2025 | All 30 test problems | 8,192 · 16,384 · 36,864 | 25 · 50 · 75 · 100% |
