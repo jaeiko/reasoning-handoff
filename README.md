@@ -5,6 +5,8 @@
 
 This branch holds the code behind the **AIME 2025 and MMLU-Pro results** of the final presentation (slides 6–12). Both directions, 4B → 8B and 8B → 4B, ran on the school GPUs with seed 17.
 
+> **Since the presentation.** This branch also holds the runs of December 13 – January 2 (review cue, ten-step handoff, self-handoff control, GPQA-Diamond, small receivers) in [`experiments/school_gpu_20261129/review-1213/`](experiments/school_gpu_20261129/review-1213). Start with its [README](experiments/school_gpu_20261129/review-1213/README.md). Results and the current GPU queue are on [`main`](https://github.com/jaeiko/reasoning-handoff/tree/main#-after-the-presentation-december-13--january-2). Do not edit the `.py` or `.sh` files there: the school server checks their SHA-256.
+
 | Dataset | Questions | Online token caps | Offline cuts |
 |---|---|---|---|
 | AIME 2025 | All 30 test problems | 8,192 · 16,384 · 36,864 | 25 · 50 · 75 · 100% |
@@ -36,7 +38,7 @@ All drafts are cut before the correct answer first appears. The receiver answers
 | [`experiments/school_gpu_20261129/measurement/`](experiments/school_gpu_20261129/measurement) | Rules that find the correct answer in a passed draft (exposure v7) |
 | [`experiments/school_gpu_20261129/continuous_time/`](experiments/school_gpu_20261129/continuous_time) | One-clock timing from the start of the provider to the receiver's answer |
 | [`experiments/school_gpu_20261129/boundary_report/`](experiments/school_gpu_20261129/boundary_report) | Read-only export of accuracy, time and tokens per handoff point |
-| [`experiments/school_gpu_20261129/review-1213/`](experiments/school_gpu_20261129/review-1213) | Follow-up runs where the receiver keeps reasoning, handoff audits, vLLM latency estimates, ten-step stage |
+| [`experiments/school_gpu_20261129/review-1213/`](experiments/school_gpu_20261129/review-1213) | Everything after the presentation: review cue, handoff audits, vLLM latency, ten-step handoff, self-handoff control, GPQA-Diamond, small receivers. See its [README](experiments/school_gpu_20261129/review-1213/README.md) |
 | [`experiments/school_gpu_20261129/review-1209/`](experiments/school_gpu_20261129/review-1209), [`review-1211/`](experiments/school_gpu_20261129/review-1211) | Follow-up: the receiver is asked to check the draft before continuing |
 
 The demo on slides 6–7 is a recording of the follow-up where the receiver keeps reasoning, run on the school GPUs on December 11.
@@ -46,7 +48,7 @@ The demo on slides 6–7 is a recording of the follow-up where the receiver keep
 On a Linux GPU machine with CUDA 12.8. `prepare` needs no GPU.
 
 ```bash
-git clone --single-branch --branch claude/project-thread-hbytot \
+git clone --single-branch --branch claude/project-thread-d6tygy \
   https://github.com/jaeiko/reasoning-handoff.git school-handoff
 cd school-handoff
 python -m venv .venv && . .venv/bin/activate
@@ -69,7 +71,8 @@ Full guide (Korean): [docs/fixed-cut-continuation.md](docs/fixed-cut-continuatio
 | Branch | Purpose |
 |---|---|
 | [`main`](https://github.com/jaeiko/reasoning-handoff/tree/main) | Project overview, shared CLI, pilot protocol |
-| [`claude/project-thread-hbytot`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-hbytot) | School GPU study for AIME 2025 and MMLU-Pro |
+| [`claude/project-thread-d6tygy`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-d6tygy) | This branch: the school GPU study and everything after it |
+| [`claude/project-thread-hbytot`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-hbytot) | The same study without the December 27 – January 2 additions |
 | [`experiment/online-same-cap-control`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/online-same-cap-control) | AIME online own-trace control |
 | [`experiment/aime-review-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/aime-review-continuation) | Follow-up: the receiver checks the draft before continuing |
 | [`feat/logiqa-online-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/feat/logiqa-online-continuation) | Complete LogiQA code: pipeline, online keep-reasoning, slide-number scripts and the two demo programs |
