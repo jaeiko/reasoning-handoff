@@ -5,6 +5,9 @@
 
 This branch adds an **offline ten-step handoff** on top of the LogiQA pipeline of [`feat/offline-exposure-judgment`](https://github.com/jaeiko/reasoning-handoff/tree/feat/offline-exposure-judgment). It is a **follow-up in progress** and is not part of the final presentation's results.
 
+
+> **Status (January 2, 2027):** code only. No results of this LogiQA/ZebraLogic ten-step run are saved in the repository. A separate ten-step handoff on AIME 2025, MMLU-Pro and GPQA-Diamond ran on the school GPUs; its code and results are on [`claude/project-thread-d6tygy`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-d6tygy) and [`main`](https://github.com/jaeiko/reasoning-handoff/tree/main#-after-the-presentation-december-13--january-2).
+
 ## The idea
 
 Instead of cutting at a token count or a share of the trace, the provider is asked to write its reasoning as exactly ten marked steps (`Step N:` … `[END STEP N]`). We cut after step 1, 2, … 10 and pass that to the receiver, which either answers right away or keeps reasoning.
@@ -47,7 +50,8 @@ With two GPUs, set `CUDA_VISIBLE_DEVICES=0` and `1` to run both datasets at once
 | Branch | Purpose |
 |---|---|
 | [`main`](https://github.com/jaeiko/reasoning-handoff/tree/main) | Project overview, shared CLI, pilot protocol |
-| [`claude/project-thread-hbytot`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-hbytot) | School GPU study for AIME 2025 and MMLU-Pro |
+| [`claude/project-thread-d6tygy`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-d6tygy) | Latest school GPU code: the study and everything after it (ten steps, self-handoff control, GPQA-Diamond) |
+| [`claude/project-thread-hbytot`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-hbytot) | School GPU study for AIME 2025 and MMLU-Pro, without the December 27 – January 2 additions |
 | [`experiment/online-same-cap-control`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/online-same-cap-control) | AIME online own-trace control |
 | [`experiment/aime-review-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/aime-review-continuation) | Follow-up: the receiver checks the draft before continuing |
 | [`feat/logiqa-online-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/feat/logiqa-online-continuation) | Complete LogiQA code: pipeline, online keep-reasoning, slide-number scripts and the two demo programs |
