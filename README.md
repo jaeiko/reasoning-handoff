@@ -5,6 +5,9 @@
 
 This branch runs the **Qwen3-4B ↔ Qwen3-8B LogiQA pilot** from a single Colab notebook on an A100. It uses the same settings as the server pilot ([`configs/pilot_qwen3_4b_8b_v2.json`](configs/pilot_qwen3_4b_8b_v2.json)) and is an earlier, simpler setup of the LogiQA pipeline on [`feat/offline-exposure-judgment`](https://github.com/jaeiko/reasoning-handoff/tree/feat/offline-exposure-judgment).
 
+
+> **Status (January 2, 2027):** finished pilot. The full 100-question LogiQA results on an A100 came from [`feat/logiqa-online-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/feat/logiqa-online-continuation), whose README has the numbers. Keep this branch for the notebook and the single 12 GB GPU setup.
+
 ## 🚀 Run it
 
 1. Open [`colab/a100_logiqa_qwen3_4b_8b.ipynb`](colab/a100_logiqa_qwen3_4b_8b.ipynb) in Google Colab.
@@ -52,7 +55,8 @@ Config: [`configs/finishable_local_1_7b_4b.json`](configs/finishable_local_1_7b_
 | Branch | Purpose |
 |---|---|
 | [`main`](https://github.com/jaeiko/reasoning-handoff/tree/main) | Project overview, shared CLI, pilot protocol |
-| [`claude/project-thread-hbytot`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-hbytot) | School GPU study for AIME 2025 and MMLU-Pro |
+| [`claude/project-thread-d6tygy`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-d6tygy) | Latest school GPU code: the study and everything after it (ten steps, self-handoff control, GPQA-Diamond) |
+| [`claude/project-thread-hbytot`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-hbytot) | School GPU study for AIME 2025 and MMLU-Pro, without the December 27 – January 2 additions |
 | [`experiment/online-same-cap-control`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/online-same-cap-control) | AIME online own-trace control |
 | [`experiment/aime-review-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/aime-review-continuation) | Follow-up: the receiver checks the draft before continuing |
 | [`feat/logiqa-online-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/feat/logiqa-online-continuation) | Complete LogiQA code: online keep reasoning, slide numbers, demo |
