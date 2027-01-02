@@ -11,6 +11,22 @@ In the handoff run, the receiver reads the **other** model's reasoning, cut at a
 
 Here the receiver reads **its own** online reasoning, cut at the same cap (and, for screened runs, just before its own first answer), followed by exactly the same sentence and closing tag. Only the answer is generated again, so the only difference from the handoff is whose reasoning was passed.
 
+## 📊 Results (finished December 9)
+
+AIME 2025, 30 problems, seed 17, drafts cut before the correct answer first appears. The receiver gets the reasoning up to the token cap, then the advisor's sentence and `</think>`, and answers at once. Time is one clock from the start of the provider to the receiver's answer; tokens are those both models generated.
+
+| Cap | 4B draft → 8B | 8B own draft → 8B | 8B draft → 4B | 4B own draft → 4B |
+|---|---|---|---|---|
+| 8,192 | 9/30 · 246 s | 9/30 · 279 s | 11/30 · 279 s | 10/30 · 245 s |
+| 16,384 | 12/30 · 382 s | 12/30 · 429 s | 15/30 · 428 s | 13/30 · 381 s |
+| 36,864 | 13/30 · 507 s | 15/30 · 559 s | **17/30** · 558 s | 14/30 · 506 s |
+| Receiver alone, thinking on | 8B 23/30 · 671 s | | 4B 21/30 · 603 s | |
+| Receiver alone, thinking off | 8B 0/30 | | 4B 0/30 | |
+
+- **8B → 4B:** the 8B draft beats the 4B's own draft at every cap (+1, +2, +3). At 36,864 the paired test gives p = 0.45 on 30 problems, so this is a trend.
+- **4B → 8B:** the 4B draft is as good as the 8B's own at the two lower caps and 2 below at 36,864, and it is a little faster because the 4B writes the draft.
+- No condition reaches the receiver alone with thinking on.
+
 ## 🗂 What is here
 
 | Path | What it does |
