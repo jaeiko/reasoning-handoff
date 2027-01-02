@@ -5,6 +5,9 @@
 
 This branch is [`feat/offline-exposure-judgment`](https://github.com/jaeiko/reasoning-handoff/tree/feat/offline-exposure-judgment) plus the three parts that were still missing: the **online keep-reasoning stage** (`online_fg`), the **analysis scripts** for the slide numbers and the **demo programs**. Together they are the LogiQA code behind slides 13–20 of the final presentation. The same receiver gets the same draft twice: once it must **answer right away**, once it may **keep reasoning**. The branch also flags drafts that may already reveal the answer, so they can be judged offline.
 
+
+> **Status (January 2, 2027):** finished. These are the LogiQA results of the final presentation (slides 13–20). Next steps proposed there (fix the keep-reasoning rule first, then test it on new questions, more seeds and another model pair) have not been run.
+
 ## 📊 Results (100 questions, both directions, seed 17, NVIDIA A100)
 
 | Finding | Numbers |
@@ -78,7 +81,8 @@ Details: [docs/offline-exposure-judgment.md](docs/offline-exposure-judgment.md).
 | Branch | Purpose |
 |---|---|
 | [`main`](https://github.com/jaeiko/reasoning-handoff/tree/main) | Project overview, shared CLI, pilot protocol |
-| [`claude/project-thread-hbytot`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-hbytot) | School GPU study for AIME 2025 and MMLU-Pro |
+| [`claude/project-thread-d6tygy`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-d6tygy) | Latest school GPU code: the study and everything after it (ten steps, self-handoff control, GPQA-Diamond) |
+| [`claude/project-thread-hbytot`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-hbytot) | School GPU study for AIME 2025 and MMLU-Pro, without the December 27 – January 2 additions |
 | [`experiment/online-same-cap-control`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/online-same-cap-control) | AIME online own-trace control |
 | [`experiment/aime-review-continuation`](https://github.com/jaeiko/reasoning-handoff/tree/experiment/aime-review-continuation) | Follow-up: the receiver checks the draft before continuing |
 | [`feat/offline-exposure-judgment`](https://github.com/jaeiko/reasoning-handoff/tree/feat/offline-exposure-judgment) | LogiQA pipeline and answer-exposure judgment, without the online keep-reasoning stage |
