@@ -3,7 +3,7 @@
 > **Team 12 (Quokka) · SWE3028 Capstone Design, Sungkyunkwan University, Fall 2026**
 > Bidirectional reasoning handoff between Qwen3-4B and Qwen3-8B. Start with the [project overview on `main`](https://github.com/jaeiko/reasoning-handoff/tree/main) for the research questions, the full results and the map of all branches.
 
-This branch is a **follow-up still in progress**. Its results are not part of the final presentation, which mentions it only as ongoing work.
+This follow-up **finished on December 11 with a negative result**: the review cue made the receiver slightly worse. It is not part of the final presentation's results. The cue was then redesigned on the school GPU branches (see [What came next](#what-came-next)).
 
 ## The question
 
@@ -26,6 +26,31 @@ All paths are under `experiments/school_gpu_20261129/`. The rest of the branch i
 - Same saved drafts, cut points, sampling and provider timing as the plain continuation. Only the cue is added.
 - Drafts that already contained the answer are replaced by the earlier cut, just before the answer appears.
 - Results are paired cell by cell with the plain continuation.
+
+## 📊 Result (December 9–11)
+
+The cue (`review_v3`) asked the receiver to check whether the reasoning so far was heading in the right direction, keep it if right, and find and redo the wrong part otherwise. It ended mid-sentence ("…Checking it against the problem, first,") so that the receiver kept thinking. Compared with the plain continuation of the same drafts, screened before the answer:
+
+| Comparison | With the cue | Plain continuation | Only the cue right | Only plain right | Sign test |
+|---|---:|---:|---:|---:|---:|
+| 245 unique drafts | 134 | 147 | 6 | 19 | p = 0.015 |
+| 4B → 8B (120) | 65 | 71 | 4 | 10 | p = 0.18 |
+| 8B → 4B (125) | 69 | 76 | 2 | 9 | p = 0.065 |
+
+Count unique drafts, not the 420 cells: cells that share a draft gave identical outputs. Mean time to the answer was 683 s with the cue against 649 s without.
+
+An audit of the 244 handoffs found why:
+
+- **No wrong finished draft was repaired** (0 of 15). On AIME Q10 and Q17 the 8B solves the problem alone but followed the 4B's wrong answer after a few hundred tokens of checking.
+- In 53 of 244 handoffs the receiver called the received reasoning "my previous reasoning" and treated it as its own.
+- In 91 of 244 the open ending made the receiver reread the problem instead of checking the reasoning.
+- Drafts stopped just before the answer should stay right; 3 of 44 became wrong.
+- Room to improve is small: of the 9 problems the 4B gets wrong, the 8B solves only 2 alone.
+
+## What came next
+
+- `review-1211/` (on [`claude/project-thread-hbytot`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-hbytot)): cue candidates were first checked on drafts whose status is known (`calibrate_review.py`).
+- `review-1213/` (on [`claude/project-thread-d6tygy`](https://github.com/jaeiko/reasoning-handoff/tree/claude/project-thread-d6tygy)): the seam was removed, the cue was rewritten (`careful_run.py`, December 14), and the ten-step and self-handoff runs followed. Results are on [`main`](https://github.com/jaeiko/reasoning-handoff/tree/main#-after-the-presentation-december-13--january-2).
 
 ## 🌿 Other branches
 
