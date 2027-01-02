@@ -58,14 +58,14 @@ def usd(model, read, written):
 
 def outcome(rec, model, closed, seconds=0.0, cost=0.0):
     """(strict, right, seconds, usd) of one request; `seconds` and `cost` are the provider's share."""
-    strict = right = bool(rec['correct'])
+    strict = bool(rec['correct'])
     seconds, cost = seconds + rec['seconds'], cost + usd(model, rec['input_tokens'], rec['output_tokens'])
     done = closed.get(rec.get('record_digest'))
     if done is not None:  # the answer tokens that were still to come; the text before them was paid for already
         return strict, bool(done['correct']), seconds + done['seconds'], cost + usd(model, 0, done['output_tokens'])
-    if rec.get('predicted') is None and rec.get('text'):
-        found = ANSWER.search(rec['text'])
-        right = bool(found) and norm(found.group(1)) == norm(rec['gold'])
+    found = ANSWER.search(rec.get('text') or '') if rec.get('predicted') is None else None
+    answer = found.group(1) if found else rec.get('predicted')  # a given answer counts even where the protocol fails it
+    right = answer is not None and norm(answer) == norm(rec['gold'])
     return strict, right, seconds, cost
 
 
